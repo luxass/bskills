@@ -1,0 +1,6 @@
+namespace bskills.core
+
+test "source types keep the names lock files use" {
+    assert SourceType.WellKnown.id() == "well-known"
+    assert SourceType.Github.id() == "github"
+}

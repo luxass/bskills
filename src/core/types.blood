@@ -1,0 +1,57 @@
+/// Types that several areas share. They mirror upstream's `src/types.ts`.
+namespace bskills.core
+
+/// Where an agent's shared copy of a skill lives: `.agents/skills`.
+pub const AGENTS_DIR: str = ".agents"
+
+/// The folder below `AGENTS_DIR` that holds skills.
+pub const SKILLS_SUBDIR: str = "skills"
+
+/// How deep discovery looks for skills inside a container folder by default.
+pub const DEFAULT_SKILL_CONTAINER_DEPTH: u64 = 3
+
+/// A skill found in a source.
+@derive(Eq, Show)
+pub struct Skill {
+    pub name: str,
+    pub description: str,
+    /// The absolute folder of the skill.
+    pub path: str,
+    pub raw_content: Option<str> = None,
+    /// Names of the plugins that list this skill, in manifest order.
+    pub plugin_names: Vec<str> = [],
+    /// The frontmatter's `metadata.internal` flag.
+    pub internal: bool = false,
+    /// The source's skill name when it was installed with `--rename`.
+    pub renamed_from: Option<str> = None,
+    /// The entry file's name when its case differs from `SKILL.md`.
+    pub skill_md_file: Option<str> = None,
+}
+
+/// The kind of place a source string names.
+@derive(Eq, Show, Copy)
+pub enum SourceType { Github, Gitlab, Git, Local, WellKnown, Download }
+
+/// The name that lock files and `--json` output use for `kind`.
+pub fn SourceType.id(kind: SourceType) -> str {
+    match kind {
+        .Github => "github",
+        .Gitlab => "gitlab",
+        .Git => "git",
+        .Local => "local",
+        .WellKnown => "well-known",
+        .Download => "download",
+    }
+}
+
+/// A source string after parsing.
+@derive(Eq, Show)
+pub struct ParsedSource {
+    pub kind: SourceType,
+    pub url: str,
+    pub subpath: Option<str> = None,
+    pub local_path: Option<str> = None,
+    pub git_ref: Option<str> = None,
+    /// The skill named by `owner/repo@skill`.
+    pub skill_filter: Option<str> = None,
+}
