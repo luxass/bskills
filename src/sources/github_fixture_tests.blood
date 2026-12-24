@@ -1,0 +1,53 @@
+/// Fakes of GitHub for the tests that read repositories.
+namespace bskills.sources
+
+/// Marks requests with a token by `&token=<token>` in the URL, so that a stub can answer them on
+/// their own, and a list of the URLs shows where the token went.
+priv layer MarkedTokens: http.Client needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let sent = req.clone()
+        if req.headers.get("authorization") is .Some(value) { sent.url = "${req.url}&token=${value.replace("Bearer ", "")}" }
+        http.Client.open(sent)?
+    }
+
+    ..
+}
+
+priv const RATE_LIMITED: str = "rate limited"
+
+/// Servers where each URL whose path starts with the one of a route gives its body. The host is not
+/// compared, so tests check it in [[requested_urls]]. [[RATE_LIMITED]] stands for that answer, and
+/// everything else is 404.
+priv fn github_stub(routes: [(str, str)]) -> http.ClientStubConfig fails { http.InvalidHeader, std.Malformed } {
+    let config = http.ClientStubConfig.empty()
+    for (url, body) in routes {
+        let prefix: str = std.url.parse(url)?.path
+        let headers = http.ClientHeaders.new()
+        let status: u16 = 200
+        if body == RATE_LIMITED {
+            headers.set("x-ratelimit-remaining", "0")?
+            status = 403
+        }
+        config = http.ClientStubConfig.with_route(move config, http.StubRoute.ok(.Get, .Prefix { prefix: prefix.clone() }, status, headers, std.bytes.of_str(body)))
+    }
+    http.ClientStubConfig.with_default_reply(move config, .Ok { status: 404u16 })
+}
+
+priv fn requested_urls() -> Vec<str> needs { http.ClientStubCtrl } { [request.url.clone() for request in http.ClientStubCtrl.requests()] }
+
+/// Makes every `gh api` call answer `output`, or fail when it is `None`.
+priv fn answer_gh(output: Option<str>) needs { GitTape } {
+    GitTape.reply(TapeReply { needle: "gh api", code: if output is .Some(_) { 0 } else { 1 }, stdout: output.clone() ?? "", stderr: "gh is not authenticated" })
+}
+
+priv fn gh_lines() -> Vec<str> needs { GitTape } { [call.line.clone() for call in GitTape.calls()] }
+
+priv fn blob_json(path: str, sha: str) -> str { "{\"path\":\"$path\",\"type\":\"blob\",\"sha\":\"$sha\",\"mode\":\"100644\"}" }
+
+priv fn tree_json(sha: str, entries: Vec<str>) -> str { "{\"sha\":\"$sha\",\"tree\":[${std.text.join(entries, ",")}]}" }
+
+/// The answer to a `git/blobs` request, broken into lines as GitHub does.
+priv fn blob_content_json(text: str) -> str {
+    let encoded: str = std.enc.base64_str(std.bytes.of_str(text).view_of(), .Standard)
+    "{\"encoding\":\"base64\",\"content\":\"${encoded[0..4]}\\n${encoded[4..encoded.len]}\\n\"}"
+}

@@ -1,0 +1,96 @@
+namespace bskills.sources
+
+/// Serves `body` for the search `target` (path and query) on skills.sh.
+priv fn with_search(move config: http.ClientStubConfig, target: str, body: str) -> http.ClientStubConfig {
+    http.ClientStubConfig.with_route(move config, http.StubRoute.text(.Get, .Url { url: "https://skills.sh/api/search?$target" }, 200, body))
+}
+
+/// A search response that lists each `slug:installs`.
+priv fn search_body(skills: [(str, u64)]) -> str {
+    let items: Vec<str> = ["{\"id\":\"${skill.0}\",\"name\":\"${skill.0}\",\"installs\":${skill.1}}" for skill in skills]
+    "{\"skills\":[${std.text.join(items, ",")}]}"
+}
+
+test "leaves out installs and url when skills.sh does not report them" {
+    let config = with_search(http.ClientStubConfig.empty(), "q=bare", "{\"skills\":[{\"id\":\"\",\"source\":\"vercel/next.js\",\"name\":\"bare\"}]}")
+    provide { http.Client.Stub(move config), std.sys.Env.Empty } {
+        assert fetch_search_matches("bare", .None)? == [SearchSkill { name: "bare", slug: "", source: "vercel/next.js", installs: .None }]
+    }
+}
+
+test "derives the repository from the slug when source is omitted" {
+    let config = with_search(http.ClientStubConfig.empty(), "q=testing", "{\"skills\":[{\"id\":\"owner/repo/testing\",\"name\":\"testing\"}]}")
+    provide { http.Client.Stub(move config), std.sys.Env.Empty } {
+        assert fetch_search_matches("testing", .None)? == [SearchSkill { name: "testing", slug: "owner/repo/testing", source: "owner/repo", installs: .None }]
+    }
+}
+
+test "strips terminal escapes from search results" {
+    let config = with_search(http.ClientStubConfig.empty(), "q=x&owner=acme", "{\"skills\":[{\"id\":\"a/b/\\u001b[31mx\",\"name\":\"\\u001b]0;t\\u0007x\",\"source\":\"a/\\u001b[2Jb\"}]}")
+    provide { http.Client.Stub(move config), std.sys.Env.Empty } {
+        assert fetch_search_matches("x", .Some("acme"))? == [SearchSkill { name: "x", slug: "a/b/x", source: "a/b", installs: .None }]
+    }
+}
+
+/// What a failed search prints.
+priv fn search_refusal(reply: http.StubReply) -> str {
+    let config = http.ClientStubConfig.empty().with_route(http.StubRoute.any(.Any, reply.clone()))
+    provide { http.Client.Stub(move config), std.sys.Env.Empty } {
+        try {
+            let _ = fetch_search_matches("x", .None)?
+            "found"
+        } catch {
+            bskills.core.Diag { code, why, .. } => "$code: $why",
+        }
+    }
+}
+
+test "a failed search says why" {
+    let ok_headers = http.ClientHeaders.new()
+    assert search_refusal(.Ok { status: 503, headers: ok_headers, body: [] }) == "SKILLS_SEARCH_FAILED: Could not search for skills: HTTP 503"
+    assert search_refusal(.Ok { status: 200, headers: http.ClientHeaders.new(), body: std.bytes.of_str("<html>") }) == "SKILLS_SEARCH_FAILED: Could not search for skills: the response is not valid"
+    assert search_refusal(.Err { kind: .Transport { detail: "secret" } }) == "SKILLS_SEARCH_FAILED: Could not search for skills: the request failed"
+}
+
+test "SKILLS_API_URL replaces the search server" {
+    for (value, base) in [("", "https://skills.sh"), ("///", "https://skills.sh"), ("http://localhost:3000//", "http://localhost:3000"), ("\x1b[31mhttp://x", "http://x")] {
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("SKILLS_API_URL", value.clone())])?) } {
+            assert search_api_base() == base
+        }
+    }
+}
+
+test "normalizes a GitHub owner" {
+    assert normalize_search_owner("  Vercel-Labs ") == .Some("vercel-labs")
+    assert normalize_search_owner("a".repeat(39)) is .Some(_)
+    for bad in ["", "-a", "a/b", "a_b", "a b", "a".repeat(40)] { assert normalize_search_owner(bad) is .None }
+}
+
+test "fills a sparse search with skills that match all terms but one" {
+    // o/r/b is found by two shorter searches, so it comes before the better ranked o/r/c. The
+    // search for "react hooks" has no route, and its failure is ignored.
+    let config = with_search(http.ClientStubConfig.empty(), "q=react+hooks+test", search_body([("o/r/a", 1)]))
+    let config = with_search(move config, "q=hooks+test", search_body([("o/r/c", 5), ("o/r/b", 1), ("o/r/a", 1)]))
+    let config = with_search(move config, "q=react+test", search_body([("o/r/d", 9), ("o/r/b", 1)]))
+    provide { http.Client.Stub(move config), std.sys.Env.Empty, std.tasks.PoolTasks } {
+        let result = search_ranked_skills("react hooks test", .None)?
+        assert result.exact_count == 1
+        assert [skill.slug.clone() for skill in result.skills] == ["o/r/a", "o/r/b", "o/r/d", "o/r/c"]
+    }
+}
+
+test "a search with one term is not filled" {
+    let config = with_search(http.ClientStubConfig.empty(), "q=react", search_body([("o/r/a", 1)]))
+    provide { http.Client.Stub(move config), std.sys.Env.Empty, std.tasks.PoolTasks } {
+        assert search_ranked_skills("react", .None)?.skills.len() == 1
+    }
+}
+
+test "merged results stop at 25" {
+    let many: Vec<(str, u64)> = [("o/r/s$i", i) for i in 0u64..40]
+    let config = with_search(http.ClientStubConfig.empty(), "q=a+b", search_body([("o/r/a", 1)]))
+    let config = with_search(move config, "q=a", search_body(many))
+    provide { http.Client.Stub(move config), std.sys.Env.Empty, std.tasks.PoolTasks } {
+        assert search_ranked_skills("a b", .None)?.skills.len() == 25
+    }
+}

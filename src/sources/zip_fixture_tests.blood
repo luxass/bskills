@@ -1,0 +1,88 @@
+/// Builds small ZIP files for tests, as upstream's `tests/fixtures/zip.ts` does.
+namespace bskills.sources
+
+priv struct ZipEntry {
+    priv path: Vec<u8>,
+    priv contents: str,
+    priv deflate: bool = false,
+    priv encrypted: bool = false,
+    /// The Info-ZIP Unicode Path name, or empty for none.
+    priv unicode_path: str = "",
+    priv unix_mode: u32 = 0o100644,
+    priv zip64: bool = false,
+}
+
+priv fn zip_entry(path: str, contents: str) -> ZipEntry {
+    ZipEntry { path: std.bytes.of_str(path), contents: contents.clone() }
+}
+
+priv fn create_zip(entries: [ZipEntry]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let central: Vec<u8> = []
+    for entry in entries {
+        let offset: u64 = out.len()
+        let plain: Vec<u8> = std.bytes.of_str(entry.contents)
+        let packed: Vec<u8> = if entry.deflate { std.compress.deflate.deflate(plain.view_of()) } else { plain.clone() }
+        let flags: u16 = if entry.encrypted { 1u16 } else { 0u16 }
+        let method: u16 = if entry.deflate { 8u16 } else { 0u16 }
+        let checksum: u32 = std.hash.crc32(plain.view_of())
+
+        let extra: Vec<u8> = []
+        if entry.zip64 {
+            extra.push_u16_le(0x0001u16)
+            extra.push_u16_le(24u16)
+            extra.push_u64_le(plain.len())
+            extra.push_u64_le(packed.len())
+            extra.push_u64_le(offset)
+        }
+        if entry.unicode_path != "" {
+            extra.push_u16_le(0x7075u16)
+            extra.push_u16_le((5 + entry.unicode_path.len).to_u16())
+            extra.push_byte(1u8)
+            extra.push_u32_le(std.hash.crc32(entry.path.view_of()))
+            extra.push_str(entry.unicode_path)
+        }
+
+        out.push_u32_le(0x04034b50u32)
+        out.push_u16_le(20u16)
+        out.push_u16_le(flags)
+        out.push_u16_le(method)
+        out.push_u32_le(0u32)
+        out.push_u32_le(checksum)
+        out.push_u32_le(packed.len().to_u32())
+        out.push_u32_le(plain.len().to_u32())
+        out.push_u16_le(entry.path.len().to_u16())
+        out.push_u16_le(0u16)
+        out.push_bytes(entry.path.view_of())
+        out.push_bytes(packed.view_of())
+
+        let sentinel: u32 = 0xffff_ffffu32
+        central.push_u32_le(0x02014b50u32)
+        central.push_u16_le(0x0314u16)
+        central.push_u16_le(if entry.zip64 { 45u16 } else { 20u16 })
+        central.push_u16_le(flags)
+        central.push_u16_le(method)
+        central.push_u32_le(0u32)
+        central.push_u32_le(checksum)
+        central.push_u32_le(if entry.zip64 { sentinel } else { packed.len().to_u32() })
+        central.push_u32_le(if entry.zip64 { sentinel } else { plain.len().to_u32() })
+        central.push_u16_le(entry.path.len().to_u16())
+        central.push_u16_le(extra.len().to_u16())
+        central.push_u16_le(0u16)
+        central.push_u32_le(0u32)
+        central.push_u32_le(entry.unix_mode << 16)
+        central.push_u32_le(if entry.zip64 { sentinel } else { offset.to_u32() })
+        central.push_bytes(entry.path.view_of())
+        central.push_bytes(extra.view_of())
+    }
+    let directory: u64 = out.len()
+    out.push_bytes(central.view_of())
+    out.push_u32_le(0x06054b50u32)
+    out.push_u32_le(0u32)
+    out.push_u16_le(entries.len.to_u16())
+    out.push_u16_le(entries.len.to_u16())
+    out.push_u32_le(central.len().to_u32())
+    out.push_u32_le(directory.to_u32())
+    out.push_u16_le(0u16)
+    out
+}

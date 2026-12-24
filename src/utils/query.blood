@@ -1,0 +1,8 @@
+/// Builds query strings.
+namespace bskills.utils
+
+/// Adds `key=value` to the query string `query`, form-encoded, after an `&` when it is not the first.
+pub fn push_param(mut query: str, key: str, value: str) {
+    if query != "" { query.push("&") }
+    std.url.push_query(mut query, key, value)
+}

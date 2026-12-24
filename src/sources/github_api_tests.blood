@@ -1,0 +1,198 @@
+namespace bskills.sources
+
+priv const API: str = "https://api.github.com/repos"
+
+priv fn sample_tree() -> str { tree_json("deadbeef", [blob_json("README.md", "aaaa"), "{\"path\":\"skills\",\"type\":\"tree\",\"sha\":\"bbbb\"}", "{\"path\":\"lib\",\"type\":\"commit\",\"sha\":\"cccc\"}"]) }
+
+test "falls back to cloning a truncated HEAD without trying a different branch" {
+    provide { http.Client.Stub(github_stub([("$API/", "{\"truncated\":true,${sample_tree()[1..sample_tree().len]}")])?), std.sys.Env.Empty, GitTapeMem, TapeProcess } {
+        let api = GitHubApi.new(.None)
+        assert api.fetch_repo_tree("owner/repo", .None, "github.com") is .None
+        assert requested_urls() == ["$API/owner/repo/git/trees/HEAD?recursive=1"]
+        assert gh_lines() == []
+    }
+}
+
+test "tries main and master when HEAD gives no usable answer" {
+    provide { http.Client.Stub(github_stub([("$API/owner/repo/git/trees/HEAD", "oops"), ("$API/owner/repo/git/trees/main", "{}"), ("$API/", sample_tree())])?), std.sys.Env.Empty, GitTapeMem, TapeProcess } {
+        let api = GitHubApi.new(.None)
+        let tree = api.fetch_repo_tree("owner/repo", .None, "github.com")
+        assert tree is .Some(_)
+        if tree is .Some(found) {
+            assert found.branch == "master" && found.sha == "deadbeef"
+            assert [entry.kind for entry in found.entries] == [RepoTreeEntryKind.Blob, RepoTreeEntryKind.Tree, RepoTreeEntryKind.Commit]
+        }
+    }
+}
+
+test "returns null gracefully when a private repo 404s and no token resolver is provided" {
+    provide { http.Client.Stub(github_stub([])?), std.sys.Env.Empty, GitTapeMem, TapeProcess } {
+        answer_gh(.None)
+        let api = GitHubApi.new(.None)
+        assert api.fetch_repo_tree("private/repo", .Some("master"), "github.com") is .None
+        assert requested_urls().len() == 1
+        assert gh_lines().len() == 1
+    }
+}
+
+test "uses the configured GitHub Enterprise hostname for GitHub CLI API access" {
+    let vars = std.sys.EnvMap.from([("GH_HOST", "github.example.com"), ("KEEP", "yes"), ("GH_PROMPT_DISABLED", "0")])?
+    provide { http.Client.Stub(github_stub([])?), std.sys.Env.Fixed(vars), GitTapeMem, TapeProcess } {
+        answer_gh(.Some(sample_tree()))
+        let api = GitHubApi.new(.None)
+        let tree = api.fetch_repo_tree("private/repo", .Some("main"), github_host())
+        assert tree is .Some(_)
+        if tree is .Some(found) { assert found.sha == "deadbeef" }
+        assert requested_urls() == ["https://github.example.com/api/v3/repos/private/repo/git/trees/main?recursive=1"]
+        assert gh_lines() == ["gh api repos/private/repo/git/trees/main?recursive=1 --method GET --hostname github.example.com"]
+        let env = GitTape.calls()[0].env.clone()
+        assert env.contains("KEEP=yes") && env.contains("GH_PROMPT_DISABLED=1") && !env.contains("GH_PROMPT_DISABLED=0")
+    }
+}
+
+test "returns null gracefully when rate-limited and no token resolver is provided" {
+    provide { http.Client.Stub(github_stub([("$API/", RATE_LIMITED)])?), std.sys.Env.Empty, GitTapeMem, TapeProcess } {
+        answer_gh(.None)
+        let api = GitHubApi.new(.None)
+        assert api.fetch_repo_tree("vercel/skills", .Some("main"), "github.com") is .None
+        assert requested_urls().len() == 1
+        assert gh_lines().len() == 1
+    }
+}
+
+test "returns null gracefully when rate-limited and the resolver returns null" {
+    provide { http.Client.Stub(github_stub([("$API/", RATE_LIMITED)])?), std.sys.Env.Empty, GitTapeMem, TapeProcess } {
+        answer_gh(.None)
+        let api = GitHubApi.new(bskills.lock.github_token())
+        assert api.fetch_repo_tree("vercel/skills", .Some("main"), "github.com") is .None
+        assert requested_urls().len() == 1
+    }
+}
+
+test "after a rate-limit hit, subsequent calls skip straight to authenticated" {
+    let vars = std.sys.EnvMap.from([("GITHUB_TOKEN", "ghp_fake_token")])?
+    let config = http.ClientStubConfig.with_route(github_stub([])?, http.StubRoute.ok(.Get, .Url { url: "$API/vercel/skills/git/trees/main?recursive=1&token=ghp_fake_token" }, 200u16, http.ClientHeaders.new(), std.bytes.of_str(sample_tree())))
+    config = http.ClientStubConfig.with_route(move config, http.StubRoute.ok(.Get, .Url { url: "$API/vercel/agent-skills/git/trees/main?recursive=1&token=ghp_fake_token" }, 200u16, http.ClientHeaders.new(), std.bytes.of_str(tree_json("cafef00d", []))))
+    let limited = http.ClientHeaders.new()
+    limited.set("x-ratelimit-remaining", "0")?
+    config = http.ClientStubConfig.with_default_reply(move config, .Ok { status: 403u16, headers: limited })
+    provide { http.Client.Stub(move config), std.sys.Env.Fixed(vars), GitTapeMem, TapeProcess } {
+        provide { MarkedTokens } {
+            let api = GitHubApi.new(bskills.lock.github_token())
+            for (repo, sha) in [("vercel/skills", "deadbeef"), ("vercel/agent-skills", "cafef00d")] {
+                let tree = api.fetch_repo_tree(repo, .Some("main"), "github.com")
+                assert tree is .Some(_)
+                if tree is .Some(found) { assert found.sha == sha }
+            }
+        }
+        // The second repository is asked for once, with the token.
+        assert requested_urls() == [
+            "$API/vercel/skills/git/trees/main?recursive=1",
+            "$API/vercel/skills/git/trees/main?recursive=1&token=ghp_fake_token",
+            "$API/vercel/agent-skills/git/trees/main?recursive=1&token=ghp_fake_token",
+        ]
+        assert gh_lines() == []
+    }
+}
+
+test "a plain 403 or 500 never uses the token" {
+    for status in [403u16, 500] {
+        let config = http.ClientStubConfig.with_default_reply(http.ClientStubConfig.empty(), .Ok { status })
+        provide { http.Client.Stub(move config), std.sys.Env.Empty, GitTapeMem, TapeProcess } {
+            let api = GitHubApi.new(.Some("secret"))
+            assert api.fetch_repo_tree("a/b", .None, "github.com") is .None
+            for request in http.ClientStubCtrl.requests() { assert !request.headers.contains("authorization") }
+            assert gh_lines() == []
+        }
+    }
+}
+
+test "a redirect to another host does not get the token" {
+    let moved = http.ClientHeaders.new()
+    moved.set("location", "https://elsewhere.example/tree")?
+    let config = http.ClientStubConfig.with_route(http.ClientStubConfig.empty(), http.StubRoute.ok(.Get, .Url { url: "https://elsewhere.example/tree" }, 404u16, http.ClientHeaders.new(), []))
+    config = http.ClientStubConfig.with_default_reply(move config, .Ok { status: 302u16, headers: moved })
+    provide { http.Client.Stub(move config), std.sys.Env.Empty, GitTapeMem, TapeProcess } {
+        answer_gh(.None)
+        let api = GitHubApi.new(.Some("secret"))
+        assert api.fetch_repo_tree("a/b", .Some("main"), "github.com") is .None
+        let with_token = [request.url.clone() for request in http.ClientStubCtrl.requests() if request.headers.contains("authorization")]
+        assert with_token == ["$API/a/b/git/trees/main?recursive=1"]
+        assert requested_urls().len() == 4
+    }
+}
+
+test "a name that is no repository is never sent" {
+    provide { http.Client.Stub(github_stub([])?), std.sys.Env.Empty, GitTapeMem, TapeProcess } {
+        for name in ["a", "a/..", "a/b/c", "a/b?x", "--x/b c"] {
+            let api = GitHubApi.new(.Some("secret"))
+            assert api.fetch_repo_tree(name, .None, "github.com") is .None
+        }
+        assert requested_urls() == []
+        assert gh_lines() == []
+    }
+}
+
+priv fn commits_json(sha: str, tree_sha: str) -> str { "[{\"sha\":\"$sha\",\"commit\":{\"tree\":{\"sha\":\"$tree_sha\"}}}]" }
+
+test "returns null when the branch moved after the tree was fetched" {
+    provide { http.Client.Stub(github_stub([("$API/", commits_json("a".repeat(40), "newer-tree"))])?), std.sys.Env.Empty, GitTapeMem, TapeProcess } {
+        let api = GitHubApi.new(.None)
+        assert api.fetch_tree_commit("vercel/skills", RepoTree { sha: "deadbeef", branch: "main", entries: [] }, "github.com") is .None
+        assert requested_urls() == ["$API/vercel/skills/commits?per_page=1&sha=main"]
+    }
+}
+
+test "asks for the default branch when the tree came from HEAD" {
+    provide { http.Client.Stub(github_stub([("$API/", commits_json("A".repeat(40), "deadbeef"))])?), std.sys.Env.Empty, GitTapeMem, TapeProcess } {
+        let api = GitHubApi.new(.None)
+        assert api.fetch_tree_commit("vercel/skills", RepoTree { sha: "deadbeef", branch: "HEAD", entries: [] }, "github.com") == .Some("a".repeat(40))
+        assert requested_urls() == ["$API/vercel/skills/commits?per_page=1"]
+    }
+}
+
+test "reads the verification of exactly the commit that was asked for" {
+    let sha = "a".repeat(40)
+    for (body, expected) in [
+        ("{\"sha\":\"$sha\",\"verification\":{\"verified\":true,\"verified_at\":\"2026-01-02T03:04:05Z\"}}", Option.Some(bskills.security.CommitVerification { verified: true, time_ms: .Some(1_767_323_045_000) })),
+        ("{\"sha\":\"$sha\",\"verification\":{\"verified\":false,\"verified_at\":null}}", .Some(bskills.security.CommitVerification { verified: false })),
+        ("{\"sha\":\"$sha\",\"verification\":{\"verified\":\"true\"}}", .None),
+        ("{\"sha\":\"other\",\"verification\":{\"verified\":true}}", .None),
+    ] {
+        provide { http.Client.Stub(github_stub([("$API/a/b/git/commits/$sha", body.clone())])?), std.sys.Env.Empty, GitTapeMem, TapeProcess } {
+            let api = GitHubApi.new(.None)
+            assert api.fetch_commit_verification("a/b", sha, "github.com") == expected
+        }
+    }
+}
+
+test "falls back to `gh api` when rate-limited and no token is set" {
+    provide { http.Client.Stub(github_stub([("$API/", RATE_LIMITED)])?), std.sys.Env.Empty, GitTapeMem, TapeProcess } {
+        answer_gh(.Some("{\"private\":false,\"full_name\":\"owner/repo\"}"))
+        let api = GitHubApi.new(.None)
+        let cache = GitHubRepoInfoCache.new()
+        assert cache.is_private("owner", "repo", { slug => api.fetch_repo_info(slug) }) == .Some(false)
+        assert gh_lines() == ["gh api repos/owner/repo --method GET --hostname github.com"]
+    }
+}
+
+test "reports unknown privacy when GitHub gives no usable answer" {
+    let limited = http.ClientHeaders.new()
+    limited.set("x-ratelimit-remaining", "0")?
+    for reply in [
+        http.StubReply.Ok { status: 403u16, headers: limited },
+        http.StubReply.Ok { status: 502u16 },
+        http.StubReply.Err { kind: .Transport { detail: "fetch failed" } },
+    ] {
+        let config = http.ClientStubConfig.with_default_reply(http.ClientStubConfig.empty(), reply.clone())
+        provide { http.Client.Stub(move config), std.sys.Env.Empty, GitTapeMem, TapeProcess } {
+            GitTape.reply(TapeReply { needle: "gh api", end: .NotFound })
+            let api = GitHubApi.new(.None)
+            let cache = GitHubRepoInfoCache.new()
+            assert cache.lookup("owner", "repo", { slug => api.fetch_repo_info(slug) }) == .Some(GitHubRepoInfo {})
+            assert cache.is_private("owner", "repo", { slug => api.fetch_repo_info(slug) }) is .None
+            // A missing `gh` is not started again.
+            assert gh_lines().len() <= 1
+        }
+    }
+}

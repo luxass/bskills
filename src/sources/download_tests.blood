@@ -1,0 +1,269 @@
+namespace bskills.sources
+
+priv const DOWNLOAD_URL: str = "https://internal.example.com/download"
+
+/// Serves `body` for every GET, with its real length unless `length` says another.
+priv fn serving(body: Vec<u8>, length: Option<u64>) -> http.ClientStubConfig fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    headers.set("content-length", "${length ?? body.len()}")?
+    http.ClientStubConfig.empty().with_route(http.StubRoute.ok(.Get, .Any, 200, headers, body.clone()))
+}
+
+priv fn skill_md(name: str) -> str { "---\nname: $name\ndescription: A skill for tests\n---\n\n# Skill\n" }
+
+/// A tar of `entries`: a header and its contents each.
+priv fn create_tar(entries: [(tar.Header, str)]) -> Vec<u8> fails { tar.Error } {
+    let options = tar.Options.raw()
+    let writer = tar.Writer.with_options(options)
+    let out: Vec<u8> = []
+    for entry in entries { writer.write_entry(entry.0, std.bytes.of_str(entry.1).view_of(), mut out)? }
+    tar.Writer.finish(move writer, mut out)?
+    out
+}
+
+priv fn tar_file(path: str, contents: str) -> (tar.Header, str) {
+    (tar.Header.file(path, contents.len), contents.clone())
+}
+
+/// A tar like `tar -c repo-main` makes for a repository with one skill.
+priv fn repository_tar(skill: str) -> Vec<u8> fails { tar.Error } {
+    create_tar([
+        (tar.Header.dir("repo-main/"), ""),
+        (tar.Header.dir("repo-main/skills/"), ""),
+        (tar.Header.dir("repo-main/skills/$skill/"), ""),
+        tar_file("repo-main/skills/$skill/SKILL.md", skill_md(skill)),
+    ])?
+}
+
+/// Downloads `body` with `env` set and returns `code: message`, or `<kind> <name of the skill at
+/// skill_path>`. A failure that leaves files behind reads differently.
+priv fn download_outcome(body: Vec<u8>, env: [(str, str)], options: DownloadSourceOptions, skill_path: str) -> str fails { std.Malformed, std.sys.IoError, yaml.Error, http.InvalidHeader } {
+    let config = serving(body, .None)?
+    provide { std.sys.MemFs, std.sys.Random.Fixed, http.Client.Stub(move config), std.sys.Env.Fixed(std.sys.EnvMap.from(env)?) } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        try {
+            let downloaded = download_source(DOWNLOAD_URL, options)?
+            let kind = if downloaded.kind is .SkillMd { "SkillMd" } else { "Archive" }
+            let text = std.sys.Fs.read_text("${downloaded.root_dir}/$skill_path")?
+            "$kind ${bskills.skills.parse_frontmatter(text)?.text("name") ?? "?"}"
+        } catch {
+            bskills.core.Diag { code, why, .. } => {
+                if std.sys.Fs.list("/tmp")?.len() == 0 { "$code: $why" } else { "files left after $code" }
+            },
+            _ => ?,
+        }
+    }
+}
+
+test "accepts a direct SKILL.md download" {
+    let body = std.bytes.of_str(skill_md("direct-url-skill"))
+    assert download_outcome(body, [], DownloadSourceOptions {}, "SKILL.md")? == "SkillMd direct-url-skill"
+}
+
+test "accepts a tar archive download without relying on the URL extension" {
+    let body = repository_tar("archive-url-skill")?
+    assert download_outcome(body, [], DownloadSourceOptions {}, "skills/archive-url-skill/SKILL.md")? == "Archive archive-url-skill"
+}
+
+test "accepts a tgz archive download without relying on the URL extension" {
+    let body = std.compress.gzip.compress(repository_tar("archive-url-skill")?.view_of())
+    assert download_outcome(body, [], DownloadSourceOptions {}, "skills/archive-url-skill/SKILL.md")? == "Archive archive-url-skill"
+}
+
+test "accepts an explicit provider download size limit without changing the default" {
+    // The body is larger than the default limit of 10 MiB.
+    let body = create_tar([
+        tar_file("repo-main/SKILL.md", skill_md("large-url-skill")),
+        tar_file("repo-main/data.txt", "x".repeat(11_534_336)),
+    ])?
+    let raised = DownloadSourceOptions { download_max_bytes: .Some(12_582_912) }
+    assert download_outcome(body, [], raised, "SKILL.md")? == "Archive large-url-skill"
+    assert download_outcome(body, [], DownloadSourceOptions {}, "SKILL.md")? == "SKILLS_DOWNLOAD_TOO_LARGE: Download is larger than 10485760 bytes. Set SKILLS_DOWNLOAD_MAX_BYTES to override."
+}
+
+test "accepts a zip archive download without relying on the URL extension" {
+    let body = create_zip([zip_entry("repo-main/skills/zip-url-skill/SKILL.md", skill_md("zip-url-skill"))])
+    assert download_outcome(body, [], DownloadSourceOptions {}, "skills/zip-url-skill/SKILL.md")? == "Archive zip-url-skill"
+}
+
+/// Permission bits of `path` on the real disk.
+priv fn mode_of(path: str) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.stat(path)?.mode & 0o7777 }
+
+test "keeps the executable bit of zip archive entries" {
+    // MemFs keeps no modes, so this one writes to the real temporary folder.
+    let body = create_zip([
+        zip_entry("repo-main/SKILL.md", skill_md("exec-skill")),
+        ZipEntry { path: std.bytes.of_str("repo-main/scripts/run.sh"), contents: "#!/bin/sh\n", unix_mode: 0o106777 },
+    ])
+    let config = serving(body, .None)?
+    provide { std.sys.SystemFs, std.sys.Random.Live, http.Client.Stub(move config), std.sys.Env.Empty } {
+        let downloaded = download_source(DOWNLOAD_URL, DownloadSourceOptions {})?
+        defer { let _ = try std.sys.Fs.remove_tree(downloaded.temp_dir) }
+        write_file_mode("${downloaded.temp_dir}/umask", [], 0o777)?
+        let allowed = mode_of("${downloaded.temp_dir}/umask")?
+        assert mode_of("${downloaded.root_dir}/scripts/run.sh")? == (0o755 & allowed)
+        assert (mode_of("${downloaded.root_dir}/SKILL.md")? & 0o111) == 0
+        assert (mode_of(downloaded.temp_dir)? & 0o077) == 0
+    }
+}
+
+test "tar entries lose setuid, setgid and sticky" {
+    let header = tar.Header.file("repo/run.sh", 2)
+    header.mode = 0o7755
+    let body = create_tar([(header, "hi"), tar_file("repo/SKILL.md", skill_md("exec-skill"))])?
+    let config = serving(body, .None)?
+    provide { std.sys.SystemFs, std.sys.Random.Live, http.Client.Stub(move config), std.sys.Env.Empty } {
+        let downloaded = download_source(DOWNLOAD_URL, DownloadSourceOptions {})?
+        defer { let _ = try std.sys.Fs.remove_tree(downloaded.temp_dir) }
+        let mode = mode_of("${downloaded.root_dir}/run.sh")?
+        assert (mode & 0o7000) == 0 && (mode & 0o100) != 0
+    }
+}
+
+test "reports archive file count limit errors instead of treating the archive as unsupported" {
+    let body = create_zip([
+        zip_entry("repo-main/skills/limited/SKILL.md", skill_md("limited")),
+        zip_entry("repo-main/skills/limited/extra.txt", "extra"),
+    ])
+    let refusal = download_outcome(body, [("SKILLS_EXTRACT_MAX_FILES", "1")], DownloadSourceOptions {}, "SKILL.md")?
+    assert refusal.contains("Archive contains too many files")
+}
+
+/// The zip that the environment limit tests download, and its unpacked size.
+priv fn limits_zip() -> (Vec<u8>, u64) {
+    let skill = skill_md("limit-test")
+    let notes = "Some notes for the skill.\n".repeat(3)
+    let examples = "An example for the skill.\n".repeat(3)
+    let zip = create_zip([zip_entry("repo/SKILL.md", skill), zip_entry("repo/notes.txt", notes), zip_entry("repo/examples.txt", examples)])
+    (zip, skill.len + notes.len + examples.len)
+}
+
+/// Checks that no invalid value of `name` replaces the limit in `options`.
+priv fn check_invalid_limits(name: str, extra: str, options: DownloadSourceOptions, code: str, message: str) fails { std.Malformed, std.sys.IoError, yaml.Error, http.InvalidHeader } {
+    let (zip, _) = limits_zip()
+    let refusal = download_outcome(zip, [], options, "SKILL.md")?
+    assert refusal.starts_with("$code: ") && refusal.contains(message)
+    let invalid: [str] = [
+        "", "   ", "0", "-5", "NaN", "Infinity", "50MB", "10m", "12.5", "10abc", "1e3", "0x10",
+        "+10", " 10 ", "9007199254740992", extra.clone(),
+    ]
+    for value in invalid {
+        assert download_outcome(zip, [(name.clone(), value.clone())], options, "SKILL.md")? == refusal
+    }
+}
+
+test "ignores invalid SKILLS_DOWNLOAD_MAX_BYTES" {
+    check_invalid_limits("SKILLS_DOWNLOAD_MAX_BYTES", "1MB", DownloadSourceOptions { download_max_bytes: .Some(64) }, "SKILLS_DOWNLOAD_TOO_LARGE", "larger than 64 bytes.")?
+}
+
+test "honours valid SKILLS_DOWNLOAD_MAX_BYTES" {
+    let (zip, _) = limits_zip()
+    let env = [("SKILLS_DOWNLOAD_MAX_BYTES", "${zip.len()}")]
+    assert download_outcome(zip, env, DownloadSourceOptions { download_max_bytes: .Some(64) }, "SKILL.md")? == "Archive limit-test"
+}
+
+test "ignores invalid SKILLS_EXTRACT_MAX_BYTES" {
+    check_invalid_limits("SKILLS_EXTRACT_MAX_BYTES", "1MB", DownloadSourceOptions { extract_max_bytes: .Some(64) }, "SKILLS_ARCHIVE_TOO_LARGE", "more than 64 bytes.")?
+}
+
+test "honours valid SKILLS_EXTRACT_MAX_BYTES" {
+    let (zip, extracted) = limits_zip()
+    let env = [("SKILLS_EXTRACT_MAX_BYTES", "$extracted")]
+    assert download_outcome(zip, env, DownloadSourceOptions { extract_max_bytes: .Some(64) }, "SKILL.md")? == "Archive limit-test"
+}
+
+test "ignores invalid SKILLS_EXTRACT_MAX_FILES" {
+    check_invalid_limits("SKILLS_EXTRACT_MAX_FILES", "1file", DownloadSourceOptions { extract_max_files: .Some(2) }, "SKILLS_ARCHIVE_TOO_MANY_FILES", "Maximum is 2.")?
+}
+
+test "honours valid SKILLS_EXTRACT_MAX_FILES" {
+    let (zip, _) = limits_zip()
+    let env = [("SKILLS_EXTRACT_MAX_FILES", "3")]
+    assert download_outcome(zip, env, DownloadSourceOptions { extract_max_files: .Some(2) }, "SKILL.md")? == "Archive limit-test"
+}
+
+test "counts tar directory entries toward the archive entry limit" {
+    let body = std.compress.gzip.compress(repository_tar("limited")?.view_of())
+    let refusal = download_outcome(body, [("SKILLS_EXTRACT_MAX_FILES", "1")], DownloadSourceOptions {}, "SKILL.md")?
+    assert refusal == "SKILLS_ARCHIVE_TOO_MANY_FILES: Archive contains too many files (2). Maximum is 1. Set SKILLS_EXTRACT_MAX_FILES to override."
+}
+
+test "a tar that unpacks to too much is refused" {
+    let tar_bytes = create_tar([tar_file("repo/SKILL.md", skill_md("big")), tar_file("repo/big", "x".repeat(200_000))])?
+    let options = DownloadSourceOptions { extract_max_bytes: .Some(100_000) }
+    let expected = "SKILLS_ARCHIVE_TOO_LARGE: Archive extracts to more than 100000 bytes. Set SKILLS_EXTRACT_MAX_BYTES to override."
+    assert download_outcome(std.compress.gzip.compress(tar_bytes.view_of()), [], options, "SKILL.md")? == expected
+    assert download_outcome(tar_bytes, [], options, "SKILL.md")? == expected
+}
+
+test "refuses tar paths that leave the archive root" {
+    for path in ["../evil", "a/../../evil", "a/../evil", "/etc/evil", "C:/evil", "a\\..\\evil", "\\evil", "../evil/"] {
+        let entry = if path.ends_with("/") { (tar.Header.dir(path), "") } else { tar_file(path, "x") }
+        let refusal = download_outcome(create_tar([entry])?, [], DownloadSourceOptions {}, "SKILL.md")?
+        assert refusal.starts_with("SKILLS_ARCHIVE_UNSAFE_PATH: Archive contains unsafe path: ")
+    }
+}
+
+test "tar links are not written, so nothing can be written through them" {
+    let body = create_tar([
+        tar_file("repo/SKILL.md", skill_md("linked")),
+        (tar.Header.symlink("repo/out", "/outside"), ""),
+        tar_file("repo/out/evil", "x"),
+        (tar.Header.hardlink("repo/passwd", "/etc/passwd"), ""),
+    ])?
+    let config = serving(body, .None)?
+    provide { std.sys.MemFs, std.sys.Random.Fixed, http.Client.Stub(move config), std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        std.sys.Fs.make_dir_all("/outside")?
+        let downloaded = download_source(DOWNLOAD_URL, DownloadSourceOptions {})?
+        assert std.sys.Fs.lstat("${downloaded.root_dir}/out")?.kind is .Dir
+        assert !std.sys.Fs.exists("${downloaded.root_dir}/passwd")?
+        assert std.sys.Fs.list("/outside")?.len() == 0
+    }
+}
+
+test "a body that is no skill, a damaged archive and an empty body are refused" {
+    let not_a_skill = "SKILLS_DOWNLOAD_NOT_A_SKILL: Downloaded URL is not a valid SKILL.md file or supported archive"
+    let tgz = std.compress.gzip.compress(repository_tar("cut")?.view_of())
+    let cut: Vec<u8> = []
+    cut.push_bytes(tgz[0..tgz.len() / 2])
+    for body in [std.bytes.of_str("<html></html>"), std.bytes.of_str("PK nothing"), cut] {
+        assert download_outcome(body, [], DownloadSourceOptions {}, "SKILL.md")? == not_a_skill
+    }
+    assert download_outcome([], [], DownloadSourceOptions {}, "SKILL.md")? == "SKILLS_DOWNLOAD_EMPTY: Downloaded URL is empty"
+}
+
+/// The `code: message` that downloading `url` from `config` fails with.
+priv fn fetch_refusal(url: str, move config: http.ClientStubConfig) -> str {
+    provide { http.Client.Stub(move config) } {
+        try {
+            let _ = download_bytes(url, 1000)?
+            "fetched"
+        } catch {
+            bskills.core.Diag { code, why, .. } => "$code: $why",
+        }
+    }
+}
+
+test "HTTP errors keep their status and failures never print URL secrets" {
+    let missing = http.ClientStubConfig.empty().with_route(http.StubRoute.text(.Get, .Any, 404, "no"))
+    assert fetch_refusal(DOWNLOAD_URL, move missing) == "SKILLS_DOWNLOAD_HTTP_ERROR: Download failed with HTTP 404"
+    let broken = http.ClientStubConfig.empty().with_route(http.StubRoute.err(.Get, .Any, .Transport { detail: "reset for ?token=hunter2" }))
+    assert fetch_refusal("https://example.com/a?token=hunter2#hunter2", move broken) == "SKILLS_SOURCE_FETCH_FAILED: Could not fetch https://example.com/a: the request failed"
+    // Like JavaScript's fetch, the client refuses a URL with credentials.
+    assert fetch_refusal("https://user:hunter2@example.com/a", http.ClientStubConfig.empty()) == "SKILLS_SOURCE_FETCH_FAILED: Could not fetch https://example.com/a: the URL is invalid"
+}
+
+/// Answers `from` with a redirect to `to`, and `to` with `ok`.
+priv fn redirecting(from: str, to: str) -> http.ClientStubConfig fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    headers.set("location", to)?
+    http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(.Get, .Url { url: from.clone() }, 302, headers, []))
+        .with_route(http.StubRoute.text(.Get, .Url { url: to.clone() }, 200, "ok"))
+}
+
+test "follows a redirect to another host but not from HTTPS to HTTP" {
+    assert fetch_refusal("https://a.example/x", redirecting("https://a.example/x", "https://b.example/y")?) == "fetched"
+    assert fetch_refusal("https://a.example/x", redirecting("https://a.example/x", "http://b.example/y")?) == "SKILLS_SOURCE_FETCH_FAILED: Could not fetch https://a.example/x: it redirects from HTTPS to HTTP"
+}

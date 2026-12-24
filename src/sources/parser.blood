@@ -178,15 +178,6 @@ pub fn owner_repo_of(parsed: bskills.core.ParsedSource) -> Option<str> {
     if path.contains("/") { .Some(path) } else { .None }
 }
 
-/// What GitHub says about a repository. A field is `None` when GitHub did not say.
-// TODO(merge): use the type that port/net-sources adds with blob.blood.
-@derive(Eq, Show)
-pub struct GitHubRepoInfo {
-    pub private: Option<bool> = .None,
-    /// The canonical `owner/repo`, after renames and transfers.
-    pub full_name: Option<str> = .None,
-}
-
 /// Repository lookups that one operation has made. Names that differ only by case share an entry.
 pub struct GitHubRepoInfoCache {
     priv entries: Map<str, GitHubRepoInfo>,
@@ -198,7 +189,7 @@ pub fn GitHubRepoInfoCache.new() -> GitHubRepoInfoCache {
 
 /// What GitHub says about `owner/repo`, from `cache` or from `fetch`, or `None` for a bad name.
 /// Unknown answers are not kept, so that a passing failure can be retried.
-// TODO(merge): `fetch` is blob.blood's `fetch_repo_info` from port/net-sources.
+/// `fetch` is [[GitHubApi.fetch_repo_info]].
 pub fn GitHubRepoInfoCache.lookup(
     mut cache: GitHubRepoInfoCache, owner: str, repo: str, fetch: |str| -> Option<GitHubRepoInfo> from {},
 ) -> Option<GitHubRepoInfo> {

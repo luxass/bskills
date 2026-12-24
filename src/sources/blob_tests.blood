@@ -1,0 +1,179 @@
+namespace bskills.sources
+
+priv const RAW: str = "https://raw.githubusercontent.com/acme/skills/HEAD"
+priv const TREES: str = "https://api.github.com/repos/acme/skills/git/trees/"
+priv const COMMITS: str = "https://api.github.com/repos/acme/skills/commits"
+
+priv fn skill_doc(name: str) -> str { "---\nname: $name\ndescription: About $name.\n---\n# $name\n" }
+
+/// A snapshot with `files`, each a path and contents without quotes.
+priv fn snapshot_json(files: [(str, str)]) -> str {
+    let items: Vec<str> = []
+    for (path, contents) in files { items.push("{\"path\":\"$path\",\"contents\":\"${contents.replace("\n", "\\n")}\"}") }
+    "{\"hash\":\"h\",\"files\":[${std.text.join(items, ",")}]}"
+}
+
+/// `Installed` and the repository path of each skill with its files, or `Clone` and the reason.
+priv fn blob_outcome(options: BlobOptions, token: Option<str> = .None) -> str needs { http.Client, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
+    let api = GitHubApi.new(token)
+    let install: BlobInstall = try { api.try_blob_install("acme/skills", options)? } catch {
+        BlobUnavailable { reason } => return match reason {
+            .Some(.RateLimited) => "Clone RateLimited",
+            .Some(.TreeUnavailable) => "Clone TreeUnavailable",
+            .None => "Clone",
+        },
+    }
+    let lines: Vec<str> = ["Installed"]
+    for skill in install.skills {
+        lines.push("${skill.repo_path}: ${std.text.join([if file.executable { "${file.path}*" } else { file.path.clone() } for file in skill.files], ",")}")
+    }
+    std.text.join(lines, "\n")
+}
+
+/// The routes of `acme/skills` with the skills `alpha`, whose folder has a script, and `beta`.
+priv fn two_skills() -> Vec<(str, str)> {
+    let entries: Vec<str> = [
+        blob_json("skills/alpha/SKILL.md", git_blob_sha(skill_doc("alpha"))),
+        blob_json("skills/alpha/run.sh", git_blob_sha("run\n")).replace("100644", "100755"),
+        blob_json("skills/beta/SKILL.md", git_blob_sha(skill_doc("beta"))),
+    ]
+    [
+        (TREES, tree_json("root", entries)),
+        (COMMITS, commits_json("c".repeat(40), "root")),
+        ("$RAW/skills/alpha/SKILL.md", skill_doc("alpha")),
+        ("$RAW/skills/beta/SKILL.md", skill_doc("beta")),
+        ("https://skills.sh/api/download/acme/skills/alpha", snapshot_json([("SKILL.md", skill_doc("alpha")), ("run.sh", "run\n")])),
+        ("https://skills.sh/api/download/acme/skills/beta", snapshot_json([("SKILL.md", skill_doc("beta"))])),
+    ]
+}
+
+test "installs verified snapshots with the mode, hash and commit of the tree" {
+    provide { http.Client.Stub(github_stub(two_skills())?), std.sys.Env.Empty, std.tasks.PoolTasks, GitTapeMem, TapeProcess } {
+        assert blob_outcome(BlobOptions {}) == "Installed\nskills/alpha/SKILL.md: SKILL.md,run.sh*\nskills/beta/SKILL.md: SKILL.md"
+        assert blob_outcome(BlobOptions { skill_filter: .Some("Beta") }) == "Installed\nskills/beta/SKILL.md: SKILL.md"
+        let api = GitHubApi.new(.None)
+        let source = api.find_blob_skills("acme/skills", BlobOptions {})?
+        assert source.is_complete
+        let install = api.download_blob_skills(source, [1u64])?
+        assert install.commit == .Some("c".repeat(40))
+        assert install.skills.len() == 1
+        assert install.skills[0].skill.name == "beta"
+        assert install.skills[0].snapshot_hash == bskills.skills.hash_skill_files([bskills.skills.HashedFile { path: "SKILL.md", content: std.bytes.of_str(skill_doc("beta")) }])
+    }
+}
+
+/// [[two_skills]] with another answer at `url`.
+priv fn two_skills_but(url: str, body: str) -> Vec<(str, str)> {
+    let routes: Vec<(str, str)> = [(url.clone(), body.clone())]
+    for (known, answer) in two_skills() { routes.push((known.clone(), answer.clone())) }
+    routes
+}
+
+test "falls back when a nested snapshot omits an installable repository file" {
+    provide { http.Client.Stub(github_stub(two_skills_but("https://skills.sh/api/download/acme/skills/alpha", snapshot_json([("SKILL.md", skill_doc("alpha"))])))?), std.sys.Env.Empty, std.tasks.PoolTasks, GitTapeMem, TapeProcess } {
+        assert blob_outcome(BlobOptions {}) == "Clone"
+        // A skill that is not chosen does not count.
+        assert blob_outcome(BlobOptions { skill_filter: .Some("beta") }) == "Installed\nskills/beta/SKILL.md: SKILL.md"
+    }
+}
+
+test "falls back when a snapshot is stale, has a file that is not in the tree, or cannot be read" {
+    for body in [
+        snapshot_json([("SKILL.md", skill_doc("older")), ("run.sh", "run\n")]),
+        snapshot_json([("SKILL.md", skill_doc("alpha")), ("run.sh", "run\n"), ("../../evil", "x")]),
+        snapshot_json([("SKILL.md", skill_doc("alpha")), ("run.sh", "run\n"), ("extra.md", "x")]),
+        "{}",
+        "oops",
+        RATE_LIMITED,
+    ] {
+        provide { http.Client.Stub(github_stub(two_skills_but("https://skills.sh/api/download/acme/skills/alpha", body))?), std.sys.Env.Empty, std.tasks.PoolTasks, GitTapeMem, TapeProcess } {
+            assert blob_outcome(BlobOptions {}) == "Clone"
+        }
+    }
+}
+
+test "tells when a SKILL.md is missing or stale, so that exclusions can be trusted" {
+    for body in [skill_doc("older"), RATE_LIMITED] {
+        provide { http.Client.Stub(github_stub(two_skills_but("$RAW/skills/beta/SKILL.md", body))?), std.sys.Env.Empty, std.tasks.PoolTasks, GitTapeMem, TapeProcess } {
+            let api = GitHubApi.new(.None)
+            assert !api.find_blob_skills("acme/skills", BlobOptions {})?.is_complete
+        }
+    }
+}
+
+test "a skill at the root of the repository installs only its SKILL.md" {
+    let routes = [
+        (TREES, tree_json("root", [blob_json("SKILL.md", git_blob_sha(skill_doc("alone"))), blob_json("src/main.ts", "aaaa")])),
+        ("$RAW/SKILL.md", skill_doc("alone")),
+        ("https://skills.sh/api/download/acme/skills/alone", snapshot_json([("SKILL.md", skill_doc("alone")), ("src/main.ts", "old")])),
+    ]
+    provide { http.Client.Stub(github_stub(routes)?), std.sys.Env.Empty, std.tasks.PoolTasks, GitTapeMem, TapeProcess } {
+        assert blob_outcome(BlobOptions {}) == "Installed\nSKILL.md: SKILL.md"
+    }
+}
+
+test "leaves out internal skills, and finds the folders that skills.sh.json lists" {
+    let internal = "---\nname: hidden\ndescription: D\nmetadata:\n  internal: true\n---\n"
+    let config_json = "{\"paths\":[\"./tools/kit\"]}"
+    let routes = [
+        (TREES, tree_json("root", [blob_json("skills.sh.json", "x"), blob_json("skills/a/SKILL.md", "x"), blob_json("tools/kit/one/two/SKILL.md", git_blob_sha(internal))])),
+        ("$RAW/skills.sh.json", config_json),
+        ("$RAW/tools/kit/one/two/SKILL.md", internal.clone()),
+        ("https://skills.sh/api/download/acme/skills/hidden", snapshot_json([("SKILL.md", internal)])),
+    ]
+    provide { http.Client.Stub(github_stub(routes)?), std.sys.Env.Empty, std.tasks.PoolTasks, GitTapeMem, TapeProcess } {
+        assert blob_outcome(BlobOptions {}) == "Clone"
+        assert blob_outcome(BlobOptions { include_internal: true }) == "Installed\ntools/kit/one/two/SKILL.md: SKILL.md"
+    }
+}
+
+test "reports tree-unavailable, not rate-limited, when the tree cannot be read for another reason" {
+    provide { http.Client.Stub(github_stub([])?), std.sys.Env.Empty, std.tasks.PoolTasks, GitTapeMem, TapeProcess } {
+        answer_gh(.None)
+        assert blob_outcome(BlobOptions {}) == "Clone TreeUnavailable"
+        assert blob_outcome(BlobOptions { git_ref: .Some("v1") }) == "Clone"
+    }
+    provide { http.Client.Stub(github_stub([(TREES, RATE_LIMITED)])?), std.sys.Env.Empty, std.tasks.PoolTasks, GitTapeMem, TapeProcess } {
+        answer_gh(.None)
+        assert blob_outcome(BlobOptions {}) == "Clone RateLimited"
+    }
+}
+
+test "keeps tryBlobInstall on api.github.com when GH_HOST is set" {
+    let vars = std.sys.EnvMap.from([("GH_HOST", "ghe.corp.internal")])?
+    provide { http.Client.Stub(github_stub([])?), std.sys.Env.Fixed(vars), std.tasks.PoolTasks, GitTapeMem, TapeProcess } {
+        answer_gh(.None)
+        assert blob_outcome(BlobOptions {}, .Some("ghp_fake_token")) == "Clone TreeUnavailable"
+        assert requested_urls().len() == 4
+        for url in requested_urls() { assert url.starts_with("https://api.github.com/") }
+        // One call for each of HEAD, main and master.
+        assert gh_lines().len() == 3
+        for line in gh_lines() { assert line.ends_with("--hostname github.com") }
+    }
+}
+
+test "never contacts skills.sh when an authenticated tree resolves a private repo whose raw fetch fails" {
+    let tree = tree_json("a".repeat(40), [blob_json("skills/secret-skill/SKILL.md", "b".repeat(40))])
+    let config = http.ClientStubConfig.with_route(github_stub([])?, http.StubRoute.ok(.Get, .Url { url: "${TREES}HEAD?recursive=1&token=ghp_test_token" }, 200u16, http.ClientHeaders.new(), std.bytes.of_str(tree)))
+    provide { http.Client.Stub(move config), std.sys.Env.Empty, std.tasks.PoolTasks, GitTapeMem, TapeProcess } {
+        provide { MarkedTokens } {
+            assert blob_outcome(BlobOptions { skill_filter: .Some("secret-skill") }, .Some("ghp_test_token")) == "Clone"
+        }
+        assert requested_urls() == ["${TREES}HEAD?recursive=1", "${TREES}HEAD?recursive=1&token=ghp_test_token", "$RAW/skills/secret-skill/SKILL.md"]
+    }
+}
+
+test "the token reaches neither raw.githubusercontent.com nor skills.sh" {
+    provide { http.Client.Stub(github_stub(two_skills())?), std.sys.Env.Empty, std.tasks.PoolTasks, GitTapeMem, TapeProcess } {
+        assert blob_outcome(BlobOptions {}, .Some("secret")).starts_with("Installed")
+        for request in http.ClientStubCtrl.requests() { assert !request.headers.contains("authorization") }
+    }
+}
+
+test "writes slugs and snapshot URLs as skills.sh does" {
+    for (name, slug) in [("My  Skill_Name", "my-skill-name"), ("--a--b--", "a-b"), ("core[api]", "coreapi"), ("a.b", "ab"), ("é", ""), ("a - b", "a-b")] {
+        assert to_skill_slug(name) == slug
+    }
+    assert snapshot_url("https://skills.sh", "acme/skills", "a b") == "https://skills.sh/api/download/acme/skills/a%20b"
+    assert snapshot_url("https://skills.sh", "zapier/connectors", "x") == "https://connectors-skills.zapier.com/download/x/snapshot.json"
+}
