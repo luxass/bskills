@@ -1,0 +1,145 @@
+/// `add` with `--rename` and with settings files, and names that collide.
+namespace bskills.commands
+
+test "refuses to rename more than one skill" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-add-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        make_repo(root, "acme/two.git", [("skills/alpha/SKILL.md", skill_text("alpha")), ("skills/gamma/SKILL.md", skill_text("gamma"))])?
+        let r = run_cli(["add", "https://git.example.com/acme/two.git", "--all", "--rename", "beta"], "$root/project")?
+        assert r.status == 1
+        assert "${r.out}${r.err}".contains("--rename installs one skill")
+        assert !std.sys.Fs.exists("$root/project/skills-lock.json")?
+    }
+}
+
+test "reports a rename failure after selecting $selectors" {
+    let missing = r#"{"name":"missing","status":"skipped","reason":"No matching skill found in source"}"#
+    let excluded = r#"{"name":"beta","status":"skipped","reason":"Excluded by --exclude"}"#
+    for with_excluded in [false, true] {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+            make_skills(["alpha", "beta", "gamma"])?
+            let args: Vec<str> = ["add", "/source", "--skill", "alpha", "gamma", "missing"]
+            if with_excluded { args = ["add", "/source", "--skill", "alpha", "beta", "gamma", "missing", "--exclude", "beta"] }
+            for arg in ["--rename", "renamed", "-a", "universal", "-y", "--json"] { args.push(arg.clone()) }
+            let r = run_cli(args)?
+            assert r.status == 1
+            let skipped = if with_excluded { "${excluded},${missing}" } else { missing.clone() }
+            let shown = compact(r.out)?
+            assert shown.starts_with("[${skipped},{\"status\":\"failed\",\"error\":\"")
+            assert shown.contains("--rename installs one skill")
+            // The skipped skills and one failure, and no other row.
+            assert std.text.split(shown, "\"status\":").len() == (if with_excluded { 4 } else { 3 })
+            assert !std.sys.Fs.exists("/project/skills-lock.json")?
+        }
+    }
+}
+
+test "skips explicit SKILLS_CONFIG with --no-config while honoring curated env overrides, for add" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([("SKILLS_CONFIG", "/custom.yaml"), ("INSTALL_INTERNAL_SKILLS", "1")])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/project")?
+        write_file("/custom.yaml", "agents:\n  include: [claude-code]\n")?
+        write_file("/source/skills/demo-skill/SKILL.md", "---\nname: demo-skill\ndescription: Demo\nmetadata:\n  internal: true\n---\n")?
+        // The settings allow only Claude Code.
+        assert run_cli(["add", "/source", "-a", "universal", "-y"])?.status == 1
+        assert !has_file("/project/.agents/skills/demo-skill/SKILL.md")
+        assert run_cli(["add", "/source", "-a", "universal", "-y", "--no-config"])?.status == 0
+        assert has_file("/project/.agents/skills/demo-skill/SKILL.md")
+    }
+}
+
+test "applies global scope: global to `skills add` and `skills list`, overridden by -p" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        make_skills(["demo-skill"])?
+        write_file("/home/u/.config/skills/config.yaml", "scope: global\nagents:\n  default: [claude-code]\n")?
+        std.sys.Fs.make_dir_all("/home/u/.claude")?
+        assert run_cli(["add", "/source", "-y"])?.status == 0
+        assert has_file("/home/u/.claude/skills/demo-skill/SKILL.md")
+        assert !has_file("/project/.claude/skills/demo-skill/SKILL.md")
+        assert run_cli(["list", "--json"])?.out.contains("\"demo-skill\"")
+        assert std.text.trim(run_cli(["list", "-p", "--json"])?.out) == "[]"
+    }
+}
+
+test "rejects colliding install names before writing and honors lockfile: false" {
+    let text = "---\nname: Code Review\ndescription: Review code.\n---\n# Review\n"
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(skill_site("code-review", text))?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let file = "/project/.agents/skills/code-review/SKILL.md"
+        let existing = "---\nname: Code Review\ndescription: Existing\n---\n"
+        let lock = r#"{"version":2,"skills":{"Code Review":{"source":"local","sourceType":"local","computedHash":"abc"}}}"#
+        write_file(file, existing)?
+        write_file("/project/skills-lock.json", lock)?
+        let args: Vec<str> = ["add", "https://registry.example.com", "-a", "universal", "-y"]
+        let r = run_cli(args)?
+        assert r.status == 1
+        assert "${r.out}${r.err}".contains("SKILLS_INSTALL_NAME_COLLISION")
+        assert std.sys.Fs.read_text(file)? == existing
+        assert std.sys.Fs.read_text("/project/skills-lock.json")? == lock
+
+        write_file("/project/skills-lock.json", "{not valid json")?
+        args.push("--no-lockfile")
+        assert run_cli(args)?.status == 0
+        assert std.sys.Fs.read_text(file)? == text
+        assert std.sys.Fs.read_text("/project/skills-lock.json")? == "{not valid json"
+    }
+}
+
+test "skips a missing project agent directory for well-known copy installs and hashes written copies" {
+    let text = skill_text("copy-well-known-skill")
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(skill_site("copy-well-known-skill", text))?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/project")?
+        let ctx = new_context([], "/project", "1.0.0")?
+        let found = bskills.sources.fetch_all_well_known_skills("https://registry.example.com", bskills.sources.WellKnownOptions { include_internal: false, max_index_bytes: 1_000_000 })?
+        let skills = [well_known_source_skill(skill) for skill in found]
+        let results = ctx.install_to_targets(skills, InstallPlacement { targets: build_install_targets(["trae", "amp"], [.None]), mode: .Copy })?
+        assert results[0].result.skipped
+        assert !results[1].result.skipped
+        assert !std.sys.Fs.exists("/project/.trae")?
+        let installed = ctx.collect_installed(skills, results)?
+        assert installed.len() == 1
+        assert installed[0].hash.len == 64
+    }
+}
+
+test "preserves lowercase skill.md paths and tracks renamed lock hashes (#1220)" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/project/.claude")?
+        write_file("/root-repo/skill.md", skill_text("logs-support"))?
+        write_file("/repo/logs-support/skill.md", skill_text("logs-support"))?
+        let ctx = new_context([], "/project", "1.0.0")?
+        let at_root = ctx.fetch_source(SourceRequest { parsed: local_source("/root-repo") }).select_skills([])?
+        let resolved = ResolvedSkills { skills: at_root, temp_dir: .Some("/root-repo") }
+        assert resolved.repo_path(resolved.skills[0]) == .Some("skill.md")
+
+        let found = ctx.fetch_source(SourceRequest { parsed: local_source("/repo") }).select_skills([])?
+        let renamed: Vec<SourceSkill> = [found[0].renamed("renamed-logs")]
+        let results = ctx.install_to_targets(renamed, InstallPlacement { targets: build_install_targets(["claude-code"], [.None]), mode: .Copy })?
+        assert results[0].result.success
+        let hash = ctx.source_skill_hash(renamed[0])?
+        assert bskills.lock.locked_skill_state(hash, results[0].result.canonical_path ?? results[0].result.path) == .Tracked
+    }
+}
+
+/// A skill whose index entry points to `skill` in `repo`.
+priv fn pointing_skill(repo: str, skill: str, tree_hash: str) -> bskills.sources.WellKnownSkill fails { std.json.Bad } {
+    let entry = "{\"name\":\"stageshow\",\"source\":{\"repo\":\"${repo}\",\"skill\":\"${skill}\",\"treeHash\":\"${tree_hash}\"}}"
+    bskills.sources.WellKnownSkill {
+        name: "stageshow", description: "Faux product UI", content: "", install_name: "stageshow", metadata: .Null, files: [],
+        source_url: "https://skills.sh/p/abc/.well-known/skills/stageshow/SKILL.md",
+        entry: bskills.sources.WellKnownEntry {
+            name: "stageshow", description: "Faux product UI", location: .Files { files: ["SKILL.md"], base_url: "https://skills.sh/p/abc", well_known_path: ".well-known/skills" }, index_entry: bskills.lock.parse_js_json(entry)?,
+        },
+    }
+}
+
+test "reads pack skill pointers and computes skills.sh tree hashes" {
+    let hash = "a".repeat(64)
+    let pointer = pack_skill_pointer(pointing_skill("benjitaylor/skills", "stageshow", hash)?) ?? fail std.NotFound {}
+    assert [pointer.repo, pointer.skill, pointer.tree_hash] == ["benjitaylor/skills", "stageshow", hash.clone()]
+    assert pack_skill_pointer(pointing_skill("../skills", "stageshow", hash)?) is .None
+    assert pack_skill_pointer(pointing_skill("owner/repo", "../x", hash)?) is .None
+    assert pack_skill_pointer(pointing_skill("owner/repo", "stageshow", "abc")?) is .None
+}
