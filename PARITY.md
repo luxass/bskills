@@ -80,7 +80,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `tests/remove-telemetry-source.test.ts` | 4 | 0 | pending |  |
 | `tests/rename-telemetry.test.ts` | 9 | 0 | pending |  |
 | `tests/rename.test.ts` | 3 | 0 | pending |  |
-| `tests/sanitize-terminal.test.ts` | 9 | 8 | partial | the archive path diagnostic belongs to the download source |
+| `tests/sanitize-terminal.test.ts` | 9 | 9 | ported | the archive path case is in `src/sources/archive_tests.blood`, without its time limit |
 | `tests/skill-discovery.test.ts` | 13 | 12 | partial | the lowercase `skill.md` case still needs its `add` pipeline half; the GitHub tree halves are in `src/sources/tree_skills_tests.blood` |
 | `tests/skill-hash.test.ts` | 4 | 4 | ported |  |
 | `tests/skill-matching.test.ts` | 4 | 4 | ported |  |

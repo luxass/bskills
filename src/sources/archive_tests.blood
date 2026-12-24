@@ -119,3 +119,9 @@ test "every changed byte of an archive reads or is refused without a trap" {
         assert refusal == "read" || refusal.starts_with("SKILLS_ARCHIVE_")
     }
 }
+
+test "sanitizes long unsafe archive paths with repeated unterminated escapes" {
+    let problem = unsafe_archive_path("../${"\u{1b}]\u{1b}P\u{1b}^\u{1b}_".repeat(7_500)}evil")
+    assert !problem.why.contains("\u{1b}")
+    assert problem.why.contains("../evil")
+}
