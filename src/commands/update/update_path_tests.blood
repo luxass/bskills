@@ -281,3 +281,28 @@ test "check reports local changes and update reinstalls a skill whose folder was
         assert std.sys.Fs.exists(file)?
     }
 }
+
+test "keeps the old copy and lock entry when an update cannot be written" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        install_alpha(root)?
+        let lock = std.sys.Fs.read_text("$root/project/skills-lock.json")?
+        let old = std.sys.Fs.read_text(claude_file(root, "alpha"))?
+        publish(root, [team_skill("alpha", "# alpha updated")])?
+        let agent_dir = "$root/project/.claude/skills"
+        for dir in ["${agent_dir}/alpha", agent_dir.clone()] { test_chmod("555", dir)? }
+        let r = cli(root, ["update", "-p", "-y"])?
+        for dir in [agent_dir.clone(), "${agent_dir}/alpha"] { test_chmod("755", dir)? }
+        assert r.status == 1
+        assert !r.out.contains("Updated alpha")
+        assert std.sys.Fs.read_text(claude_file(root, "alpha"))? == old
+        assert std.sys.Fs.read_text("$root/project/skills-lock.json")? == lock
+
+        assert cli(root, ["update", "-p", "-y"])?.status == 0
+        assert std.sys.Fs.read_text(claude_file(root, "alpha"))?.contains("# alpha updated")
+    }
+}
