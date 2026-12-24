@@ -1,0 +1,148 @@
+/// Removes terminal escapes from untrusted text (CWE-150) and turns skill names into safe folder names.
+namespace bskills.skills
+
+priv const ESC: u8 = 0x1b
+
+/// The longest folder name, in bytes, that common file systems accept.
+priv const MAX_NAME_BYTES: u64 = 255
+
+/// The first `ESC \` at or after `from`, or the length of `bytes` when there is none.
+priv fn find_st(bytes: [u8], from: u64) -> u64 { std.bytes.find(bytes, from, bytes.len(), "\x1b\\") }
+
+/// Where the escape sequence at `at` ends. `next_bel` and `next_st` cache the next terminators, so
+/// that many unterminated openers cost linear time.
+priv fn escape_end(bytes: [u8], at: u64, mut next_bel: Option<u64>, mut next_st: Option<u64>) -> u64 {
+    let len = bytes.len()
+    if at + 1 >= len { return len }
+    let start = at + 2
+    let next = bytes[at + 1]
+    let is_osc = next == ']'
+    if is_osc || next == 'P' || next == '^' || next == '_' {
+        if (next_st ?? 0) < start { next_st = .Some(find_st(bytes, start)) }
+        let st = next_st ?? len
+        if is_osc {
+            if (next_bel ?? 0) < start { next_bel = .Some(std.bytes.find_byte(bytes, start, len, 0x07)) }
+            let bel = next_bel ?? len
+            if bel < st { return bel + 1 }
+        }
+        // An unterminated sequence loses only its opener.
+        return if st < len { st + 2 } else { start }
+    }
+    if next == '[' {
+        let j = start
+        while j < len && bytes[j] >= 0x30 && bytes[j] <= 0x3f { j += 1 }
+        while j < len && bytes[j] >= 0x20 && bytes[j] <= 0x2f { j += 1 }
+        return if j < len && bytes[j] >= 0x40 && bytes[j] <= 0x7e { j + 1 } else { start }
+    }
+    // A lone ESC goes too, so that the next character cannot form a new sequence with it.
+    if next >= 0x20 && next <= 0x7e { start } else { at + 1 }
+}
+
+/// `text` without terminal escape sequences and control characters. Tab and line feed stay.
+pub fn strip_terminal_escapes(text: str) -> str {
+    let bytes: [u8] = text
+    let len = bytes.len()
+    let out = ""
+    let kept_from: u64 = 0
+    let next_bel: Option<u64> = .None
+    let next_st: Option<u64> = .None
+    let i: u64 = 0
+    while i < len {
+        let b = bytes[i]
+        let end = if b == ESC {
+            escape_end(bytes, i, mut next_bel, mut next_st)
+        } else if (b < 0x20 && b != '\t' && b != '\n') || b == 0x7f {
+            i + 1
+        } else if b == 0xc2 && i + 1 < len && bytes[i + 1] < 0xa0 {
+            // U+0080 to U+009F, the C1 controls.
+            i + 2
+        } else {
+            i
+        }
+        if end == i {
+            i += 1
+            continue
+        }
+        out.push(text[kept_from..i])
+        i = end
+        kept_from = end
+    }
+    if kept_from == 0 { return text.clone() }
+    out.push(text[kept_from..len])
+    out
+}
+
+/// One line of untrusted text that is safe to print.
+pub fn sanitize_metadata(text: str) -> str {
+    let stripped = strip_terminal_escapes(text)
+    let out = ""
+    let in_break = false
+    // Carriage returns are gone already, so only line feeds are left to join.
+    for c in stripped.chars() {
+        if c == '\n' {
+            if !in_break { out.push(" ") }
+            in_break = true
+        } else {
+            in_break = false
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    bskills.utils.trim_js(out)
+}
+
+/// A folder name for a skill named in another script (`代码审查`), cut to 255 bytes between graphemes.
+priv fn sanitize_non_ascii_name(normalized: str) -> str {
+    let cleaned = ""
+    // At a segment start, hyphens and marks have nothing to attach to.
+    let at_start = true
+    let pending_hyphen = false
+    for c in normalized.chars() {
+        if !bskills.utils.is_letter_mark_or_number(c) {
+            if !at_start { pending_hyphen = true }
+            continue
+        }
+        if (at_start || pending_hyphen) && bskills.utils.is_mark(c) { continue }
+        if pending_hyphen { cleaned.push("-") }
+        pending_hyphen = false
+        at_start = false
+        std.text.push_scalar(mut cleaned, c)
+    }
+    let end: u64 = 0
+    while end < cleaned.len() {
+        let next = std.text.next_grapheme(cleaned, end)
+        if next > MAX_NAME_BYTES { break }
+        end = next
+    }
+    while end > 0 && cleaned.byte(end - 1) == '-' { end -= 1 }
+    cleaned[0..end].clone()
+}
+
+/// A lowercase folder name for the skill `name` that cannot leave its parent folder.
+pub fn sanitize_name(name: str) -> str {
+    // NFC makes the decomposed names that macOS gives match composed ones.
+    let normalized = bskills.utils.nfc(bskills.utils.to_lowercase(name))
+    let hyphenated = ""
+    let in_gap = false
+    for c in normalized.chars() {
+        let keep = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_'
+        if keep {
+            std.text.push_scalar(mut hyphenated, c)
+        } else if !in_gap {
+            hyphenated.push("-")
+        }
+        in_gap = !keep
+    }
+    let start: u64 = 0
+    let end = hyphenated.len()
+    while start < end && (hyphenated.byte(start) == '.' || hyphenated.byte(start) == '-') { start += 1 }
+    while end > start && (hyphenated.byte(end - 1) == '.' || hyphenated.byte(end - 1) == '-') { end -= 1 }
+    let has_alnum = false
+    for i in start..end {
+        if std.text.is_ascii_alnum(hyphenated.byte(i)) { has_alnum = true }
+    }
+    if end > start + MAX_NAME_BYTES { end = start + MAX_NAME_BYTES }
+    if has_alnum { return hyphenated[start..end].clone() }
+    let other_script = sanitize_non_ascii_name(normalized)
+    if other_script != "" { return other_script }
+    if end > start { hyphenated[start..end].clone() } else { "unnamed-skill" }
+}
