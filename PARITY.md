@@ -14,8 +14,8 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `e2e/package.e2e.ts` | 8 | 0 | n/a | npm tarball |
 | `e2e/rename.e2e.ts` | 6 | 0 | pending |  |
 | `e2e/well-known.e2e.ts` | 3 | 0 | pending |  |
-| `src/agents/definitions.test.ts` | 14 | 0 | pending |  |
-| `src/agents/detect.test.ts` | 4 | 0 | pending |  |
+| `src/agents/definitions.test.ts` | 14 | 11 | partial | capability helpers, path table and discovery cases need the installer and discovery |
+| `src/agents/detect.test.ts` | 4 | 4 | ported |  |
 | `src/api/search.test.ts` | 3 | 0 | pending |  |
 | `src/cli.test.ts` | 3 | 0 | pending |  |
 | `src/commands/add/add-global-scope.test.ts` | 2 | 0 | pending |  |

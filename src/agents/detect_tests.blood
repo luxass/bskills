@@ -1,0 +1,60 @@
+namespace bskills.agents
+
+/// The running agent with only `env` set.
+priv fn running_with(env: Vec<(str, str)>) -> str {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        for pair in env { std.sys.Env.Test.set(pair.0, pair.1) }
+        detect_running_agent() ?? "none"
+    }
+}
+
+test "does not treat Cursor integrated terminal (CURSOR_TRACE_ID only) as agent" {
+    assert running_with([("CURSOR_TRACE_ID", "trace-123"), ("CURSOR_AGENT", ""), ("CURSOR_EXTENSION_HOST_ROLE", "")]) == "none"
+}
+
+test "treats Cursor agent execution (agent-exec role) as agent" {
+    assert running_with([("CURSOR_TRACE_ID", "trace-123"), ("CURSOR_EXTENSION_HOST_ROLE", "agent-exec")]) == "cursor-cli"
+}
+
+test "maps a versioned Claude Code AI_AGENT value to claude-code" {
+    for name in ["claude-code_2-1-326_agent", "claude-code", "claude"] {
+        assert agent_id_of_running_agent(name) == .Some("claude-code")
+    }
+}
+
+test "returns null for an unknown agent, with or without a version" {
+    assert agent_id_of_running_agent("unknown-agent") is .None
+    assert agent_id_of_running_agent("unknown-agent_1-0-0_agent") is .None
+}
+
+test "each variable that @vercel/detect-agent reads names its agent" {
+    let cases = [
+        ("AI_AGENT", " my-agent ", "my-agent"),
+        ("AI_AGENT", "github-copilot-cli", "github-copilot"),
+        ("AI_AGENT", "cursor", "none"),
+        ("AI_AGENT", "  ", "none"),
+        ("CURSOR_AGENT", "1", "cursor-cli"),
+        ("GEMINI_CLI", "1", "gemini"),
+        ("CODEX_SANDBOX", "1", "codex"),
+        ("CODEX_CI", "1", "codex"),
+        ("CODEX_THREAD_ID", "1", "codex"),
+        ("ANTIGRAVITY_AGENT", "1", "antigravity"),
+        ("AUGMENT_AGENT", "1", "augment-cli"),
+        ("OPENCODE", "1", "opencode"),
+        ("OPENCODE", "0", "none"),
+        ("OPENCODE_CLIENT", "cli", "opencode"),
+        ("CLAUDECODE", "1", "claude"),
+        ("CLAUDE_CODE", "1", "claude"),
+        ("CLAUDE_CODE_IS_COWORK", "1", "none"),
+        ("REPL_ID", "1", "replit"),
+        ("COPILOT_MODEL", "1", "github-copilot"),
+        ("COPILOT_ALLOW_ALL", "1", "github-copilot"),
+        ("COPILOT_GITHUB_TOKEN", "1", "github-copilot"),
+    ]
+    for case in cases { assert running_with([(case.0.clone(), case.1.clone())]) == case.2 }
+    assert running_with([("CLAUDECODE", "1"), ("CLAUDE_CODE_IS_COWORK", "1")]) == "cowork"
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/opt/.devin")?
+        assert detect_running_agent() == .Some("devin")
+    }
+}
