@@ -1,0 +1,132 @@
+namespace bskills.agents
+
+// The expected text is what upstream's code printed for the same input, with yaml 2.
+priv const EVE_SOURCE: str = "---\nname: demo\ndescription: \"Uses: colons\"\nlicense: MIT\ncompatibility: [a, b]\nversion: \"2\"\nargument-hint: <arg>\nallowed-tools: Bash\nmetadata:\n  author: \"it's \\\"me\\\"\"\n  internal: true\n  empty: {}\n  none: []\n  rev: \"2\"\n  semver: 1.0.0\n  dash: \"- x\"\n  hash: \"a #b\"\n  nested:\n    list: [1, {a: 1, b: [x]}, [y, z]]\n    nil: null\n---\n\n# Body\n"
+priv const EVE_EXPECTED: str = "---\nname: demo\ndescription: \"Uses: colons\"\nlicense: MIT\ncompatibility:\n  - a\n  - b\nversion: \"2\"\nmetadata:\n  author: it's \"me\"\n  internal: true\n  empty: {}\n  none: []\n  rev: \"2\"\n  semver: 1.0.0\n  dash: \"- x\"\n  hash: \"a #b\"\n  nested:\n    list:\n      - 1\n      - a: 1\n        b:\n          - x\n      - - y\n        - z\n    nil: null\n---\n# Body\n"
+
+test "Eve's SKILL.md keeps only accepted frontmatter, as nested YAML" {
+    assert strip_ignored_eve_frontmatter(EVE_SOURCE)? == EVE_EXPECTED
+    assert strip_ignored_eve_frontmatter("---\nallowed-tools: Bash\n---\n\nBody")? == "Body"
+    assert strip_ignored_eve_frontmatter("No frontmatter")? == "No frontmatter"
+}
+
+test "Eve's frontmatter strings read back unchanged" {
+    for text in ["true", "12", "", " lead", "two\nlines", "a: b", "say \"hi\" it's", "back\\slash \"q\"", "@x", "#x", "end:"] {
+        let raw = "---\nname: ${std.json.encode(text)}\ndescription: d\n---\n"
+        assert bskills.skills.parse_frontmatter(strip_ignored_eve_frontmatter(raw)?)?.text("name") == .Some(text.clone())
+    }
+}
+
+test "installs disk skills to agent/skills without unsupported name frontmatter" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        make_eve_project()?
+        put("/tmp/src/s/SKILL.md", "---\nname: test-skill\ndescription: Test skill\nargument-hint: x\n---\n# Test\n")?
+        let result = install_skill_for_agent(skill_at("test-skill", "/tmp/src/s"), spec_of("eve")?, test_host(), InstallOptions {})
+        assert result.success && result.path == "/tmp/project/agent/skills/test-skill"
+        assert result.canonical_path == .Some(result.path.clone())
+        assert std.sys.Fs.read_text("${result.path}/SKILL.md")? == "---\nname: test-skill\ndescription: Test skill\n---\n# Test\n"
+        assert !path_exists("/tmp/project/.agents")
+    }
+}
+
+test "installs blob skills without unsupported name frontmatter" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        make_eve_project()?
+        let files: Vec<SkillFile> = [text_file("SKILL.md", "---\nname: blob\ndescription: Blob skill\nhooks: x\n---\n# Blob\n")]
+        let result = install_blob_skill_for_agent("blob", files, spec_of("eve")?, test_host(), InstallOptions { mode: .Copy })
+        assert result.success && result.path == "/tmp/project/agent/skills/blob"
+        assert std.sys.Fs.read_text("${result.path}/SKILL.md")? == "---\nname: blob\ndescription: Blob skill\n---\n# Blob\n"
+    }
+}
+
+test "installs a blob skill without SKILL.md as one flat file" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        make_eve_project()?
+        let files: Vec<SkillFile> = [text_file("notes.txt", "x"), text_file("guide.md", "---\nname: g\nhooks: x\n---\nGuide\n")]
+        let result = install_blob_skill_for_agent("../Flat", files, spec_of("eve")?, test_host(), InstallOptions {})
+        assert result.success && result.mode == .Copy && result.path == "/tmp/project/agent/skills/flat.md"
+        assert std.sys.Fs.read_text(result.path)? == "---\nname: g\n---\nGuide\n"
+    }
+}
+
+test "discovers subagent directories under agent/subagents, sorted" {
+    provide { std.sys.MemFs } {
+        for name in ["writer", "research"] { std.sys.Fs.make_dir_all("/tmp/project/agent/subagents/$name")? }
+        put("/tmp/project/agent/subagents/notes.txt", "x")?
+        assert get_eve_subagents("/tmp/project") == ["research", "writer"]
+    }
+}
+
+test "returns no subagents when agent/subagents is absent" {
+    provide { std.sys.MemFs } {
+        make_eve_project()?
+        assert get_eve_subagents("/tmp/project").len() == 0
+    }
+}
+
+test "resolves the base dir to the subagent skills directory" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let eve = spec_of("eve")?
+        assert eve.base_dir(false, test_host(), .Some("research")) == "/tmp/project/agent/subagents/research/skills"
+        assert eve.base_dir(false, test_host()) == "/tmp/project/agent/skills"
+    }
+}
+
+test "sanitizes subagent names to prevent path traversal" {
+    let dir = get_eve_subagent_skills_dir("../../etc", "/tmp/project")
+    assert std.text.starts_with(dir, "/tmp/project/agent/subagents/") && !std.text.contains(dir, "..")
+}
+
+test "installs a disk skill into a subagent skills directory" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        make_eve_project()?
+        let options = InstallOptions { mode: .Copy, subagent: .Some("research") }
+        let result = install_skill_for_agent(make_skill("sub")?, spec_of("eve")?, test_host(), options)
+        assert result.success && result.path == "/tmp/project/agent/subagents/research/skills/sub"
+        assert std.text.contains(std.sys.Fs.read_text("${result.path}/SKILL.md")?, "description: test")
+        assert !path_exists("/tmp/project/agent/skills/sub")
+    }
+}
+
+test "installs a blob skill into a subagent skills directory" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        make_eve_project()?
+        let options = InstallOptions { mode: .Copy, subagent: .Some("research") }
+        let result = install_blob_skill_for_agent("sub", [text_file("SKILL.md", skill_md("sub"))], spec_of("eve")?, test_host(), options)
+        assert result.success && result.path == "/tmp/project/agent/subagents/research/skills/sub"
+        assert path_exists("${result.path}/SKILL.md")
+    }
+}
+
+test "reports skills as installed per subagent via isSkillInstalled" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        make_eve_project()?
+        let eve = spec_of("eve")?
+        let options = InstallOptions { mode: .Copy, subagent: .Some("research") }
+        assert install_skill_for_agent(make_skill("present")?, eve, test_host(), options).success
+        assert is_skill_installed("present", eve, false, test_host(), .Some("research"))
+        assert !is_skill_installed("present", eve, false, test_host())
+        assert !is_skill_installed("present", eve, true, test_host())
+    }
+}
+
+test "scans subagent directories when listing installed skills" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        make_eve_project()?
+        put("/tmp/project/agent/subagents/research/skills/listed/SKILL.md", skill_md("listed"))?
+        let found = list_installed_skills(test_host(), detect_installed_agents(test_host()), ListOptions { global: .Some(false) })
+        assert found.skills.len() == 1 && found.skills[0].name == "listed" && found.skills[0].agents == ["eve"]
+    }
+}
+
+test "keeps name/version/metadata when writing the universal eve copy" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        make_eve_project()?
+        put("/tmp/src/full/SKILL.md", "---\nname: full\ndescription: d\nversion: 1.2.0\nmetadata:\n  author: me\n---\n# Full\n")?
+        let result = install_skill_for_agent(skill_at("full", "/tmp/src/full"), spec_of("eve")?, test_host(), InstallOptions { mode: .Copy })
+        assert result.success
+        assert std.sys.Fs.read_text("${result.path}/SKILL.md")? == std.sys.Fs.read_text("/tmp/src/full/SKILL.md")?
+        let found = list_installed_skills(test_host(), ["eve"], ListOptions { global: .Some(false) })
+        assert found.skills.any({ skill => skill.name == "full" })
+    }
+}

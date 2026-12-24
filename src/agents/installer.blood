@@ -1,0 +1,299 @@
+/// Installing one skill for one agent.
+namespace bskills.agents
+
+@derive(Eq, Show, Copy)
+pub enum InstallMode {
+    /// Copies to the shared folder and links the agents' folders to it.
+    Symlink,
+    /// Copies into each agent's folder.
+    Copy,
+    /// Links the shared folder to the skill's source, and the agents' folders to the shared one.
+    Link,
+}
+
+/// The name that messages and lock files use for `mode`.
+pub fn InstallMode.id(mode: InstallMode) -> str {
+    match mode {
+        .Symlink => "symlink",
+        .Copy => "copy",
+        .Link => "link",
+    }
+}
+
+pub struct InstallOptions {
+    pub global: bool = false,
+    pub mode: InstallMode = .Symlink,
+    /// Installs into this Eve subagent.
+    pub subagent: Option<str> = .None,
+    /// Creates the agent's missing project folder, because the user named the agent.
+    pub create_missing_agent_root: bool = false,
+    /// The shared copy was already written in this run.
+    pub canonical_already_prepared: bool = false,
+    /// The folders that this run cloned. A skill's symlinks may point anywhere inside its clone.
+    pub clones: bskills.sources.CloneRoots = bskills.sources.CloneRoots.new(),
+}
+
+@derive(Eq, Show)
+pub struct InstallResult {
+    pub success: bool,
+    pub path: str,
+    pub canonical_path: Option<str> = .None,
+    pub mode: InstallMode,
+    /// The link could not be made, so the agent got a copy.
+    pub symlink_failed: bool = false,
+    pub skipped: bool = false,
+    /// Skipped because the project does not use the agent.
+    pub missing_agent_project_directory: bool = false,
+    pub error: Option<str> = .None,
+    pub warnings: Vec<bskills.core.Diag> = [],
+}
+
+/// What gets installed.
+priv enum InstallSource {
+    Folder(str),
+    Files(Vec<SkillFile>),
+}
+
+priv fn InstallSource.folder(source: InstallSource) -> Option<str> {
+    match source {
+        .Folder(path) => .Some(path.clone()),
+        .Files(_) => .None,
+    }
+}
+
+priv fn install_failure(path: str, mode: InstallMode, error: str) -> InstallResult {
+    InstallResult { success: false, path: path.clone(), mode, error: .Some(error.clone()) }
+}
+
+priv fn global_unsupported(spec: AgentSpec, mode: InstallMode) -> InstallResult {
+    install_failure("", mode, "${spec.display_name} does not support global skill installation")
+}
+
+priv fn io_error_text(e: std.sys.IoError) -> str { "${e.kind}: ${bskills.skills.sanitize_metadata(e.path)}" }
+
+/// Installs the skill in `skill.path` for the agent.
+pub fn install_skill_for_agent(skill: bskills.core.Skill, spec: AgentSpec, host: Host, options: InstallOptions) -> InstallResult
+    needs { std.sys.Env, std.sys.Fs } {
+    let name = if skill.name == "" { base_name(skill.path) } else { skill.name.clone() }
+    install_for_agent(name, .Folder(host.resolve(skill.path)), spec, host, options)
+}
+
+/// Installs a skill from a well-known endpoint, whose files are in memory.
+pub fn install_well_known_skill_for_agent(install_name: str, files: Vec<SkillFile>, spec: AgentSpec, host: Host, options: InstallOptions) -> InstallResult
+    needs { std.sys.Env, std.sys.Fs } {
+    install_for_agent(install_name, .Files(files.clone()), spec, host, options)
+}
+
+/// Installs a skill whose files were downloaded without a clone.
+pub fn install_blob_skill_for_agent(install_name: str, files: Vec<SkillFile>, spec: AgentSpec, host: Host, options: InstallOptions) -> InstallResult
+    needs { std.sys.Env, std.sys.Fs } {
+    if spec.supports_flat_markdown_skill && !files.any({ file => is_skill_md(base_name(file.path)) }) {
+        return install_flat_skill(install_name, files, spec, host, options)
+    }
+    let kept: Vec<SkillFile> = []
+    for file in files {
+        if !bskills.skills.is_excluded_path(file.path) { kept.push(file.clone()) }
+    }
+    install_for_agent(install_name, .Files(kept), spec, host, options)
+}
+
+/// Installs a skill without `SKILL.md` as one `<name>.md` file.
+priv fn install_flat_skill(install_name: str, files: Vec<SkillFile>, spec: AgentSpec, host: Host, options: InstallOptions) -> InstallResult
+    needs { std.sys.Env, std.sys.Fs } {
+    if options.global && !spec.supports_global_install() { return global_unsupported(spec, options.mode) }
+    let base = spec.base_dir(options.global, host, options.subagent)
+    let path = join_path(base, "${bskills.skills.sanitize_name(install_name)}.md")
+    if !host.is_path_safe(base, path) { return install_failure(path, options.mode, unsafe_skill_name().why) }
+    let raw: Vec<u8> = []
+    for file in files {
+        if std.text.ends_with(std.text.ascii_lower_str(base_name(file.path)), ".md") {
+            raw = file.contents.clone()
+            break
+        }
+    }
+    try {
+        let text = std.text.from_utf8(raw)?
+        if spec.rewrites_skill_md && raw.len() > 0 { text = strip_ignored_eve_frontmatter(text)? }
+        std.sys.Fs.make_dir_all(base)?
+        std.sys.Fs.remove_tree(path)?
+        write_file(path, std.bytes.of_str(text).view_of(), false)?
+        InstallResult { success: true, path: path.clone(), mode: .Copy }
+    } catch {
+        std.sys.IoError { kind, path: at } => install_failure(path, options.mode, io_error_text(std.sys.IoError { kind, path: at })),
+        std.Malformed { .. } => install_failure(path, options.mode, "The skill file is not valid UTF-8"),
+        yaml.Error { .. } => install_failure(path, options.mode, "The skill's frontmatter is not valid YAML"),
+    }
+}
+
+priv fn install_for_agent(name: str, source: InstallSource, spec: AgentSpec, host: Host, options: InstallOptions) -> InstallResult
+    needs { std.sys.Env, std.sys.Fs } {
+    if options.global && !spec.supports_global_install() { return global_unsupported(spec, options.mode) }
+    let folder = bskills.skills.sanitize_name(name)
+    let agent_base = spec.base_dir(options.global, host, options.subagent)
+    let agent_dir = join_path(agent_base, folder)
+    let owns_canonical = spec.owns_canonical_dir && options.mode == .Symlink
+    let canonical_base = if owns_canonical { agent_base.clone() } else { get_canonical_skills_dir(options.global, host) }
+    let canonical_dir = join_path(canonical_base, folder)
+    if !host.is_path_safe(canonical_base, canonical_dir) || !host.is_path_safe(agent_base, agent_dir) {
+        return install_failure(agent_dir, options.mode, unsafe_skill_name().why)
+    }
+    let warnings: Vec<bskills.core.Diag> = []
+    let result = try {
+        install_to_dirs(source, spec, host, options, agent_dir, canonical_dir, mut warnings)?
+    } catch {
+        bskills.core.Diag { why, .. } => install_failure(agent_dir, options.mode, why),
+        std.sys.IoError { kind, path } => install_failure(agent_dir, options.mode, io_error_text(std.sys.IoError { kind, path })),
+        std.Malformed { .. } => install_failure(agent_dir, options.mode, "SKILL.md is not valid UTF-8"),
+        yaml.Error { .. } => install_failure(agent_dir, options.mode, "The frontmatter of SKILL.md is not valid YAML"),
+    }
+    result.warnings = warnings
+    result
+}
+
+/// Whether installing to `agent_dir` would destroy the source, which `agent_dir` reaches through a
+/// linked parent folder. Upstream compares only the written paths and loses the source here.
+priv fn destroys_source(source: str, agent_dir: str, canonical_dir: str, mode: InstallMode, host: Host) -> bool
+    needs { std.sys.Fs } {
+    let real = bskills.utils.real_path(source) catch { std.sys.IoError { .. } => return false }
+    let at = resolve_parent_symlinks(agent_dir)
+    if !host.paths_overlap(real, at) { return false }
+    // An agent folder that already is the source needs no link, so nothing gets replaced.
+    match mode {
+        .Copy => true,
+        .Symlink => real != at || real != resolve_parent_symlinks(canonical_dir),
+        .Link => real != at,
+    }
+}
+
+priv fn install_to_dirs(
+    source: InstallSource,
+    spec: AgentSpec,
+    host: Host,
+    options: InstallOptions,
+    agent_dir: str,
+    canonical_dir: str,
+    mut warnings: Vec<bskills.core.Diag>,
+) -> InstallResult
+    needs { std.sys.Fs } fails { bskills.core.Diag, std.sys.IoError, std.Malformed, yaml.Error } {
+    let folder = source.folder()
+    // Upstream reports every in-memory install that is not a copy as a symlink install.
+    let mode: InstallMode = if folder is .Some(_) { options.mode } else { .Symlink }
+    if folder is .Some(path) {
+        if host.paths_overlap(path, agent_dir) || destroys_source(path, agent_dir, canonical_dir, options.mode, host) {
+            return InstallResult { success: true, path: agent_dir.clone(), mode: options.mode, skipped: true }
+        }
+    }
+    let skip_agent_dir = should_skip_project_agent_dir(spec, host.cwd, options)
+    if options.mode == .Copy {
+        if !skip_agent_dir { source.write_to(agent_dir, spec, host, options, mut warnings)? }
+        return InstallResult {
+            success: true,
+            path: agent_dir.clone(),
+            mode: .Copy,
+            skipped: skip_agent_dir,
+            missing_agent_project_directory: skip_agent_dir,
+        }
+    }
+    if spec.owns_canonical_dir && options.mode == .Symlink && skip_agent_dir {
+        return InstallResult {
+            success: true,
+            path: agent_dir.clone(),
+            mode,
+            skipped: true,
+            missing_agent_project_directory: true,
+        }
+    }
+
+    let result = InstallResult { success: true, path: canonical_dir.clone(), canonical_path: .Some(canonical_dir.clone()), mode }
+    let source_is_canonical = false
+    if folder is .Some(path) {
+        let real = bskills.utils.real_path(path) catch { std.sys.IoError { .. } => path.clone() }
+        let real_canonical = resolve_parent_symlinks(canonical_dir)
+        source_is_canonical = path == canonical_dir || real == real_canonical
+        if !source_is_canonical && (host.paths_overlap(path, canonical_dir) || host.paths_overlap(real, real_canonical)) {
+            result.skipped = true
+            return result
+        }
+    }
+
+    let reads_canonical = options.global && spec.reads_canonical_globally()
+    let skip_canonical_write = source_is_canonical || options.canonical_already_prepared
+    // Both targets are checked before the first write, so that a refusal changes nothing.
+    if !skip_canonical_write { assert_not_category_dir(canonical_dir)? }
+    if !reads_canonical && !skip_agent_dir { assert_not_category_dir(agent_dir)? }
+
+    if !skip_canonical_write {
+        let linked = false
+        if options.mode == .Link {
+            if folder is .Some(path) { linked = create_symlink(path, canonical_dir, host)? }
+        }
+        if !linked { source.write_to(canonical_dir, spec, host, options, mut warnings)? }
+    }
+    if reads_canonical { return result }
+    if skip_agent_dir {
+        result.skipped = true
+        result.missing_agent_project_directory = true
+        return result
+    }
+    result.path = agent_dir.clone()
+    if !create_symlink(canonical_dir, agent_dir, host)? {
+        source.write_to(agent_dir, spec, host, options, mut warnings)?
+        result.symlink_failed = true
+    }
+    result
+}
+
+/// Replaces `dir` with the skill.
+priv fn InstallSource.write_to(
+    source: InstallSource,
+    dir: str,
+    spec: AgentSpec,
+    host: Host,
+    options: InstallOptions,
+    mut warnings: Vec<bskills.core.Diag>,
+) needs { std.sys.Fs } fails { bskills.core.Diag, std.sys.IoError, std.Malformed, yaml.Error } {
+    match source {
+        .Folder(path) => replace_with_skill_copy(path, dir, spec, options.clones, mut warnings)?,
+        .Files(files) => {
+            clean_and_create_directory(dir)?
+            write_skill_files(dir, files, spec, host)?
+        },
+    }
+}
+
+/// Makes `link` a symlink to `target`, replacing what is there. Returns false when the caller
+/// should copy instead.
+priv fn create_symlink(target: str, link: str, host: Host) -> bool needs { std.sys.Fs } fails { bskills.core.Diag } {
+    let to = host.resolve(target)
+    let at = host.resolve(link)
+    // The same folder by another way must never be removed.
+    let real_to = bskills.utils.real_path(to) catch { std.sys.IoError { .. } => to.clone() }
+    let real_at = bskills.utils.real_path(at) catch { std.sys.IoError { .. } => at.clone() }
+    if real_to == real_at || resolve_parent_symlinks(to) == resolve_parent_symlinks(at) { return true }
+    if entry_kind(at) == .Some(.Dir) { assert_not_category_dir(at)? }
+    try {
+        std.sys.Fs.remove_tree(at)?
+        let dir = std.path.parent_in(std.path.host_flavor(), at)?
+        std.sys.Fs.make_dir_all(dir)?
+        // The system reads a relative link from the real folder that holds it.
+        std.sys.Fs.symlink(std.path.relative_in(std.path.host_flavor(), bskills.utils.real_path(dir)?, to), at)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.NotFound { .. } => false,
+    }
+}
+
+/// Sets the frontmatter `name` of an installed skill, or of Eve's flat `<name>.md`. Symlinks stay
+/// untouched, because their target may be the user's source.
+pub fn set_installed_skill_name(path: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let file = match entry_kind(path) {
+        .None | .Some(.Symlink) => return,
+        .Some(.Dir) => find_skill_md_file(path) ?? return,
+        .Some(_) => path.clone(),
+    }
+    if entry_kind(file) != .Some(.File) { return }
+    let raw = std.sys.Fs.read_text(file)?
+    let renamed = bskills.skills.set_frontmatter_name(raw, name)
+    if renamed != raw { write_file(file, std.bytes.of_str(renamed).view_of(), false)? }
+}

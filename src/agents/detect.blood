@@ -1,0 +1,75 @@
+/// Tells which AI agent, if any, runs this process.
+///
+/// The rules are those of the npm package `@vercel/detect-agent` 1.2.7 plus upstream's stricter
+/// check for Cursor.
+namespace bskills.agents
+
+/// The folder that only Devin's machines have.
+priv const DEVIN_LOCAL_PATH: str = "/opt/.devin"
+
+/// The name of the agent that runs this process, or `None` when a person does.
+pub fn detect_running_agent() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(name) = running_agent_name() else { return .None }
+    if name != "cursor" && name != "cursor-cli" { return .Some(name) }
+    // Cursor also sets CURSOR_TRACE_ID in terminals that a person uses.
+    let runs_agent = std.text.trim(std.sys.Env.var("CURSOR_AGENT") ?? "") != "" || is_cursor_agent_exec()
+    if runs_agent { .Some("cursor-cli") } else { .None }
+}
+
+priv fn is_cursor_agent_exec() -> bool needs { std.sys.Env } {
+    (std.sys.Env.var("CURSOR_EXTENSION_HOST_ROLE") ?? "") == "agent-exec"
+}
+
+/// Whether any of `names` is set to something other than the empty string.
+priv fn any_env_set(names: [str]) -> bool needs { std.sys.Env } {
+    for name in names {
+        if (std.sys.Env.var(name) ?? "") != "" { return true }
+    }
+    false
+}
+
+/// The package's `determineAgent`: the first match wins.
+priv fn running_agent_name() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let named = std.text.trim(std.sys.Env.var("AI_AGENT") ?? "")
+    if named == "github-copilot-cli" { return .Some("github-copilot") }
+    if named != "" { return .Some(named) }
+    if any_env_set(["CURSOR_TRACE_ID"]) { return .Some("cursor") }
+    if any_env_set(["CURSOR_AGENT"]) || is_cursor_agent_exec() { return .Some("cursor-cli") }
+    if any_env_set(["GEMINI_CLI"]) { return .Some("gemini") }
+    if any_env_set(["CODEX_SANDBOX", "CODEX_CI", "CODEX_THREAD_ID"]) { return .Some("codex") }
+    if any_env_set(["ANTIGRAVITY_AGENT"]) { return .Some("antigravity") }
+    if any_env_set(["AUGMENT_AGENT"]) { return .Some("augment-cli") }
+    if (std.sys.Env.var("OPENCODE") ?? "") == "1" || any_env_set(["OPENCODE_CLIENT"]) { return .Some("opencode") }
+    if any_env_set(["CLAUDECODE", "CLAUDE_CODE"]) {
+        return if any_env_set(["CLAUDE_CODE_IS_COWORK"]) { .Some("cowork") } else { .Some("claude") }
+    }
+    if any_env_set(["REPL_ID"]) { return .Some("replit") }
+    if any_env_set(["COPILOT_MODEL", "COPILOT_ALLOW_ALL", "COPILOT_GITHUB_TOKEN"]) { return .Some("github-copilot") }
+    if path_exists(DEVIN_LOCAL_PATH) { return .Some("devin") }
+    .None
+}
+
+/// The agent id for the name of a running agent. A version suffix does not matter, as in
+/// `claude-code_2-1-326_agent`.
+pub fn agent_id_of_running_agent(name: str) -> Option<str> {
+    match running_agent_id(name) {
+        .Some(id) => .Some(id),
+        .None => running_agent_id(std.text.split(name, "_")[0]),
+    }
+}
+
+priv fn running_agent_id(name: str) -> Option<str> {
+    match name {
+        "cursor" | "cursor-cli" => .Some("cursor"),
+        "claude" | "claude-code" | "cowork" => .Some("claude-code"),
+        "devin" => .Some("universal"),
+        "replit" => .Some("replit"),
+        "gemini" => .Some("gemini-cli"),
+        "codex" => .Some("codex"),
+        "antigravity" => .Some("antigravity"),
+        "augment-cli" => .Some("augment"),
+        "opencode" => .Some("opencode"),
+        "github-copilot" => .Some("github-copilot"),
+        _ => .None,
+    }
+}

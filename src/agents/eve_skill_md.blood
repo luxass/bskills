@@ -1,0 +1,82 @@
+/// The `SKILL.md` rewrite for Eve, which accepts only some frontmatter fields.
+namespace bskills.agents
+
+/// `raw` with only the frontmatter that Eve accepts.
+pub fn strip_ignored_eve_frontmatter(raw: str) -> str fails { yaml.Error } {
+    let parsed = bskills.skills.parse_frontmatter(raw)?
+    let frontmatter = ""
+    for key in ["name", "description", "license", "compatibility", "version", "metadata"] {
+        if parsed.data.get_view(key) is .Some(value) {
+            let kept = match key {
+                "compatibility" => true,
+                "version" => value is .Str { .. } || value is .Number { .. },
+                "metadata" => value is .Object { .. },
+                _ => value is .Str { .. },
+            }
+            if kept { push_yaml_entry(mut frontmatter, key, value, 0) }
+        }
+    }
+    let body = parsed.content.clone()
+    if std.text.starts_with(body, "\r\n") {
+        body = body[2..body.len()].clone()
+    } else if std.text.starts_with(body, "\n") {
+        body = body[1..body.len()].clone()
+    }
+    if frontmatter == "" { body } else { "---\n$frontmatter---\n$body" }
+}
+
+/// Appends `key: value` as block YAML, indented by `indent` spaces.
+priv fn push_yaml_entry(mut out: str, key: str, value: std.json.Value, indent: u64) {
+    out.push("${" ".repeat(indent)}${yaml_scalar(key)}:")
+    push_yaml_value(mut out, value, indent + 2, false)
+}
+
+/// Appends `value` after a `:` or, when `in_list`, after a `-`.
+priv fn push_yaml_value(mut out: str, value: std.json.Value, indent: u64, in_list: bool) {
+    match value {
+        .Null => out.push(" null\n"),
+        .Bool { value: flag } => out.push(if flag { " true\n" } else { " false\n" }),
+        .Number { value: number } => out.push(" ${number.text}\n"),
+        .Str { value: text } => out.push(" ${yaml_scalar(text)}\n"),
+        .List { items } => {
+            if items.len() == 0 {
+                out.push(" []\n")
+                return
+            }
+            for i in 0..items.len() {
+                if i == 0 && in_list { out.push(" -") } else {
+                    if i == 0 { out.push("\n") }
+                    out.push("${" ".repeat(indent)}-")
+                }
+                push_yaml_value(mut out, items[i], indent + 2, true)
+            }
+        },
+        .Object { keys, values } => {
+            if keys.len() == 0 {
+                out.push(" {}\n")
+                return
+            }
+            for i in 0..keys.len() {
+                if i == 0 && in_list {
+                    out.push(" ${yaml_scalar(keys[i])}:")
+                    push_yaml_value(mut out, values[i], indent + 2, false)
+                } else {
+                    if i == 0 { out.push("\n") }
+                    push_yaml_entry(mut out, keys[i], values[i], indent)
+                }
+            }
+        },
+    }
+}
+
+/// `text` as a one-line YAML scalar. It stays unquoted only when the parser reads it back
+/// unchanged and as a string.
+priv fn yaml_scalar(text: str) -> str {
+    let one_line = !std.text.contains(text, "\n") && !std.text.contains(text, "\r")
+    if one_line {
+        let probe = try { bskills.skills.parse_frontmatter("---\nv: $text\n---\n")?.text("v") } catch { yaml.Error { .. } => .None }
+        if probe == .Some(text.clone()) { return text.clone() }
+        if std.text.contains(text, "\"") && !std.text.contains(text, "'") && !std.text.contains(text, "\\") { return "'$text'" }
+    }
+    std.json.encode(text)
+}
