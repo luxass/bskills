@@ -17,15 +17,15 @@ pub struct Skill {
     pub description: str,
     /// The absolute folder of the skill.
     pub path: str,
-    pub raw_content: Option<str> = None,
+    pub raw_content: Option<str> = .None,
     /// Names of the plugins that list this skill, in manifest order.
     pub plugin_names: Vec<str> = [],
     /// The frontmatter's `metadata.internal` flag.
     pub internal: bool = false,
     /// The source's skill name when it was installed with `--rename`.
-    pub renamed_from: Option<str> = None,
+    pub renamed_from: Option<str> = .None,
     /// The entry file's name when its case differs from `SKILL.md`.
-    pub skill_md_file: Option<str> = None,
+    pub skill_md_file: Option<str> = .None,
 }
 
 /// The kind of place a source string names.
@@ -49,9 +49,9 @@ pub fn SourceType.id(kind: SourceType) -> str {
 pub struct ParsedSource {
     pub kind: SourceType,
     pub url: str,
-    pub subpath: Option<str> = None,
-    pub local_path: Option<str> = None,
-    pub git_ref: Option<str> = None,
+    pub subpath: Option<str> = .None,
+    pub local_path: Option<str> = .None,
+    pub git_ref: Option<str> = .None,
     /// The skill named by `owner/repo@skill`.
-    pub skill_filter: Option<str> = None,
+    pub skill_filter: Option<str> = .None,
 }
