@@ -1,0 +1,257 @@
+/// `update --discover`, which also installs the new skills of a source.
+namespace bskills.commands
+
+/// Installs `alpha` for `agent`, and then publishes `beta`.
+priv fn track_alpha(root: str, agent: str) needs { CommandServices, std.sys.Stdio.CaptureControl } fails { std.Malformed, std.NotFound, std.sys.IoError } {
+    publish(root, [team_skill("alpha")])?
+    std.sys.Fs.make_dir_all("$root/project/.claude")?
+    add_team(root, ["--skill", "alpha", "-a", agent.clone()])?
+    publish(root, [team_skill("beta")])?
+}
+
+priv fn discover(root: str) -> CliRun needs { CommandServices, std.sys.Stdio.CaptureControl } fails { std.Malformed } { cli(root, ["update", "-p", "-y", "--discover"])? }
+
+test "limits newly discovered skills to configured agents" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        std.sys.Fs.make_dir_all("$root/project")?
+        write_file("$root/project/skills.config.yaml", "agents:\n  include: [codex]\n")?
+        track_alpha(root, "codex")?
+        assert discover(root)?.status == 0
+        assert locked_names("$root/project")?.contains("beta")
+        assert installed_text(root, "beta/SKILL.md")?.contains("name: beta")
+        assert !std.sys.Fs.exists("$root/project/.claude/skills")?
+    }
+}
+
+test "reports newly discovered %s skills in update JSON" {
+    for (scope, flag) in [("project", "-p"), ("global", "-g")] {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let global = scope == "global"
+        publish(root, [team_skill("alpha")])?
+        add_team(root, ["--skill", "alpha", "-a", "codex", flag.clone()])?
+        publish(root, [team_skill("beta")])?
+        let r = cli(root, ["update", flag.clone(), "-y", "--discover", "--json"])?
+        assert r.status == 0
+        let rows: Vec<str> = []
+        for (name, status) in [("alpha", "up_to_date"), ("beta", "updated")] {
+            let hash = locked_text(root, name, if global { "skillFolderHash" } else { "computedHash" }, global)?
+            assert hash != ""
+            rows.push("{\"name\":\"${name}\",\"scope\":\"${scope}\",\"source\":\"${locked_text(root, name, "source", global)?}\",\"status\":\"${status}\",\"hash\":\"${hash}\"}")
+        }
+        assert compact(r.out)? == "[${std.text.join(rows, ",")}]"
+        }
+    }
+}
+
+test "reports a discovered skill whose %s operation fails in update JSON" {
+    for (operation, locked_path, mode, restored) in [("install", ".agents/skills", "555", "755"), ("lock", "skills-lock.json", "444", "644")] {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        write_file("$root/project/skills.config.yaml", "agents:\n  include: [codex]\n")?
+        track_alpha(root, "codex")?
+        let target = "$root/project/${locked_path}"
+        test_chmod(mode, target)?
+        let r = cli(root, ["update", "-p", "-y", "--discover", "--json"])?
+        test_chmod(restored, target)?
+        assert operation == "install" || r.err.contains("lock update failed")
+        assert r.status == 1
+        assert locked_names("$root/project")? == ["alpha"]
+        let row = row_of(r.out, "beta")?
+        assert row.contains("\"scope\":\"project\",\"source\":\"${locked_text(root, "alpha", "source")?}\",\"status\":\"failed\",\"hash\":null,\"error\":\"")
+        }
+    }
+}
+
+test "restores and discovers for an allowed installed agent when the host is excluded" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        std.sys.Env.Test.set("AI_AGENT", "codex")
+        std.sys.Fs.make_dir_all("$root/.claude")?
+        write_file("$root/project/skills.config.yaml", "agents:\n  include: [claude-code]\n")?
+        publish(root, [team_skill("alpha")])?
+        add_team(root, [])?
+        std.sys.Fs.remove_tree("$root/project/.claude/skills/alpha")?
+        publish(root, [team_skill("beta")])?
+        assert discover(root)?.status == 0
+        assert locked_names("$root/project")? == ["alpha", "beta"]
+        for name in ["alpha", "beta"] {
+            assert std.sys.Fs.exists("$root/project/.claude/skills/${name}/SKILL.md")?
+            assert !std.sys.Fs.exists("$root/project/.agents/skills/${name}")?
+        }
+    }
+}
+
+test "keeps an untracked skill in another agent directory" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        track_alpha(root, "claude-code")?
+        write_file("$root/project/.trae/skills/beta/SKILL.md", "my own skill")?
+        let r = discover(root)?
+        assert r.err.contains("install path already exists")
+        assert std.sys.Fs.read_text("$root/project/.trae/skills/beta/SKILL.md")? == "my own skill"
+        assert locked_names("$root/project")? == ["alpha"]
+    }
+}
+
+test "does not install through a project skills directory linked outside the project" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        track_alpha(root, "claude-code")?
+        for dir in ["$root/outside", "$root/project/.agents"] { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.Fs.symlink("$root/outside", "$root/project/.agents/skills")?
+        assert discover(root)?.err.contains("outside the project")
+        assert std.sys.Fs.list("$root/outside")?.len() == 0
+        assert locked_names("$root/project")? == ["alpha"]
+    }
+}
+
+test "does not choose between duplicate upstream names" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        track_alpha(root, "claude-code")?
+        publish(root, [("elsewhere/other-beta/SKILL.md", "---\nname: beta\ndescription: different\n---\n")])?
+        assert discover(root)?.err.contains("multiple discovered skills")
+        assert locked_names("$root/project")? == ["alpha"]
+    }
+}
+
+test "installs only skills that regular add discovery would find" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        track_alpha(root, "claude-code")?
+        publish(root, [(".automations/maintenance/repo-only/SKILL.md", skill_text("repo-only"))])?
+        assert discover(root)?.status == 0
+        assert locked_names("$root/project")? == ["alpha", "beta"]
+    }
+}
+
+test "does not guess when tracked skills use different install modes" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        publish(root, [team_skill("alpha"), team_skill("gamma")])?
+        add_team(root, ["--skill", "alpha", "gamma", "-a", "claude-code"])?
+        let path = "$root/project/skills-lock.json"
+        write_file(path, std.sys.Fs.read_text(path)?.replace("\"skillPath\": \"skills/gamma/SKILL.md\"", "\"installMode\": \"copy\", \"skillPath\": \"skills/gamma/SKILL.md\""))?
+        assert locked_text(root, "gamma", "installMode")? == "copy"
+        publish(root, [team_skill("beta")])?
+        assert discover(root)?.err.contains("different install placements")
+        assert locked_names("$root/project")? == ["alpha", "gamma"]
+    }
+}
+
+test "keeps check read-only even with --discover" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        track_alpha(root, "claude-code")?
+        let before = std.sys.Fs.read_text("$root/project/skills-lock.json")?
+        assert cli(root, ["check", "-p", "-y", "--discover"])?.status == 0
+        assert std.sys.Fs.read_text("$root/project/skills-lock.json")? == before
+        for dir in [".agents", ".claude"] { assert !std.sys.Fs.exists("$root/project/${dir}/skills/beta")? }
+    }
+}
+
+/// What git prints for `args` in `dir`.
+priv fn git_text(dir: str, args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    cmd.args = ["-C", dir.clone()]
+    for arg in args { cmd.args.push(arg.clone()) }
+    let env = bskills.sources.git_env_for_other_repo()
+    cmd.env = .Some(["${name}=${env.lookup(name) ?? ""}" for name in env.keys()])
+    std.sys.Process.run_status(cmd)?.stdout.trim().clone()
+}
+
+/// Writes the global lock with `entries`, which are JSON objects.
+priv fn write_global_entries(root: str, entries: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let members: Vec<str> = ["\"${name}\":${entry}" for (name, entry) in entries]
+    write_file("$root/.agents/.skill-lock.json", "{\"version\":3,\"skills\":{${std.text.join(members, ",")}}}")?
+}
+
+test "records Git tree hashes and plugin names for newly discovered global GitHub skills" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        use_github_fixtures(root)
+        let remote = "https://github.com/team/skills.git"
+        publish(root, [team_skill("alpha")])?
+        std.sys.Fs.make_dir_all("$root/.claude")?
+        assert cli(root, ["add", remote.clone(), "--skill", "alpha", "-a", "claude-code", "-g", "-y"])?.status == 0
+        write_global_entries(root, [("alpha", "{\"source\":\"team/skills\",\"sourceUrl\":\"${remote}\",\"sourceType\":\"github\",\"skillPath\":\"skills/alpha/SKILL.md\",\"skillFolderHash\":\"${git_text(team_repo(root), ["rev-parse", "HEAD:skills/alpha"])?}\",\"installedAt\":\"\",\"updatedAt\":\"\"}")])?
+        publish(root, [team_skill("beta"), (".claude-plugin/plugin.json", r#"{"name":"demo-plugin","skills":["./skills/alpha","./skills/beta"]}"#)])?
+        assert cli(root, ["update", "-g", "-y", "--discover"])?.status == 0
+        for (key, value) in [("source", "team/skills"), ("sourceType", "github"), ("skillPath", "skills/beta/SKILL.md"), ("skillFolderHash", git_text(team_repo(root), ["rev-parse", "HEAD:skills/beta"])?), ("pluginName", "demo-plugin")] {
+            assert locked_text(root, "beta", key, true)? == value
+        }
+    }
+}
+
+test "keeps different global source URLs separate even if their normalized names match" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        publish(root, [team_skill("alpha")])?
+        make_repo(root, "other/skills.git", [team_skill("alpha"), team_skill("gamma")])?
+        let other = "https://git.example.com/other/skills.git"
+        std.sys.Fs.make_dir_all("$root/.claude")?
+        add_team(root, ["--skill", "alpha", "-a", "claude-code", "-g"])?
+        assert cli(root, ["add", other.clone(), "--skill", "gamma", "-a", "claude-code", "-g", "-y"])?.status == 0
+        let entries: Vec<(str, str)> = []
+        for (name, url) in [("alpha", TEAM_SOURCE), ("gamma", other.clone())] {
+            let hash = locked_text(root, name, "skillFolderHash", true)?
+            entries.push((name.clone(), "{\"source\":\"same/name\",\"sourceType\":\"git\",\"sourceUrl\":\"${url}\",\"skillPath\":\"skills/${name}/SKILL.md\",\"skillFolderHash\":\"${hash}\",\"installedAt\":\"\",\"updatedAt\":\"\"}"))
+        }
+        write_global_entries(root, entries)?
+        publish(root, [team_skill("beta")])?
+        assert cli(root, ["update", "-g", "-y", "--discover"])?.status == 0
+        assert locked_text(root, "beta", "sourceUrl", true)? == TEAM_SOURCE
+        assert locked_text(root, "beta", "skillPath", true)? == "skills/beta/SKILL.md"
+        assert locked_text(root, "gamma", "sourceUrl", true)? == other
+    }
+}

@@ -1,0 +1,186 @@
+/// `update` with the commits in the lock, the age that a commit must have, and `--source`.
+namespace bskills.commands
+
+test "checks the resolved commit before updating a Git skill" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        publish_pinned(root, 5)?
+        assert add_pinned(root)?.status == 0
+        let v1 = locked_text(root, "alpha", "commit")?
+        assert v1.len == 40
+        write_file("$root/repos/acme/pinned.git/skills/alpha/SKILL.md", "${skill_text("alpha")}v2\n")?
+        test_git("$root/repos/acme/pinned.git", ["commit", "-qam", "v2"])?
+        require_age(root, 1440, "false")?
+        let refused = cli(root, ["update", "-y", "--json"])?
+        assert refused.status == 1
+        assert row_of(refused.out, "alpha")?.contains("\"status\":\"failed\"")
+        assert row_of(refused.out, "alpha")?.contains("SKILLS_COMMIT_AGE_BLOCKED")
+        assert installed_text(root, "alpha/SKILL.md")? == skill_text("alpha")
+        assert locked_text(root, "alpha", "commit")? == v1
+        assert std.sys.Fs.list("$root/tmp")?.len() == 0
+
+        // `check` installs nothing, so it does not ask for the age.
+        let check = cli(root, ["check", "-p", "--json"])?
+        assert check.status == 1
+        assert row_of(check.out, "alpha")?.contains("\"status\":\"outdated\"")
+
+        std.sys.Clock.Test.advance(std.time.millis(1440 * 60_000))
+        assert cli(root, ["update", "-y"])?.status == 0
+        assert installed_text(root, "alpha/SKILL.md")?.contains("v2")
+        assert locked_text(root, "alpha", "commit")? != v1
+    }
+}
+
+test "refuses an update to a commit whose signature cannot be verified" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        publish_pinned(root, 5)?
+        for global in [false, true] {
+            assert cli(root, ["add", POLICY_SOURCE, "--skill", "alpha", "-a", "universal", "-y", if global { "-g" } else { "-p" }])?.status == 0
+        }
+        write_file("$root/repos/acme/pinned.git/skills/alpha/SKILL.md", "${skill_text("alpha")}v2\n")?
+        test_git("$root/repos/acme/pinned.git", ["commit", "-qam", "v2"])?
+        require_age(root, 0, "true")?
+        for global in [false, true] {
+            let before = compact(std.json.encode(entry_of(root, "alpha", global)?))?
+            let r = cli(root, ["update", if global { "-g" } else { "-p" }, "-y"])?
+            assert r.status == 1
+            assert "${r.out}${r.err}".contains("SKILLS_VERIFICATION_UNSUPPORTED")
+            assert compact(std.json.encode(entry_of(root, "alpha", global)?))? == before
+            assert std.sys.Fs.read_text("$root/${if global { "" } else { "project/" }}.agents/skills/alpha/SKILL.md")? == skill_text("alpha")
+        }
+        assert std.sys.Fs.list("$root/tmp")?.len() == 0
+    }
+}
+
+test "pins an older lock entry without a commit on update" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        publish(root, [team_skill("alpha", "v1")])?
+        add_team(root, ["-a", "universal"])?
+        let v1 = locked_text(root, "alpha", "commit")?
+        let path = "$root/project/skills-lock.json"
+        let lines: Vec<str> = [line.clone() for line in std.sys.Fs.read_text(path)?.split("\n") if !line.contains("\"commit\"")]
+        write_file(path, std.text.join(lines, "\n"))?
+        assert locked_text(root, "alpha", "commit")? == ""
+        assert cli(root, ["update", "-y"])?.status == 0
+        assert v1 != ""
+        assert locked_text(root, "alpha", "commit")? == v1
+    }
+}
+
+test "only updates matching project skills from the selected source and tracked ref via %s" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        // The same repository, reached through an SSH address and another HTTPS one.
+        let names: Vec<str> = ["alpha", "beta", "unselected"]
+        publish(root, [team_skill(name, "initial") for name in names])?
+        let ssh = "git@github.com:example/skills.git"
+        let other = "https://other.example.com/owner/another.git"
+        for (name, value) in [("GIT_CONFIG_COUNT", "2"), ("GIT_CONFIG_KEY_0", "url.file://${team_repo(root)}.insteadOf"), ("GIT_CONFIG_VALUE_0", ssh.clone()), ("GIT_CONFIG_KEY_1", "url.file://${team_repo(root)}.insteadOf"), ("GIT_CONFIG_VALUE_1", other.clone())] { std.sys.Env.Test.set(name, value) }
+        test_git(team_repo(root), ["branch", "stable"])?
+        assert cli(root, ["add", "${ssh}#stable", "-s", "alpha", "beta", "-a", "universal", "-y"])?.status == 0
+        assert cli(root, ["add", "${other}#stable", "-s", "unselected", "-a", "universal", "-y"])?.status == 0
+        publish(root, [team_skill(name, "default branch") for name in names])?
+        test_git(team_repo(root), ["checkout", "-q", "stable"])?
+        publish(root, [team_skill(name, "stable branch") for name in names])?
+        let stable = git_text(team_repo(root), ["rev-parse", "HEAD"])?
+        let lock = "$root/project/skills-lock.json"
+        let before = std.sys.Fs.read_text(lock)?
+        let unselected = std.json.encode(entry_of(root, "unselected")?)
+
+        let invalid = cli(root, ["update", "-p", "--source", "example/skills", "--lockfil-only"])?
+        assert invalid.status == 1
+        assert invalid.err.contains("--lockfil-only")
+        assert std.sys.Fs.read_text(lock)? == before
+
+        let check = cli(root, ["check", "-p", "--source", "https://github.com/example/skills"])?
+        assert check.status == 1
+        assert check.out.contains("2 skill(s) can be updated; run npx skills update with the same filters")
+        assert !check.out.contains("unselected has an update")
+        assert std.sys.Fs.read_text(lock)? == before
+
+        assert cli(root, ["update", "-p", "-y", "--source", "example/skills", "alpha", "unselected"])?.status == 0
+        assert installed_text(root, "alpha/SKILL.md")?.contains("stable branch")
+        assert installed_text(root, "beta/SKILL.md")?.contains("initial")
+        assert installed_text(root, "unselected/SKILL.md")?.contains("initial")
+
+        assert cli(root, ["update", "-p", "-y", "--source=example/skills"])?.status == 0
+        assert installed_text(root, "beta/SKILL.md")?.contains("stable branch")
+        assert installed_text(root, "unselected/SKILL.md")?.contains("initial")
+        for name in ["alpha", "beta"] {
+            for (key, value) in [("sourceUrl", ssh.clone()), ("ref", "stable"), ("commit", stable.clone())] { assert locked_text(root, name, key)? == value }
+        }
+        assert std.json.encode(entry_of(root, "unselected")?) == unselected
+    }
+}
+
+test "applies the source filter to the global lock without reading the project lock" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        publish(root, [team_skill("alpha", "initial")])?
+        make_repo(root, "owner/another.git", [team_skill("beta", "initial")])?
+        add_team(root, ["-s", "alpha", "-g", "-a", "universal"])?
+        assert cli(root, ["add", "https://git.example.com/owner/another.git", "-s", "beta", "-g", "-a", "universal", "-y"])?.status == 0
+        write_file("$root/project/skills-lock.json", "invalid project lock")?
+        publish(root, [team_skill("alpha", "new content")])?
+        write_file("$root/repos/owner/another.git/skills/beta/SKILL.md", "${skill_text("beta")}new content\n")?
+        test_git("$root/repos/owner/another.git", ["commit", "-qam", "new"])?
+        assert cli(root, ["update", "--global", "--source", TEAM_SOURCE, "-y"])?.status == 0
+        assert std.sys.Fs.read_text("$root/.agents/skills/alpha/SKILL.md")?.contains("new content")
+        assert std.sys.Fs.read_text("$root/.agents/skills/beta/SKILL.md")?.contains("initial")
+        assert std.sys.Fs.read_text("$root/project/skills-lock.json")? == "invalid project lock"
+    }
+}
+
+test "suggests --source when a positional argument looks like a source" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        publish(root, [team_skill("alpha", "v1")])?
+        add_team(root, ["-a", "universal"])?
+        let r = cli(root, ["update", "-p", "-y", "owner/skills"])?
+        assert r.status == 0
+        assert r.out.contains("npx skills update --source owner/skills")
+    }
+}
+
+test "keeps the submodule files of a skill on update" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        make_base_repo(root)?
+        assert add_repo(root, "repo", ["--skill", "alpha"])?.status == 0
+        write_file("$root/repos/acme/repo.git/skills/alpha/SKILL.md", "${skill_text("alpha")}alpha v2\n")?
+        test_git("$root/repos/acme/repo.git", ["commit", "-qam", "v2"])?
+        assert cli(root, ["update", "-y"])?.status == 0
+        assert installed_text(root, "alpha/SKILL.md")?.contains("alpha v2")
+        assert installed_text(root, "alpha/lib/helper.sh")? == "echo helper\n"
+    }
+}
