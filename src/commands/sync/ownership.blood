@@ -94,7 +94,7 @@ pub fn Context.linked_package_skills(ctx: Context) -> Vec<str> needs { std.sys.F
 
 /// The skills to remove, sorted. `provided` holds the folder names of the skills found now.
 pub fn Context.find_stale_skills(ctx: Context, lock: bskills.lock.LockDocument, provided: Vec<str>, sources: Vec<DeclaredSource>, options: SyncOptions) -> Vec<StaleSkill>
-    needs { std.sys.Env, std.sys.Fs } {
+    needs { std.sys.Fs } {
     let stale: Vec<StaleSkill> = []
     let kept = provided.clone()
     for key in lock.skill_names() {
