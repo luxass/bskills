@@ -1,0 +1,98 @@
+/// Which submodules of a clone to fetch before searching it for skills, so that a big submodule
+/// without skills is not downloaded. The last part of upstream's `src/commands/add/pipeline.ts`.
+namespace bskills.commands
+
+/// How many symlinks one path may go through.
+priv const MAX_LINK_HOPS: u64 = 40
+
+/// Where a path in a clone leads.
+@derive(Eq, Show)
+priv enum RepoLocation {
+    Inside { path: str },
+    /// Into a submodule that is not fetched.
+    Submodule,
+    /// Out of the clone, or in a circle.
+    Outside,
+}
+
+priv fn path_parts(path: str) -> Vec<str> {
+    [part.clone() for part in std.text.split(path.replace("\\", "/"), "/") if part != "" && part != "."]
+}
+
+priv fn has_drive_letter(path: str) -> bool {
+    let bytes = std.bytes.of_str(path)
+    if bytes.len() < 3 || bytes[1] != 0x3a || (bytes[2] != 0x2f && bytes[2] != 0x5c) { return false }
+    (bytes[0] >= 0x41 && bytes[0] <= 0x5a) || (bytes[0] >= 0x61 && bytes[0] <= 0x7a)
+}
+
+/// Follows `path` inside the clone without touching anything outside it.
+priv fn locate_in_repo(repo_dir: str, path: str, unfetched: Vec<str>) -> RepoLocation needs { std.sys.Fs } {
+    // The next part is the last one.
+    let queue = path_parts(path)
+    queue.reverse()
+    let done: Vec<str> = []
+    let hops: u64 = 0
+    let is_missing = false
+    while queue.len() > 0 {
+        let part = queue.pop() ?? break
+        if part == ".." {
+            if done.len() == 0 { return .Outside }
+            done.truncate(done.len() - 1)
+            continue
+        }
+        done.push(part.clone())
+        if unfetched.contains(std.text.join(done, "/")) { return .Submodule }
+        if is_missing { continue }
+        let here = "${repo_dir}/${std.text.join(done, "/")}"
+        let kind: Option<std.sys.FileKind> = try { .Some(std.sys.Fs.lstat(here)?.kind) } catch { std.sys.IoError { .. } => .None }
+        if kind is .None { is_missing = true }
+        if kind == .Some(.Symlink) {
+            hops += 1
+            let target: str = try { std.sys.Fs.read_link(here)? } catch { std.sys.IoError { .. } => return .Outside }
+            if hops > MAX_LINK_HOPS || target == "" || target.starts_with("/") || has_drive_letter(target) { return .Outside }
+            done.truncate(done.len() - 1)
+            let parts = path_parts(target)
+            parts.reverse()
+            for step in parts { queue.push(step.clone()) }
+        }
+    }
+    .Inside { path: if done.len() == 0 { repo_dir.clone() } else { "${repo_dir}/${std.text.join(done, "/")}" } }
+}
+
+/// Whether a symlink of the clone leads into a submodule that is not fetched.
+priv fn has_unfetched_submodule_link(repo_dir: str, symlinks: Vec<str>, unfetched: Vec<str>) -> bool needs { std.sys.Fs } {
+    if unfetched.len() == 0 { return false }
+    for link in symlinks { if locate_in_repo(repo_dir, link, unfetched) == .Submodule { return true } }
+    false
+}
+
+/// The submodules that the search for skills would look into. `repo_dir` is a real path.
+priv fn searched_submodules(repo_dir: str, subpath: str, submodules: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let search_path = if subpath == "" { repo_dir.clone() } else { bskills.utils.join_path_like_node(repo_dir, subpath) }
+    let searched: Vec<(str, u64)> = []
+    for place in bskills.skills.skill_search_dirs(search_path, bskills.agents.agent_project_skill_dirs()) {
+        if !bskills.utils.is_path_within(place.dir, repo_dir) { continue }
+        let inner = std.path.relative_in(std.path.host_flavor(), repo_dir, std.path.normalize(place.dir))
+        match locate_in_repo(repo_dir, inner, submodules) {
+            .Submodule => return submodules.clone(),
+            .Inside { path } => searched.push((path.clone(), place.depth)),
+            .Outside => {},
+        }
+    }
+    let wanted: Vec<str> = []
+    for path in submodules {
+        let submodule = "${repo_dir}/${path}"
+        for (dir, depth) in searched {
+            let is_near = bskills.utils.is_path_within(submodule, dir) && path_parts(std.path.relative_in(std.path.host_flavor(), dir, submodule)).len() <= depth
+            if bskills.utils.is_path_within(dir, submodule) || is_near { wanted.push(path.clone()); break }
+        }
+    }
+    wanted
+}
+
+/// The submodules inside the folders of `skills`.
+priv fn submodules_in_skills(repo_dir: str, submodules: Vec<str>, skills: Vec<bskills.core.Skill>) -> Vec<str> needs { std.sys.Fs } {
+    let folders: Vec<str> = []
+    for skill in skills { folders.push(bskills.utils.real_path(skill.path) catch { std.sys.IoError { .. } => skill.path.clone() }) }
+    [path.clone() for path in submodules if folders.any({ dir => bskills.utils.is_path_within("${repo_dir}/${path}", dir) })]
+}

@@ -72,6 +72,7 @@ priv const SHOW_CURSOR: str = "\x1b[?25h"
 
 /// A diagnostic with its code, and its fix below: upstream's `formatError`.
 pub fn Palette.format_diag(palette: Palette, d: bskills.core.Diag) -> str {
-    let head = "${palette.bold(palette.red("[${d.code}]"))} ${d.why}"
+    // Some upstream errors have no code.
+    let head = if d.code == "" { d.why.clone() } else { "${palette.bold(palette.red("[${d.code}]"))} ${d.why}" }
     if d.fix == "" { head } else { "${head}\n${palette.dim("╰▶")} ${palette.dim("fix:")} ${d.fix}" }
 }

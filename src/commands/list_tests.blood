@@ -36,14 +36,14 @@ priv fn row_of(text: str, name: str) -> str fails { std.json.Bad, std.NotFound }
 }
 
 test "should show message when no project skills found" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
         assert list_here([])? == 0
         assert std.sys.Stdio.Capture.stdout_text()? == "No project skills found.\nTry listing global skills with -g\n"
     }
 }
 
 test "lists reusable agent IDs alongside display names in JSON" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
         write_lock_status_project()?
         add_test_skill("/work/.claude/skills", "demo")?
         assert list_here(["--json"])? == 0
@@ -57,7 +57,7 @@ test "lists reusable agent IDs alongside display names in JSON" {
 }
 
 test "labels untracked skills and lists missing ones" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
         write_lock_status_project()?
         assert list_here([])? == 0
         let out = std.sys.Stdio.Capture.stdout_text()?
@@ -69,7 +69,7 @@ test "labels untracked skills and lists missing ones" {
 }
 
 test "should group skills whose plugin name is an Object prototype key" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
         add_test_skill("/home/u/.agents/skills", "beta")?
         write_file(bskills.lock.global_lock_path(), r#"{"version":3,"skills":{"beta":{"source":"owner/repo","sourceUrl":"https://github.com/owner/repo","sourceType":"github","skillFolderHash":"hash","pluginName":"constructor","installedAt":"2026-07-01T00:00:00.000Z","updatedAt":"2026-07-01T00:00:00.000Z"}}}"#)?
         assert list_here(["-g"])? == 0
@@ -80,7 +80,7 @@ test "should group skills whose plugin name is an Object prototype key" {
 test "lists every detected agent sharing a skill directory" {
     let runs: Vec<Vec<str>> = [["--json"], ["--json", "-a", "trae", "trae-cn"]]
     for args in runs {
-        provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
             std.sys.Fs.make_dir_all("/home/u/.trae")?
             std.sys.Fs.make_dir_all("/home/u/.trae-cn")?
             add_test_skill("/work/.trae/skills", "shared-skill")?
@@ -91,7 +91,7 @@ test "lists every detected agent sharing a skill directory" {
 }
 
 test "should show error for invalid agent filter" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
         assert list_here(["-a", "invalid-agent"])? == 1
         assert std.sys.Stdio.Capture.stdout_text()?.contains("Invalid agents: invalid-agent")
     }
@@ -106,7 +106,7 @@ test "should include list examples in help" {
 }
 
 test "a damaged lock gives a warning and no failure" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
         write_file("/work/skills-lock.json", "{")?
         assert list_here(["--json"])? == 0
         assert std.sys.Stdio.Capture.stdout_text()? == "[]\n"
@@ -117,7 +117,7 @@ test "a damaged lock gives a warning and no failure" {
 test "the config chooses the scope unless a flag does" {
     let runs: Vec<(Vec<str>, str)> = [(["--json"], "\"global\""), (["-p", "--json"], "[]"), (["--no-config", "--json"], "[]")]
     for (args, title) in runs {
-        provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
             write_file("/home/u/.config/skills/config.yaml", "scope: global\n")?
             add_test_skill("/home/u/.agents/skills", "beta")?
             assert list_here(args)? == 0
