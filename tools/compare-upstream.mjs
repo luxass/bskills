@@ -185,6 +185,65 @@ const scenarios = {
   'find without query': [['find']],
 };
 
+
+// More cases of `sync` and `install`.
+const DEP = { 'package.json': '{"name":"p","dependencies":{"dep":"1.0.0"}}', 'node_modules/dep/package.json': '{"name":"dep","version":"1.0.0"}', 'node_modules/dep/skills/gamma/SKILL.md': skillMd('gamma') };
+const project = (files) => (w) => put(w.project, files);
+const drop = (...paths) => (w) => { for (const p of paths) rmSync(join(w.project, p), { recursive: true, force: true }); };
+const S = ['sync', '-y', '-a', 'claude-code', '--no-frozen-lockfile'];
+const second = (w) => { put(w.repo, { 'skills/alpha/SKILL.md': skillMd('alpha') + 'new\n' }); commit(w, 'second'); };
+const editLock = (change) => (w) => { const p = join(w.project, 'skills-lock.json'); const lock = JSON.parse(readFileSync(p, 'utf8')); change(lock.skills, lock); writeFileSync(p, JSON.stringify(lock, null, 2) + '\n'); };
+const gitAdd = ['add', REMOTE, '-y', '-a', 'claude-code'];
+const remoteManifest = JSON.stringify({ name: 'p', skills: [{ source: REMOTE, skills: ['alpha'] }] });
+Object.assign(scenarios, {
+  'sync copy': [project(DEP), [...S, '--copy']],
+  'sync dry run': [project(DEP), [...S, '--dry-run']],
+  'sync two agents': [project(DEP), ['sync', '-y', '-a', 'claude-code', 'cursor', '--no-frozen-lockfile'], ['list', '--json']],
+  'sync yes without agent': [project(DEP), ['sync', '-y', '--no-frozen-lockfile']],
+  'sync all agents': [project(DEP), ['sync', '-y', '-a', '*', '--no-frozen-lockfile']],
+  'sync unknown agent': [project(DEP), ['sync', '-y', '-a', 'nope']],
+  'sync without a terminal or yes': [project(DEP), ['sync', '-a', 'claude-code', '--no-frozen-lockfile']],
+  'sync eve': [project(DEP), ['sync', '-y', '-a', 'eve', '--no-frozen-lockfile']],
+  'sync removes stale': [project(DEP), S, project({ 'package.json': '{"name":"p"}' }), S],
+  'sync removes stale copy': [project(DEP), [...S, '--copy'], project({ 'package.json': '{"name":"p"}' }), S],
+  'sync frozen stale': [project(DEP), S, project({ 'package.json': '{"name":"p"}' }), ['sync', '-y', '-a', 'claude-code']],
+  'sync keeps edited stale copy': [project(DEP), [...S, '--copy'], (w) => { put(w.project, { 'package.json': '{"name":"p"}' }); const f = join(w.project, '.claude/skills/gamma/SKILL.md'); if (existsSync(f)) writeFileSync(f, 'mine'); }, S],
+  'sync keeps an added skill': [add('-a', 'claude-code'), project({ ...DEP, 'node_modules/dep/skills/alpha/SKILL.md': skillMd('alpha') }), S],
+  'sync keeps a foreign folder': [project({ ...DEP, '.claude/skills/gamma/SKILL.md': skillMd('gamma') + 'mine\n' }), S],
+  'sync changed package': [project(DEP), S, project({ 'node_modules/dep/skills/gamma/SKILL.md': skillMd('gamma') + 'new\n' }), ['sync', '-y', '-a', 'claude-code'], S],
+  'sync include exclude': [project({ ...DEP, 'node_modules/dep/skills/delta/SKILL.md': skillMd('delta') }), [...S, '--include', 'dep#gamma'], [...S, '--exclude', 'dep#gamma']],
+  'sync gitignore': [project(DEP), [...S, '--gitignore']],
+  'sync gitignore auto in a repository': [(w) => { put(w.project, DEP); execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: w.project, env: gitEnv(w.home) }); put(w.project, { '.gitignore': 'node_modules\n' }); rmSync(join(w.project, '.git/hooks'), { recursive: true, force: true }); }, [...S, '--gitignore', 'auto'], [...S, '--gitignore', 'never']],
+  'sync bad gitignore': [project(DEP), [...S, '--gitignore=nope']],
+  'sync recursive': [project({ 'package.json': '{"name":"p","workspaces":["packages/*"]}', 'packages/a/package.json': '{"name":"a","dependencies":{"dep":"1.0.0"}}', 'packages/a/node_modules/dep/package.json': '{"name":"dep","version":"1.0.0"}', 'packages/a/node_modules/dep/skills/gamma/SKILL.md': skillMd('gamma') }), S, [...S, '-r']],
+  'sync pnpm link': [(w) => { put(w.project, { 'package.json': DEP['package.json'], 'node_modules/.pnpm/dep@1.0.0/node_modules/dep/package.json': '{"name":"dep","version":"1.0.0"}', 'node_modules/.pnpm/dep@1.0.0/node_modules/dep/skills/gamma/SKILL.md': skillMd('gamma') }); symlinkSync('.pnpm/dep@1.0.0/node_modules/dep', join(w.project, 'node_modules/dep')); }, S, ['list', '--json']],
+  'sync link out of node_modules': [(w) => { put(w.project, DEP); put(w.root, { 'outside/evil/SKILL.md': skillMd('evil') }); symlinkSync(join(w.root, 'outside/evil'), join(w.project, 'node_modules/dep/skills/evil')); }, S],
+  'sync broken manifests': [project({ 'package.json': '{ nope' }), S, project({ 'package.json': '{"name":"p","skills":"x"}' }), S, project({ 'package.json': '{"name":"p","skills":["not-installed"]}' }), S],
+  'sync remote': [project({ 'package.json': remoteManifest }), S, second, drop('.agents', '.claude'), ['sync', '-y', '-a', 'claude-code'], S, project({ 'package.json': '{"name":"p"}' }), S],
+  'sync remote frozen without lock': [project({ 'package.json': remoteManifest }), ['sync', '-y', '-a', 'claude-code']],
+  'sync broken lock': [project({ ...DEP, 'skills-lock.json': '{ nope' }), S],
+  'sync newer lock': [project({ ...DEP, 'skills-lock.json': '{"version": 99, "skills": {}}\n' }), S],
+  'install node_modules': [project(DEP), S, drop('.agents', '.claude'), ['install', '-a', 'claude-code'], ['list', '--json']],
+  'install node_modules gone': [project(DEP), S, drop('.agents', '.claude', 'node_modules'), ['install', '-a', 'claude-code']],
+  'install pinned': [gitAdd, second, drop('.agents', '.claude'), ['install', '-a', 'claude-code'], ['install', '-a', 'claude-code', '--no-frozen-lockfile'], ['list', '--json']],
+  'install frozen changed': [gitAdd, second, editLock((s) => { for (const e of Object.values(s)) delete e.commit; }), drop('.agents', '.claude'), ['install', '-a', 'claude-code']],
+  'install unfrozen changed': [gitAdd, second, editLock((s) => { for (const e of Object.values(s)) delete e.commit; }), drop('.agents', '.claude'), ['install', '-a', 'claude-code', '--no-frozen-lockfile']],
+  'install pins commits': [gitAdd, editLock((s) => { for (const e of Object.values(s)) delete e.commit; }), ['install', '-a', 'claude-code', '--no-frozen-lockfile']],
+  'install frozen changed local': [add('-a', 'claude-code'), (w) => put(w.source, { 'skills/alpha/SKILL.md': skillMd('alpha') + 'new\n' }), drop('.agents', '.claude'), ['install', '-a', 'claude-code'], ['install', '-a', 'claude-code', '--no-frozen-lockfile']],
+  'install one source gone': [gitAdd, project({}), add('-a', 'claude-code', '-s', 'alpha'), (w) => rmSync(w.source, { recursive: true }), drop('.agents', '.claude'), ['install', '-a', 'claude-code', '--no-frozen-lockfile']],
+  'install copy': [gitAdd, drop('.agents', '.claude'), ['install', '-a', 'claude-code', '--copy']],
+  'install locked copies': [[...gitAdd, '--copy'], drop('.agents', '.claude'), ['install', '-a', 'claude-code']],
+  'install dry run': [gitAdd, drop('.agents', '.claude'), ['install', '-a', 'claude-code', '--dry-run']],
+  'install more agents': [gitAdd, ['install', '-a', 'claude-code', 'cursor', 'windsurf']],
+  'install edited': [gitAdd, project({ '.agents/skills/alpha/SKILL.md': 'mine' }), ['install', '-a', 'claude-code'], ['install', '-a', 'claude-code', '--force']],
+  'install unknown agent': [gitAdd, ['install', '-a', 'nope']],
+  'install skill gone upstream': [add('-a', 'claude-code'), (w) => rmSync(join(w.source, 'skills/beta'), { recursive: true }), drop('.agents', '.claude'), ['install', '-a', 'claude-code', '--no-frozen-lockfile']],
+  'install lock without url': [project({ 'skills-lock.json': '{"version":2,"skills":{"alpha":{"source":"x","sourceType":"git","computedHash":"x"}}}\n' }), ['install', '-a', 'claude-code', '--no-frozen-lockfile']],
+  'install v1 lock': [add('-a', 'claude-code'), editLock((s, lock) => { lock.version = 1; }), drop('.agents', '.claude'), ['install', '-a', 'claude-code'], ['install', '-a', 'claude-code', '--no-frozen-lockfile']],
+  'experimental names': [project(DEP), ['experimental_sync', '-y', '-a', 'claude-code', '--no-frozen-lockfile'], drop('.agents', '.claude'), ['experimental_install', '-a', 'claude-code']],
+  'ci and i': [gitAdd, drop('.agents', '.claude'), ['ci', '-a', 'claude-code'], drop('.agents', '.claude'), ['i', '-a', 'claude-code']],
+});
+
 const isJson = (args) => args.includes('--json');
 function parsed(text, world) {
   try { return JSON.stringify(JSON.parse(plain(text, world))); } catch { return `not JSON: ${plain(text, world).trim()}`; }
