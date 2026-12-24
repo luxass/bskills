@@ -223,7 +223,7 @@ priv fn log_git_calls(root: str) needs { std.sys.Env.TestControl } { std.sys.Env
 
 /// Makes each clone write `start` and `end` to `$root/clones.log`, and wait in between until a
 /// second one has started, for a few seconds at most.
-priv fn make_clones_meet(root: str, path: str) needs { std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.Process } fails { std.NotFound, std.sys.IoError } {
+priv fn make_clones_meet(root: str, path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.NotFound, std.sys.IoError } {
     let log = "${root}/clones.log"
     write_file("${root}/hook.sh", "PATH='${path}'\necho start >> '${log}'\ni=0\nwhile [ \"$$(grep -c start '${log}')\" -lt 2 ] && [ $$i -lt 50 ]; do sleep 0.1; i=$$((i+1)); done\n\"$$@\"; status=$$?\necho end >> '${log}'\nexit $$status\n")?
     // Git takes this setting only from the user's own configuration.
