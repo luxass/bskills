@@ -365,7 +365,7 @@ priv fn SourceFetcher.resolve_skills(mut f: SourceFetcher, mut spinner: bskills.
                 let attempt: Result<ResolvedSkills, bskills.sources.BlobUnavailable> = try f.fetch_blob_skills(owner_repo, parsed, options)
                 match move attempt {
                     .Ok(resolved) => {
-                        if options.exclude.len() == 0 { spinner.stop("Found ${f.console.palette.green("${resolved.skills.len()}")} ${bskills.ui.pluralize(resolved.skills.len(), "skill")}") }
+                        if options.exclude.len() == 0 { spinner.stop("Found ${f.console.palette.green("${resolved.skills.len()}")} ${bskills.ui.noun_for(resolved.skills.len(), "skill")}") }
                         return resolved
                     },
                     .Err(unavailable) => fallback = unavailable.reason,
@@ -496,7 +496,7 @@ priv fn fetch_group_with_env(env: std.sys.EnvMap, f: SourceFetcher, group: Reque
 /// Errors come back in `error`. Release each source with [[Context.release_source]].
 pub fn Context.fetch_sources(mut ctx: Context, requests: Vec<SourceRequest>) -> Vec<FetchedSource> needs { CommandServices } {
     if requests.len() == 0 { return [] }
-    let label = "${requests.len()} ${bskills.ui.pluralize(requests.len(), "source")}"
+    let label = "${requests.len()} ${bskills.ui.noun_for(requests.len(), "source")}"
     let spinner = ctx.console.spinner()
     spinner.start("Downloading ${label}…")
 

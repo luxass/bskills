@@ -29,6 +29,9 @@ pub fn pluralize(count: u64, singular: str, plural: str = "") -> str {
     if count == 1 { "1 ${singular}" } else if plural == "" { "${count} ${singular}s" } else { "${count} ${plural}" }
 }
 
+/// `skill` for one, `skills` for another `count`: `pluralize` without the number, which the caller shows.
+pub fn noun_for(count: u64, singular: str) -> str { if count == 1 { singular.clone() } else { "${singular}s" } }
+
 /// `my-plugin` as `My Plugin`, without terminal escapes.
 pub fn kebab_to_title(name: str) -> str {
     let words: Vec<str> = []
