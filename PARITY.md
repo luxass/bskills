@@ -16,14 +16,14 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `e2e/well-known.e2e.ts` | 3 | 0 | pending | needs the commands |
 | `src/agents/definitions.test.ts` | 14 | 14 | ported | the `parseUseOptions` checks are in `src/commands/use_tests.blood` |
 | `src/agents/detect.test.ts` | 4 | 4 | ported |  |
-| `src/api/search.test.ts` | 3 | 2 | partial | tested on `fetch_search_matches`; `searchSkills` and its cancellation belong to `api` |
-| `src/cli.test.ts` | 3 | 1 | partial | `config` rejects unknown options; the same check for `find` and the interactive `find` install wait for `find` and `add` |
+| `src/api/search.test.ts` | 3 | 2 | partial | tested on `fetch_search_matches`; `find` cancels its searches by ending their task scope, tested in `src/commands/find_prompt_tests.blood`; the public `searchSkills` with its `limit` and `signal` waits for `api` |
+| `src/cli.test.ts` | 3 | 2 | partial | the interactive `find` install waits for `add`; what `find` passes to `add` is tested in `src/commands/find_prompt_tests.blood` |
 | `src/commands/add/add-global-scope.test.ts` | 2 | 0 | pending |  |
 | `src/commands/add/add-prompt.test.ts` | 8 | 0 | pending |  |
 | `src/commands/add/add.test.ts` | 57 | 0 | pending |  |
 | `src/commands/args.test.ts` | 4 | 3 | partial | the fourth case is ported for `init`; its `install` options wait for `install` |
 | `src/commands/config.test.ts` | 7 | 5 | partial | `--no-config` and `scope: global` are tested for `list`; their `add` halves wait for `add` |
-| `src/commands/find.test.ts` | 20 | 0 | pending |  |
+| `src/commands/find.test.ts` | 20 | 20 | ported | the install case checks the arguments for `add`, not a call to it |
 | `src/commands/init.test.ts` | 5 | 5 | ported |  |
 | `src/commands/list.test.ts` | 7 | 7 | ported |  |
 | `src/commands/migrate.test.ts` | 7 | 0 | pending |  |
