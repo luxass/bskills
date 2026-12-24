@@ -84,7 +84,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `tests/skill-discovery.test.ts` | 13 | 8 | partial | four more cases are ported except their GitHub tree half (`findSkillMdPaths`) or their `add` pipeline half; one tests GitHub trees only |
 | `tests/skill-hash.test.ts` | 4 | 2 | partial | the two lock v2 cases belong to `lock` |
 | `tests/skill-matching.test.ts` | 4 | 4 | ported |  |
-| `tests/skills-field.test.ts` | 3 | 0 | pending |  |
+| `tests/skills-field.test.ts` | 3 | 3 | ported |  |
 | `tests/source-parser.test.ts` | 16 | 15 | ported | the other case runs only on Windows |
 | `tests/sync-agent-memory.test.ts` | 1 | 0 | pending |  |
 | `tests/sync-confirmation.test.ts` | 1 | 0 | pending |  |
