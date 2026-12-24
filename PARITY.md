@@ -99,5 +99,5 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `tests/update.test.ts` | 36 | 0 | pending |  |
 | `tests/use-security-audits.test.ts` | 7 | 0 | pending |  |
 | `tests/wellknown-eve.test.ts` | 5 | 0 | pending | every case runs the `add` or `update` command |
-| `tests/wellknown-provider.test.ts` | 33 | 0 | pending |  |
-| `tests/wellknown-update.test.ts` | 9 | 0 | pending |  |
+| `tests/wellknown-provider.test.ts` | 33 | 30 | partial | the limit is an option, so there is no global setter to test; pack pointers and colliding install names belong to the `add` command |
+| `tests/wellknown-update.test.ts` | 9 | 0 | pending | every case needs the `update` command; the update-check header and the index limit are also tested in `wellknown_tests.blood` |
