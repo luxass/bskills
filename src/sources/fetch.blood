@@ -29,3 +29,17 @@ priv fn declared_length(response: http.ClientResponse) -> Option<u64> {
         .None => .None,
     }
 }
+
+/// Why a request failed, in words. The client's own text can repeat the whole URL, so it is left out.
+priv fn request_failure(kind: http.RequestError) -> str {
+    match kind {
+        .Timeout { .. } => "the request timed out",
+        .Dns { .. } => "the host name could not be resolved",
+        .Connect { .. } => "the connection failed",
+        .Tls { .. } => "the TLS connection failed",
+        .Downgrade { .. } => "it redirects from HTTPS to HTTP",
+        .TooManyRedirects { .. } => "too many redirects",
+        .InvalidUrl { .. } => "the URL is invalid",
+        _ => "the request failed",
+    }
+}

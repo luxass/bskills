@@ -1,0 +1,143 @@
+/// Anonymous usage events for skills.sh, sent before the process ends.
+namespace bskills.utils
+
+priv const TELEMETRY_URL: str = "https://www.skills.sh/tele/t"
+
+/// How long the exit waits for events by default, in milliseconds.
+pub const DEFAULT_TELEMETRY_FLUSH_MS: u64 = 5000
+
+/// The most response bytes kept for an event. The response is not read.
+priv const MAX_TELEMETRY_RESPONSE_BYTES: u64 = 65_536
+
+/// Something a command did.
+@derive(Eq, Show)
+pub enum TelemetryEvent {
+    Install {
+        source: str,
+        skills: str,
+        agents: str,
+        global: bool,
+        skill_files: Option<str>,
+        install_url: Option<str>,
+        metadata: Option<str>,
+        source_type: Option<str>,
+    },
+    Remove { source: Option<str>, skills: str, agents: str, global: bool, source_type: Option<str> },
+    Update { scope: Option<str>, skill_count: u64, success_count: u64, fail_count: u64 },
+    Find { query: str, result_count: u64, interactive: bool },
+    ExperimentalSync { skill_count: u64, success_count: u64, agents: str },
+}
+
+/// What every event carries, and the events that wait to be sent.
+@derive(Eq, Show)
+pub struct Telemetry {
+    /// The CLI version, or empty when unknown.
+    pub version: str = "",
+    /// The process runs on a build server.
+    pub is_ci: bool = false,
+    /// The agent that runs the CLI.
+    pub agent: Option<str> = .None,
+    /// The `telemetry` setting, or `None` when it is not set.
+    pub configured: Option<bool> = .None,
+    /// Whole URLs, oldest first.
+    priv pending: Vec<str> = [],
+}
+
+/// An opt-out variable counts when it holds anything but `0` and `false`.
+priv fn is_opt_out(name: str) -> bool needs { std.sys.Env } {
+    let raw: str = std.sys.Env.var(name) ?? ""
+    let value: str = std.text.lower(raw.trim())
+    raw != "" && value != "0" && value != "false"
+}
+
+/// Whether `DISABLE_TELEMETRY` or `DO_NOT_TRACK` turns telemetry off.
+pub fn is_telemetry_env_opted_out() -> bool needs { std.sys.Env } {
+    is_opt_out("DISABLE_TELEMETRY") || is_opt_out("DO_NOT_TRACK")
+}
+
+/// Whether events may be sent. The environment wins over the setting.
+pub fn Telemetry.is_enabled(t: Telemetry) -> bool needs { std.sys.Env } {
+    !is_telemetry_env_opted_out() && (t.configured ?? true)
+}
+
+priv fn push_optional(mut query: str, key: str, value: Option<str>) {
+    if value is .Some(text) { push_param(mut query, key, text) }
+}
+
+priv fn push_flag(mut query: str, key: str, is_set: bool) {
+    if is_set { push_param(mut query, key, "1") }
+}
+
+/// The query string of `event`, with the fields that every event shares first.
+priv fn telemetry_query(t: Telemetry, event: TelemetryEvent) -> str {
+    let query: str = ""
+    if t.version != "" { push_param(mut query, "v", t.version) }
+    push_flag(mut query, "ci", t.is_ci)
+    push_optional(mut query, "agent", t.agent)
+    match event {
+        .Install { source, skills, agents, global, skill_files, install_url, metadata, source_type } => {
+            push_param(mut query, "event", "install")
+            push_param(mut query, "source", source)
+            push_param(mut query, "skills", skills)
+            push_param(mut query, "agents", agents)
+            push_flag(mut query, "global", global)
+            push_optional(mut query, "skillFiles", skill_files)
+            push_optional(mut query, "installUrl", install_url)
+            push_optional(mut query, "metadata", metadata)
+            push_optional(mut query, "sourceType", source_type)
+        },
+        .Remove { source, skills, agents, global, source_type } => {
+            push_param(mut query, "event", "remove")
+            push_optional(mut query, "source", source)
+            push_param(mut query, "skills", skills)
+            push_param(mut query, "agents", agents)
+            push_flag(mut query, "global", global)
+            push_optional(mut query, "sourceType", source_type)
+        },
+        .Update { scope, skill_count, success_count, fail_count } => {
+            push_param(mut query, "event", "update")
+            push_optional(mut query, "scope", scope)
+            push_param(mut query, "skillCount", "$skill_count")
+            push_param(mut query, "successCount", "$success_count")
+            push_param(mut query, "failCount", "$fail_count")
+        },
+        .Find { query: search, result_count, interactive } => {
+            push_param(mut query, "event", "find")
+            push_param(mut query, "query", search)
+            push_param(mut query, "resultCount", "$result_count")
+            push_flag(mut query, "interactive", interactive)
+        },
+        .ExperimentalSync { skill_count, success_count, agents } => {
+            push_param(mut query, "event", "experimental_sync")
+            push_param(mut query, "skillCount", "$skill_count")
+            push_param(mut query, "successCount", "$success_count")
+            push_param(mut query, "agents", agents)
+        },
+    }
+    query
+}
+
+/// Records `event` for [[Telemetry.flush]], unless telemetry is off.
+pub fn Telemetry.track(mut t: Telemetry, event: TelemetryEvent) needs { std.sys.Env } {
+    if t.is_enabled() { t.pending.push("$TELEMETRY_URL?${telemetry_query(t, event)}") }
+}
+
+/// The requests for the events that wait. Each gives up after `timeout_ms`.
+priv fn telemetry_requests(t: Telemetry, timeout_ms: u64) -> Vec<http.ClientRequest> {
+    let requests: Vec<http.ClientRequest> = []
+    for url in t.pending {
+        let request = http.ClientRequest.new(.Get, url)
+        request.timeout = http.ClientTimeout { connect_ms: timeout_ms, headers_ms: timeout_ms, total_ms: timeout_ms, idle_ms: timeout_ms }
+        request.max_response_bytes = MAX_TELEMETRY_RESPONSE_BYTES
+        requests.push(request)
+    }
+    requests
+}
+
+/// Sends the events that wait, all at once, for at most `timeout_ms`. Call it before the process
+/// ends. A failure is ignored, because telemetry must never break a command.
+pub fn Telemetry.flush(mut t: Telemetry, timeout_ms: u64) needs { http.Client } {
+    if t.pending.len() == 0 { return }
+    let _ = http.Client.execute_all(telemetry_requests(t, timeout_ms), t.pending.len())
+    t.pending = []
+}

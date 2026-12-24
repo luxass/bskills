@@ -16,7 +16,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `e2e/well-known.e2e.ts` | 3 | 0 | pending |  |
 | `src/agents/definitions.test.ts` | 14 | 0 | pending |  |
 | `src/agents/detect.test.ts` | 4 | 0 | pending |  |
-| `src/api/search.test.ts` | 3 | 0 | pending |  |
+| `src/api/search.test.ts` | 3 | 2 | partial | tested on `fetch_search_matches`; `searchSkills` and its cancellation belong to `api` |
 | `src/cli.test.ts` | 3 | 0 | pending |  |
 | `src/commands/add/add-global-scope.test.ts` | 2 | 0 | pending |  |
 | `src/commands/add/add-prompt.test.ts` | 8 | 0 | pending |  |

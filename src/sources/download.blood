@@ -59,19 +59,9 @@ priv fn printable_url(url: str) -> str {
     bskills.skills.sanitize_metadata("${parsed.scheme}://${parsed.host}$port${parsed.path}")
 }
 
-/// The failure to reach `url`. Never includes the client's own text for the failure, which can repeat the whole URL.
+/// The failure to reach `url`.
 priv fn source_fetch_failed(url: str, kind: http.RequestError) -> bskills.core.Diag {
-    let detail: str = match kind {
-        .Timeout { .. } => "the request timed out",
-        .Dns { .. } => "the host name could not be resolved",
-        .Connect { .. } => "the connection failed",
-        .Tls { .. } => "the TLS connection failed",
-        .Downgrade { .. } => "it redirects from HTTPS to HTTP",
-        .TooManyRedirects { .. } => "too many redirects",
-        .InvalidUrl { .. } => "the URL is invalid",
-        _ => "the request failed",
-    }
-    bskills.core.diag("SKILLS_SOURCE_FETCH_FAILED", "Could not fetch ${printable_url(url)}: $detail")
+    bskills.core.diag("SKILLS_SOURCE_FETCH_FAILED", "Could not fetch ${printable_url(url)}: ${request_failure(kind)}")
 }
 
 /// The body at `url`, refused when it is larger than `max_bytes`.
