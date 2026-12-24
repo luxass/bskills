@@ -50,7 +50,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `tests/blob-fallback-output.test.ts` | 5 | 0 | pending |  |
 | `tests/blob-fallback-reason.test.ts` | 1 | 0 | pending |  |
 | `tests/blob-fetch-tree-auth.test.ts` | 16 | 0 | pending |  |
-| `tests/blob-project-lock-hash.test.ts` | 1 | 0 | pending |  |
+| `tests/blob-project-lock-hash.test.ts` | 1 | 0 | pending | needs the add and update commands |
 | `tests/blob-root-skill.test.ts` | 2 | 0 | pending |  |
 | `tests/blob-snapshot-consistency.test.ts` | 5 | 0 | pending |  |
 | `tests/clone-submodules.test.ts` | 15 | 0 | pending |  |
@@ -82,7 +82,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `tests/rename.test.ts` | 3 | 0 | pending |  |
 | `tests/sanitize-terminal.test.ts` | 9 | 8 | partial | the archive path diagnostic belongs to the download source |
 | `tests/skill-discovery.test.ts` | 10 | 0 | pending |  |
-| `tests/skill-hash.test.ts` | 4 | 0 | pending |  |
+| `tests/skill-hash.test.ts` | 4 | 2 | partial | the two lock v2 cases belong to `lock` |
 | `tests/skill-matching.test.ts` | 4 | 0 | pending |  |
 | `tests/skills-field.test.ts` | 3 | 0 | pending |  |
 | `tests/source-parser.test.ts` | 16 | 0 | pending |  |

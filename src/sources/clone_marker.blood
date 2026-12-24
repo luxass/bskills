@@ -1,0 +1,41 @@
+/// Remembers which folders this process cloned.
+namespace bskills.sources
+
+/// The real paths of folders that this process cloned. They live in memory only: a marker on disk
+/// could be forged by a local source to widen which symlinks it may follow.
+pub struct CloneRoots {
+    priv dirs: Vec<str>,
+}
+
+pub fn CloneRoots.new() -> CloneRoots { CloneRoots { dirs: [] } }
+
+/// Trusts `dir` as a clone root. A folder that does not exist is ignored.
+pub fn CloneRoots.mark(mut roots: CloneRoots, dir: str) needs { std.sys.Fs } {
+    let real = bskills.utils.real_path(dir) catch { std.sys.IoError { .. } => return }
+    if !roots.dirs.contains(real) { roots.dirs.push(real) }
+}
+
+/// Stops trusting `dir`. Call it before the folder is removed, while its real path can be found.
+pub fn CloneRoots.unmark(mut roots: CloneRoots, dir: str) needs { std.sys.Fs } {
+    let real = bskills.utils.real_path(dir) catch { std.sys.IoError { .. } => std.path.normalize(dir) }
+    roots.dirs.retain({ root => root != real })
+}
+
+/// The clone root that holds `path`. A nested repository (a `.git` folder) ends the search; a
+/// submodule's `.git` file does not.
+pub fn CloneRoots.find(roots: CloneRoots, path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if roots.dirs.is_empty() { return .None }
+    let dir = bskills.utils.real_path(path)?
+    loop {
+        if roots.dirs.contains(dir) { return .Some(dir.clone()) }
+        if is_real_dir(std.path.join(dir, ".git")) { return .None }
+        let parent = std.path.parent(dir) catch { NotFound {} => return .None }
+        if parent == dir { return .None }
+        dir = parent
+    }
+}
+
+/// Whether `path` is a folder and not a symlink to one.
+priv fn is_real_dir(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.lstat(path)?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+}
