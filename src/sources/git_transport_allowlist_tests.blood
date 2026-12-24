@@ -224,7 +224,7 @@ test "reads commits, trees and links of a real clone" {
         let clones = GitClones.new()
         let dir = clone_repo(mut clones, url)?
         let time = std.text.parse_u64(fixture_git(fixture, source, ["log", "-1", "--format=%ct"])?)?
-        assert head_metadata(dir) == .Some(HeadMetadata { sha: head.clone(), time_ms: time * 1000 })
+        assert head_metadata(dir) == .Some(bskills.security.CommitHead { sha: head.clone(), time_ms: (time * 1000).to_i64() })
         assert list_clone_links(dir) == .Some(CloneLinks { submodules: ["vendor/my sub"], symlinks: ["linked"] })
         assert list_mapped_submodule_paths(dir) == ["vendor/my sub"]
 

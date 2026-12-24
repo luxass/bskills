@@ -21,7 +21,7 @@ pub enum DuplicatesPolicy { First, Error }
 @derive(Eq, Show, Copy)
 pub enum SymlinksPolicy { Follow, Reject }
 
-/// Which submodules a clone fetches.
+/// Which submodules a clone fetches. One on another host would get the user's git credentials.
 @derive(Eq, Show, Copy)
 pub enum SubmodulesPolicy { SameHost, All }
 

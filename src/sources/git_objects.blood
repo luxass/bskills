@@ -124,20 +124,14 @@ pub fn list_mapped_submodule_paths(repo_dir: str) -> Vec<str> needs { std.sys.En
     paths
 }
 
-/// The checked-out commit and when it was made, in milliseconds since 1970.
-@derive(Eq, Show)
-pub struct HeadMetadata {
-    pub sha: str,
-    pub time_ms: u64,
-}
-
-pub fn head_metadata(repo_dir: str) -> Option<HeadMetadata> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+/// The checked-out commit and when it was made.
+pub fn head_metadata(repo_dir: str) -> Option<bskills.security.CommitHead> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let .Ok(output) = (try run_git(git_reader(), repo_dir, ["log", "-1", "--format=%H %ct", "HEAD"])) else { return .None }
     let fields: Vec<str> = std.text.split(std.text.trim(output), " ")
     if fields.len() != 2 || !is_commit_sha(fields[0]) || digits_end(fields[1], 0) != fields[1].len { return .None }
     let seconds: u64 = std.text.parse_u64(fields[1]) ?? 9_007_199_254_741
     if seconds > 9_007_199_254_740 { return .None }
-    .Some(HeadMetadata { sha: fields[0].clone(), time_ms: seconds * 1000 })
+    .Some(bskills.security.CommitHead { sha: fields[0].clone(), time_ms: (seconds * 1000).to_i64() })
 }
 
 /// The commit that is checked out in a clone.

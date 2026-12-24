@@ -11,14 +11,10 @@ priv const GH_STATUS_TIMEOUT_MS: u64 = 5000
 /// The line to print when [[fetch_submodules]] returns `false`.
 pub const SUBMODULES_FAILED_WARNING: str = "Warning: failed to initialize Git submodules; installed skills may be incomplete."
 
-/// Which submodules may be fetched. One on another host would get the user's git credentials.
-@derive(Eq, Show, Copy)
-pub enum SubmodulesPolicy { SameHost, All }
-
 /// How a clone was made, so that its submodules are fetched the same way.
 priv struct CloneContext {
     priv repo_url: str,
-    priv submodules: Option<SubmodulesPolicy>,
+    priv submodules: Option<bskills.config.SubmodulesPolicy>,
     priv env: Vec<(str, str)>,
 }
 
@@ -27,7 +23,7 @@ pub struct GitClones {
     /// The folders whose links may point anywhere in the clone.
     pub roots: CloneRoots,
     /// The policy from the user's config, for clones that name none.
-    pub submodules: SubmodulesPolicy = .SameHost,
+    pub submodules: bskills.config.SubmodulesPolicy = .SameHost,
     priv contexts: Map<str, CloneContext>,
 }
 
@@ -39,7 +35,7 @@ pub struct CloneOptions {
     pub git_ref: Option<str> = .None,
     /// The only folder that is needed. The clone may hold more.
     pub subpath: Option<str> = .None,
-    pub submodules: Option<SubmodulesPolicy> = .None,
+    pub submodules: Option<bskills.config.SubmodulesPolicy> = .None,
 }
 
 /// Whether `git_ref` is a full 40-character commit SHA.
@@ -446,7 +442,7 @@ pub struct SubmoduleOptions {
     pub paths: Option<Vec<str>> = .None,
     /// Where the clone came from, when this process did not make it.
     pub repo_url: Option<str> = .None,
-    pub submodules: Option<SubmodulesPolicy> = .None,
+    pub submodules: Option<bskills.config.SubmodulesPolicy> = .None,
 }
 
 priv fn update_submodules(clones: GitClones, dir: str, options: SubmoduleOptions, mut warnings: Vec<bskills.core.Diag>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { GitFailure } {
@@ -456,11 +452,11 @@ priv fn update_submodules(clones: GitClones, dir: str, options: SubmoduleOptions
         context.submodules = found.submodules
         context.env = found.env.clone()
     }
-    let policy: SubmodulesPolicy = options.submodules ?? context.submodules ?? clones.submodules
+    let policy: bskills.config.SubmodulesPolicy = options.submodules ?? context.submodules ?? clones.submodules
     let git: GitClient = git_client(if has_file_protocol_opt_in() { TOP_LEVEL_GIT_PROTOCOLS } else { NETWORK_GIT_PROTOCOLS }, context.env)
     git.env.insert("GIT_LITERAL_PATHSPECS", "1")
 
-    if policy == SubmodulesPolicy.All {
+    if policy == bskills.config.SubmodulesPolicy.All {
         let args: Vec<str> = ["submodule", "update", "--init", "--recursive", "--depth", "1"]
         match options.paths {
             .Some(paths) => run_in_path_batches(git, dir, args, paths)?,
