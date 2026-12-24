@@ -128,7 +128,10 @@ pub fn update_notice(global: bool, cwd: str, exclude: Vec<str>) -> Option<str>
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, http.Client, std.tasks.Tasks } {
     if !should_check_for_updates() { return .None }
     // The notice is extra, so a lock file that cannot be read is no failure here.
-    let count: u64 = try { count_outdated_skills(global, cwd, exclude)? ?? 0 } catch { _ => 0 }
+    let count: u64 = try { count_outdated_skills(global, cwd, exclude)? ?? 0 } catch {
+        bskills.core.Diag { .. } => 0,
+        std.sys.IoError { .. } => 0,
+    }
     if count == 0 { return .None }
     let scope = if global { "global" } else { "project" }
     let verb = if count == 1 { "skill has" } else { "skills have" }

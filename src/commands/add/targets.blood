@@ -307,21 +307,20 @@ pub fn Context.prompt_for_install_mode(mut ctx: Context) -> bskills.agents.Insta
 
 /// The install mode: from the flags, else the config, else a question when linking makes sense.
 pub fn Context.resolve_install_mode(
-    mut ctx: Context, targets: Vec<InstallTarget>, global: bool, copy: bool, symlink: bool, yes: bool,
+    mut ctx: Context, chosen: FinalTargets, requested: Option<bskills.agents.InstallMode>, yes: bool,
 ) -> ResolvedInstallMode needs { CommandServices } fails { InstallCancelled } {
-    let named: Option<bskills.agents.InstallMode> = if copy { .Some(.Copy) } else if symlink { .Some(.Symlink) } else {
+    let named: Option<bskills.agents.InstallMode> = if requested is .Some(mode) { .Some(mode) } else {
         match ctx.config.mode { .Some(.Copy) => .Some(.Copy), .Some(.Symlink) => .Some(.Symlink), _ => .None }
     }
-    let inferred = default_install_mode(targets, global, ctx.host)
+    let inferred = default_install_mode(chosen.targets, chosen.global, ctx.host)
     let mode = named ?? inferred
     if named is .None && !yes && mode == .Symlink { mode = ctx.prompt_for_install_mode()? }
     ResolvedInstallMode { mode, lock_as_copied: mode == .Copy && (named == .Some(.Copy) || inferred == .Symlink) }
 }
 
-/// Asks whether to go on, unless `yes`.
-pub fn Context.confirm_proceed(mut ctx: Context, yes: bool, message: str = "Proceed with installation?", initial: bool = true)
+/// Asks whether to go on.
+pub fn Context.confirm_proceed(mut ctx: Context, message: str = "Proceed with installation?", initial: bool = true)
     needs { CommandServices } fails { InstallCancelled } {
-    if yes { return }
     if ctx.console.confirm(message, initial) != .Some(true) { fail cancel_installation(ctx.console) }
 }
 

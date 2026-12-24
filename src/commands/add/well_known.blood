@@ -289,7 +289,7 @@ pub fn Context.add_well_known_skills(mut ctx: Context, mut run: AddRun, url: str
         items.push(SummaryItem { name: names[i].clone(), extra })
     }
     let plan = ctx.render_install_summary(items, SummaryOptions { targets: targets.final_targets.targets.clone(), mode: targets.mode, global, interactive: !run.options.yes })?
-    ctx.confirm_proceed(run.options.yes, confirm_proceed_message(plan))?
+    if !run.options.yes { ctx.confirm_proceed(confirm_proceed_message(plan))? }
 
     let agents = targets.final_targets.agents.clone()
     let ignores = run.updates_gitignore(ctx.config) && !global

@@ -385,3 +385,11 @@ test "parse_add_source takes a skill after #@ on a well-known host" {
         }
     }
 }
+
+test "keeps the source when the name is current or unknown" {
+    provide { std.sys.Env.Empty, std.sys.MemFs() } {
+        let parsed = parse_source("new-owner/new-repo")?
+        assert with_canonical_github_repo(parsed, .Some("new-owner/new-repo")) == parsed
+        assert with_canonical_github_repo(parsed, .None) == parsed
+    }
+}
