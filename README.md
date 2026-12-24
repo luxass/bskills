@@ -15,3 +15,9 @@ blood check
 blood test
 blood build bskills.main -o ./bskills
 ```
+
+To compare the built program with upstream, install `skills@1.12.2` in a folder of its own, then:
+
+```sh
+node tools/compare-upstream.mjs <folder>/node_modules/skills/bin/cli.mjs ./bskills
+```
