@@ -1,0 +1,80 @@
+/// Stand-ins for functions that other branches own. Delete this file once they are merged.
+namespace bskills.sources
+
+/// Where the next string terminator (`ESC \`) or BEL at or after `from` ends, or `None`.
+priv fn string_end(text: str, from: u64, bel_ends: bool) -> Option<u64> {
+    let at: u64 = from
+    while at < text.len {
+        let b: u8 = text.byte(at)
+        if bel_ends && b == 7u8 { return .Some(at + 1) }
+        if b == 27u8 && at + 1 < text.len && text.byte(at + 1) == '\\' { return .Some(at + 2) }
+        at += 1
+    }
+    .None
+}
+
+/// Where the escape sequence that starts at `at` (an ESC byte) ends.
+priv fn escape_end(text: str, at: u64, mut unterminated: bool) -> u64 {
+    if at + 1 >= text.len { return at + 1 }
+    let kind: u8 = text.byte(at + 1)
+    let start: u64 = at + 2
+    if kind == ']' || kind == 'P' || kind == '^' || kind == '_' {
+        // Once no terminator is left, do not search again: that would cost quadratic time.
+        if unterminated && kind != ']' { return start }
+        return match string_end(text, start, kind == ']') {
+            .Some(end) => end,
+            .None => {
+                unterminated = true
+                start
+            },
+        }
+    }
+    if kind == '[' {
+        let end: u64 = start
+        while end < text.len && text.byte(end) >= 0x30u8 && text.byte(end) <= 0x3fu8 { end += 1 }
+        while end < text.len && text.byte(end) >= 0x20u8 && text.byte(end) <= 0x2fu8 { end += 1 }
+        let is_final: bool = end < text.len && text.byte(end) >= 0x40u8 && text.byte(end) <= 0x7eu8
+        return if is_final { end + 1 } else { start }
+    }
+    if kind >= 0x20u8 && kind <= 0x7eu8 { start } else { at + 1 }
+}
+
+/// `text` without terminal escape sequences and control characters; tab and line feed stay.
+// TODO(merge): use bskills.skills.strip_terminal_escapes from port/skills.
+pub fn strip_terminal_escapes(text: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len)
+    let unterminated: bool = false
+    let at: u64 = 0
+    while at < text.len {
+        let b: u8 = text.byte(at)
+        if b == 27u8 {
+            at = escape_end(text, at, mut unterminated)
+        } else if (b < 32u8 && b != 9u8 && b != 10u8) || b == 127u8 {
+            at += 1
+        } else if b == 0xc2u8 && at + 1 < text.len && text.byte(at + 1) < 0xa0u8 {
+            // U+0080 to U+009F, the C1 controls.
+            at += 2
+        } else {
+            out.push_byte(b)
+            at += 1
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// `text` made safe to print on one line.
+// TODO(merge): use bskills.skills.sanitize_metadata from port/skills.
+pub fn sanitize_metadata(text: str) -> str {
+    let out: str = ""
+    let in_break: bool = false
+    for c in strip_terminal_escapes(text).chars() {
+        if c == 10 {
+            if !in_break { out.push(" ") }
+            in_break = true
+        } else {
+            out.push_scalar(c)
+            in_break = false
+        }
+    }
+    out.trim()
+}

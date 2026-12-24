@@ -1,0 +1,121 @@
+namespace bskills.sources
+
+priv const TEST_LIMITS: ArchiveLimits = ArchiveLimits { max_extracted_bytes: 1000, max_entries: 10 }
+
+/// The code and message that reading `data` fails with, or `read` when it does not fail.
+priv fn zip_refusal(data: Vec<u8>, limits: ArchiveLimits) -> str {
+    try {
+        let _ = read_zip_archive(data.view_of(), limits)?
+        "read"
+    } catch {
+        bskills.core.Diag { code, why, .. } => "$code: $why",
+    }
+}
+
+test "reads stored, deflated and zip64 entries" {
+    let zip = create_zip([
+        zip_entry("a/SKILL.md", "stored"),
+        ZipEntry { path: std.bytes.of_str("a/b.txt"), contents: "deflated deflated deflated", deflate: true },
+        ZipEntry { path: std.bytes.of_str("a/c.txt"), contents: "big", zip64: true },
+    ])
+    let files = read_zip_archive(zip.view_of(), TEST_LIMITS)?
+    assert files.len() == 3
+    assert files[0].path == "a/SKILL.md" && files[0].contents.to_str()? == "stored"
+    assert files[1].contents.to_str()? == "deflated deflated deflated"
+    assert files[2].path == "a/c.txt" && files[2].contents.to_str()? == "big"
+}
+
+test "refuses paths that leave the archive root" {
+    for path in ["../evil", "a/../../evil", "/etc/passwd", "C:\\evil", "C:evil", "a\\..\\evil", "\\evil", "a\0b", "."] {
+        let refusal = zip_refusal(create_zip([zip_entry(path, "x")]), TEST_LIMITS)
+        assert refusal.starts_with("SKILLS_ARCHIVE_UNSAFE_PATH: Archive contains unsafe path: ")
+    }
+}
+
+test "an unsafe path is printed without terminal escapes" {
+    let refusal = zip_refusal(create_zip([zip_entry("../\x1b[31mred\x1b]0;title\x07", "x")]), TEST_LIMITS)
+    assert refusal == "SKILLS_ARCHIVE_UNSAFE_PATH: Archive contains unsafe path: ../red"
+}
+
+test "normalizes separators and dot parts" {
+    let files = read_zip_archive(create_zip([zip_entry(".\\a//./b.txt", "x")]).view_of(), TEST_LIMITS)?
+    assert files[0].path == "a/b.txt"
+}
+
+test "refuses links and special files" {
+    for mode in [0o120777u32, 0o010644u32, 0o020644u32, 0o060644u32, 0o140644u32] {
+        let entry = ZipEntry { path: std.bytes.of_str("link"), contents: "/etc/passwd", unix_mode: mode }
+        assert zip_refusal(create_zip([entry]), TEST_LIMITS) == "SKILLS_ARCHIVE_LINK_ENTRY: Archive links are not supported"
+    }
+}
+
+test "refuses encrypted entries" {
+    let entry = ZipEntry { path: std.bytes.of_str("a"), contents: "x", encrypted: true }
+    assert zip_refusal(create_zip([entry]), TEST_LIMITS) == "SKILLS_ARCHIVE_ENCRYPTED_ENTRY: Encrypted zip entries are not supported"
+}
+
+test "enforces the entry and size limits at their edges" {
+    let zip = create_zip([zip_entry("a", "12345"), zip_entry("b", "12345")])
+    assert read_zip_archive(zip.view_of(), ArchiveLimits { max_extracted_bytes: 10, max_entries: 2 })?.len() == 2
+    assert zip_refusal(zip, ArchiveLimits { max_extracted_bytes: 9, max_entries: 2 })
+        == "SKILLS_ARCHIVE_TOO_LARGE: Archive extracts to more than 9 bytes."
+    assert zip_refusal(zip, ArchiveLimits { max_extracted_bytes: 10, max_entries: 1 })
+        == "SKILLS_ARCHIVE_TOO_MANY_FILES: Archive contains too many files (2). Maximum is 1."
+}
+
+test "an entry that inflates past its declared size is refused" {
+    let zip = create_zip([ZipEntry { path: std.bytes.of_str("a"), contents: "x".repeat(900), deflate: true }])
+    // The declared size sits 24 bytes into the central entry, which follows the local one.
+    let central = zip.len() - 22 - 47
+    zip.put_u32_le(central + 24, 5u32)
+    assert zip_refusal(zip, TEST_LIMITS).starts_with("SKILLS_ARCHIVE_INVALID")
+}
+
+test "a changed byte fails the checksum" {
+    let zip = create_zip([zip_entry("a", "hello")])
+    zip[31] = 'j'
+    assert zip_refusal(zip, TEST_LIMITS) == "SKILLS_ARCHIVE_INVALID: Zip entry checksum mismatch"
+}
+
+test "the last entry of a repeated name wins, with its executable bit" {
+    let zip = create_zip([
+        ZipEntry { path: std.bytes.of_str("a"), contents: "one", unix_mode: 0o100755 },
+        zip_entry("b", "other"),
+        zip_entry("./a", "two"),
+    ])
+    let files = read_zip_archive(zip.view_of(), TEST_LIMITS)?
+    assert files.len() == 2
+    assert files[0].path == "a" && files[0].contents.to_str()? == "two" && !files[0].executable
+}
+
+test "reads CP437 names and Unicode Path fields" {
+    let raw: Vec<u8> = [0x81u8, 0xffu8]
+    let files = read_zip_archive(create_zip([
+        ZipEntry { path: raw.clone(), contents: "x" },
+        ZipEntry { path: raw.clone(), contents: "y", unicode_path: "代码.md" },
+    ]).view_of(), TEST_LIMITS)?
+    assert files[0].path == "ü\u{a0}"
+    assert files[1].path == "代码.md"
+}
+
+test "an unsafe Unicode Path field is refused" {
+    let entry = ZipEntry { path: std.bytes.of_str("ok"), contents: "x", unicode_path: "../evil" }
+    assert zip_refusal(create_zip([entry]), TEST_LIMITS).starts_with("SKILLS_ARCHIVE_UNSAFE_PATH")
+}
+
+test "every cut of an archive is refused without a trap" {
+    let zip = create_zip([ZipEntry { path: std.bytes.of_str("a"), contents: "hello", zip64: true }])
+    for length in 0..zip.len() {
+        assert zip_refusal(zip.slice(0, length), TEST_LIMITS).starts_with("SKILLS_ARCHIVE_INVALID")
+    }
+}
+
+test "every changed byte of an archive reads or is refused without a trap" {
+    let zip = create_zip([ZipEntry { path: std.bytes.of_str("a"), contents: "hello", zip64: true, deflate: true }])
+    for at in 0..zip.len() {
+        let changed = zip.clone()
+        changed[at] = 0xffu8
+        let refusal = zip_refusal(changed, TEST_LIMITS)
+        assert refusal == "read" || refusal.starts_with("SKILLS_ARCHIVE_")
+    }
+}
