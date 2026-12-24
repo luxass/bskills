@@ -1,0 +1,187 @@
+namespace bskills.commands
+
+/// What one run of the program gave.
+priv struct ProgramRun {
+    code: u8,
+    out: str,
+    err: str,
+}
+
+/// Runs the program in `/work`, with only its own output in the answer.
+priv fn run_program(args: Vec<str>) -> ProgramRun needs { CommandServices, std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let code = bskills.run(args, "/work")
+    ProgramRun { code, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()? }
+}
+
+/// The compact JSON of `keys` inside the JSON text `text`.
+priv fn json_at(text: str, keys: Vec<str>) -> str fails { std.json.Bad } {
+    let value = bskills.lock.parse_js_json(text)?
+    for key in keys { value = bskills.lock.member(value, key) ?? .Null }
+    std.json.encode(value)
+}
+
+priv const LOCAL_CONFIG: str = "/work/skills.config.yaml"
+priv const GLOBAL_CONFIG: str = "/home/u/.config/skills/config.yaml"
+
+test "supports init, set, get, list, unset, path, and validate (local default, -g global)" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/work")?
+        assert run_program(["config", "init"])?.code == 0
+        assert bskills.agents.path_exists(LOCAL_CONFIG)
+        assert run_program(["config", "set", "mode", "copy"])?.code == 0
+
+        let global_only: Vec<Vec<str>> = [["scope", "global"], ["audit.exclude", "acme-org/internal-skills"], ["git.submodules", "all"]]
+        for setting in global_only {
+            let local = run_program(["config", "set", setting[0].clone(), setting[1].clone()])?
+            assert local.code == 1
+            assert local.err.contains("SKILLS_CONFIG_KEY_GLOBAL_ONLY")
+            assert run_program(["config", "set", "-g", setting[0].clone(), setting[1].clone()])?.code == 0
+        }
+        assert bskills.agents.path_exists(GLOBAL_CONFIG)
+        assert run_program(["config", "get", "git.submodules"])?.out == "all\n"
+
+        assert run_program(["config", "set", "-g", "exclude", "global-skip"])?.code == 0
+        assert run_program(["config", "set", "exclude", "legacy-*", "draft-skill"])?.code == 0
+        assert run_program(["config", "get", "exclude"])?.out == "legacy-*\ndraft-skill\n"
+        assert run_program(["config", "get", "mode"])?.out == "copy\n"
+
+        let listed = run_program(["config", "list", "--json"])?
+        assert listed.code == 0
+        assert json_at(listed.out, ["effective", "mode"])? == r#"{"value":"copy","source":"local"}"#
+        assert json_at(listed.out, ["effective", "scope"])? == r#"{"value":"global","source":"global"}"#
+        assert json_at(listed.out, ["effective", "git.submodules"])? == r#"{"value":"all","source":"global"}"#
+        assert json_at(listed.out, ["effective", "exclude"])? == r#"{"value":["legacy-*","draft-skill"],"source":"local"}"#
+        assert json_at(listed.out, ["effective", "audit.exclude"])? == r#"{"value":["acme-org/internal-skills"],"source":"global"}"#
+        assert json_at(listed.out, ["sources"])? == r#"{"local":"/work/skills.config.yaml","global":"/home/u/.config/skills/config.yaml"}"#
+        assert json_at(listed.out, ["config"])? == r#"{"scope":"global","mode":"copy","audit":{"exclude":["acme-org/internal-skills"]},"exclude":["legacy-*","draft-skill"],"git":{"submodules":"all"}}"#
+
+        let valid = run_program(["config", "validate"])?
+        assert valid.code == 0
+        assert valid.out == "Valid (${LOCAL_CONFIG}, ${GLOBAL_CONFIG})\n"
+
+        assert run_program(["config", "unset", "exclude"])?.code == 0
+        assert run_program(["config", "get", "exclude"])?.out == "global-skip\n"
+        assert run_program(["config", "unset", "mode"])?.code == 0
+        assert run_program(["config", "get", "mode"])?.out == "auto\n"
+        assert std.sys.Fs.read_text(LOCAL_CONFIG)?.contains("yaml-language-server")
+    }
+}
+
+test "initializes an existing %s .yml only with --force" {
+    for global in [false, true] {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+            std.sys.Fs.make_dir_all("/work")?
+            let yaml = if global { GLOBAL_CONFIG } else { LOCAL_CONFIG }
+            let path = "${yaml[0..yaml.len() - 5]}.yml"
+            write_file(path, "mode: copy\n")?
+            let flag = if global { "-g" } else { "-l" }
+            let refused = run_program(["config", "init", flag.clone()])?
+            assert refused.code == 1
+            assert refused.err.contains("SKILLS_CONFIG_FILE_EXISTS")
+            assert std.sys.Fs.read_text(path)? == "mode: copy\n"
+            assert !bskills.agents.path_exists(yaml)
+            assert run_program(["config", "init", flag.clone(), "--force"])?.code == 0
+            let template = std.sys.Fs.read_text(path)?
+            assert template.contains("yaml-language-server")
+            assert !template.contains("config.yaml")
+            assert !bskills.agents.path_exists(yaml)
+        }
+    }
+}
+
+test "fails `skills config validate` on warnings (unknown keys or global-only keys in local)" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        write_file(LOCAL_CONFIG, "scope: global\ngit:\n  submodules: all\nunknownOption: true\n")?
+        let checked = run_program(["config", "validate", "--local"])?
+        assert checked.code == 1
+        assert checked.err.contains("SKILLS_CONFIG_LOCAL_KEY_IGNORED")
+        assert checked.err.contains("SKILLS_CONFIG_UNKNOWN_KEY")
+        let as_json = run_program(["config", "validate", "--json"])?
+        assert as_json.code == 1
+        assert json_at(as_json.out, ["valid"])? == "false"
+        assert json_at(as_json.out, ["checked"])? == r#"["/work/skills.config.yaml"]"#
+    }
+}
+
+test "skips explicit SKILLS_CONFIG with --no-config while honoring curated env overrides" {
+    let vars = std.sys.EnvMap.from([("HOME", "/home/u"), ("SKILLS_CONFIG", "/custom.yaml")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(vars), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        write_file("/custom.yaml", "mode: [\n")?
+        let malformed = run_program(["list", "--json"])?
+        assert malformed.code == 1
+        assert malformed.err.contains("SKILLS_CONFIG_PARSE_ERROR")
+        let skipped = run_program(["list", "--json", "--no-config"])?
+        assert skipped.code == 0
+        assert skipped.out == "[]\n"
+        assert skipped.err == ""
+    }
+}
+
+test "strips terminal escape sequences from non-JSON `config get` and `config list` while keeping `--json` lossless" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        write_file(LOCAL_CONFIG, r#"exclude:
+  - "\x1b[31mdanger-*\x1b[0m"
+  - "\x1b]52;c;cHduZWQ=\x07draft-skill"
+"#)?
+        for flags in [["--no-color"], ["--local"]] {
+            let got = run_program(["config", "get", "exclude", flags[0].clone()])?
+            assert got.code == 0
+            assert got.out == "danger-*\ndraft-skill\n"
+            let listed = run_program(["config", "list", flags[0].clone()])?
+            assert listed.code == 0
+            for hostile in ["\x1b", "\x07", "]52;c;", "cHduZWQ="] { assert !listed.out.contains(hostile) }
+            assert listed.out.contains("danger-*, draft-skill")
+            let as_json = run_program(["config", "get", "exclude", "--json", flags[0].clone()])?
+            assert as_json.code == 0
+            assert as_json.out == r#"{"key":"exclude","value":["\u001b[31mdanger-*\u001b[0m","\u001b]52;c;cHduZWQ=\u0007draft-skill"],"source":"local"}"#.concat("\n")
+        }
+    }
+}
+
+test "supports set/get/unset for wellKnown.maxIndexSize in both local and global config and enforces 64MiB cap" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/work")?
+        let key = "wellKnown.maxIndexSize"
+        assert run_program(["config", "get", key.clone()])?.out == "1MiB\n"
+        assert run_program(["config", "set", "-g", key.clone(), "4MiB"])?.code == 0
+        assert run_program(["config", "get", key.clone()])?.out == "4MiB\n"
+        assert run_program(["config", "set", key.clone(), "8MiB"])?.code == 0
+        assert run_program(["config", "get", key.clone()])?.out == "8MiB\n"
+        assert json_at(run_program(["config", "list", "--json"])?.out, ["effective", key.clone()])? == r#"{"value":"8MiB","source":"local"}"#
+        let over = run_program(["config", "set", key.clone(), "65MiB"])?
+        assert over.code == 1
+        assert over.err.contains("SKILLS_INVALID_OPTION_VALUE")
+        assert run_program(["config", "unset", key.clone()])?.code == 0
+        assert run_program(["config", "get", key.clone()])?.out == "4MiB\n"
+    }
+}
+
+test "reads one file with --local, and has no value for a key that it does not set" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let missing = run_program(["config", "get", "mode", "-l"])?
+        assert missing.code == 1
+        assert missing.out == ""
+        assert run_program(["config", "get", "mode", "-l", "--json"])?.out == "{\"key\":\"mode\",\"value\":null,\"source\":null}\n"
+        assert json_at(run_program(["config", "list", "-l", "--json"])?.out, [])? == r#"{"scope":"local","path":"/work/skills.config.yaml","exists":false,"config":{}}"#
+        assert run_program(["config", "path", "-l", "--json"])?.out == "{\"path\":\"/work/skills.config.yaml\",\"exists\":false}\n"
+        assert run_program(["config", "list", "-l", "-g"])?.err.contains("SKILLS_INVALID_OPTION_VALUE")
+        assert run_program(["config", "get"])?.err.contains("config get requires a key name")
+        assert run_program(["config", "nope"])?.err.contains("config nope must be one of: list")
+    }
+}
+
+test "says when a minimum commit age works without verification" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        assert run_program(["config", "set", "-g", "git.minimumAge", "60"])?.out.contains("GitHub verification is required")
+        assert run_program(["config", "set", "-g", "git.verifiedOnly", "false"])?.err.contains("SKILLS_UNVERIFIED_COMMIT_AGE")
+    }
+}
+
+test "splits the editor's command into words, and prefers VISUAL" {
+    let vars = std.sys.EnvMap.from([("VISUAL", " code  --wait "), ("EDITOR", "nano")])?
+    provide { std.sys.Env.Fixed(vars) } { assert editor_command() == ["code", "--wait"] }
+    let blank = std.sys.EnvMap.from([("VISUAL", "  "), ("EDITOR", "nano")])?
+    provide { std.sys.Env.Fixed(blank) } { assert editor_command() == ["nano"] }
+}
