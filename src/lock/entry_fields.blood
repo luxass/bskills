@@ -1,0 +1,47 @@
+/// Moves typed fields between an entry struct and the JSON object it was read from. A field is
+/// written only when its typed value changed, so a value of an unexpected type survives a
+/// rewrite, as it does upstream.
+namespace bskills.lock
+
+/// Sets, replaces or removes the text member `key` so that it reads as `value`.
+priv fn put_text(mut object: std.json.Value, key: str, value: Option<str>) {
+    if text_member(object, key) == value { return }
+    if value is .Some(text) { set_member(mut object, key, json_text(text)) } else { object = without_member(object, key) }
+}
+
+/// As `put_text`, for a member that is always written.
+priv fn put_required_text(mut object: std.json.Value, key: str, value: str) {
+    if (text_member(object, key) ?? "") == value && member(object, key) is .Some(_) { return }
+    set_member(mut object, key, json_text(value))
+}
+
+/// As `put_text`, for a member that is either `text` or absent.
+priv fn put_flag(mut object: std.json.Value, key: str, text: str, on: bool) {
+    if has_text(object, key, text) != on { put_text(mut object, key, if on { .Some(text.clone()) } else { .None }) }
+}
+
+priv fn has_text(object: std.json.Value, key: str, text: str) -> bool { text_member(object, key) == .Some(text.clone()) }
+
+/// The texts of the array member `key`, or `.None` when it is not an array of strings.
+priv fn text_list_member(object: std.json.Value, key: str) -> Option<Vec<str>> {
+    if member(object, key) is .Some(value) && value is .List { items } {
+        let texts: Vec<str> = []
+        for i in 0..items.len() {
+            if items[i] is .Str { value: text } { texts.push(text.clone()) } else { return .None }
+        }
+        return .Some(move texts)
+    }
+    .None
+}
+
+priv fn json_text_list(texts: Vec<str>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new()
+    for text in texts { items.push(json_text(text)) }
+    .List { items: move items }
+}
+
+/// As `put_text`, for a list of texts.
+priv fn put_text_list(mut object: std.json.Value, key: str, value: Option<Vec<str>>) {
+    if text_list_member(object, key) == value { return }
+    if value is .Some(texts) { set_member(mut object, key, json_text_list(texts)) } else { object = without_member(object, key) }
+}

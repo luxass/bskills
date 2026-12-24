@@ -1,0 +1,143 @@
+/// Shared lock file access: a validated read, a sorted atomic write, and a mutex that also holds
+/// against upstream's CLI, because both use the same `<path>.lock` protocol.
+namespace bskills.lock
+
+/// A lock file as it was read. Unknown fields stay in `root` and are written back.
+@derive(Eq)
+pub struct LockDocument {
+    pub root: std.json.Value,
+}
+
+/// `{ "version": version, "skills": {} }`.
+pub fn LockDocument.empty(version: u64) -> LockDocument {
+    let root = empty_object()
+    set_member(mut root, "version", version_number(version))
+    set_member(mut root, "skills", empty_object())
+    LockDocument { root: move root }
+}
+
+priv fn version_number(version: u64) -> std.json.Value {
+    .Number { value: std.json.Number { text: "${version}" } }
+}
+
+/// The version as JavaScript prints it: `2`, also when the file says `2.0`.
+pub fn LockDocument.version(lock: LockDocument) -> str {
+    if member(lock.root, "version") is .Some(value) && value is .Number { value: number } {
+        js_number_text(number.text)
+    } else { "" }
+}
+
+/// Sets the version to `version`.
+pub fn LockDocument.set_version(mut lock: LockDocument, version: u64) {
+    set_member(mut lock.root, "version", version_number(version))
+}
+
+/// The names of the locked skills, in file order.
+pub fn LockDocument.skill_names(lock: LockDocument) -> Vec<str> { member_names(lock.skills()) }
+
+/// The `skills` object.
+pub fn LockDocument.skills(lock: LockDocument) -> std.json.Value {
+    member(lock.root, "skills") ?? empty_object()
+}
+
+/// The JSON object that is locked under `name`.
+pub fn LockDocument.raw_entry(lock: LockDocument, name: str) -> Option<std.json.Value> {
+    member(lock.skills(), name)
+}
+
+/// Locks the JSON object `entry` under `name`.
+pub fn LockDocument.set_raw_entry(mut lock: LockDocument, name: str, move entry: std.json.Value) {
+    let skills = lock.skills()
+    set_member(mut skills, name, move entry)
+    set_member(mut lock.root, "skills", move skills)
+}
+
+/// Removes the entry `name`; answers whether there was one.
+pub fn LockDocument.remove_entry(mut lock: LockDocument, name: str) -> bool {
+    if lock.raw_entry(name) is .None { return false }
+    let kept = without_member(lock.skills(), name)
+    set_member(mut lock.root, "skills", move kept)
+    true
+}
+
+/// Why `root` is not a lock file, or `.None` when it is one.
+priv fn lock_shape_error(root: std.json.Value) -> Option<str> {
+    let has_version = member(root, "version") is .Some(version) && version is .Number { .. }
+    let skills = member(root, "skills") ?? .Null
+    if !has_version || !is_object(skills) {
+        return .Some("expected an object with \"version\" and \"skills\"")
+    }
+    for name in member_names(skills) {
+        if !is_object(member(skills, name) ?? .Null) {
+            return .Some("skill entry \"${bskills.skills.sanitize_metadata(name)}\" is not an object")
+        }
+    }
+    .None
+}
+
+/// Reads and checks the lock file at `path`; a missing file is `empty`. A file that is not a lock
+/// fails with the diagnostic `code` instead of reading as empty, since the next write would then
+/// wipe its entries.
+pub fn read_lock_file(path: str, empty: LockDocument, code: str) -> LockDocument
+    needs { std.sys.Fs } fails { bskills.core.Diag, std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    try {
+        std.sys.Fs.read_into(path, mut bytes)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return empty.clone(),
+        _ => ?,
+    }
+    let text = std.bytes.Bytes.into_str_lossy(move bytes)
+    let root = try { parse_js_json(text)? } catch {
+        bad => fail invalid_lock(code, path, bskills.skills.sanitize_metadata(bad.format_in(text))),
+    }
+    if lock_shape_error(root) is .Some(reason) { fail invalid_lock(code, path, reason) }
+    LockDocument { root: move root }
+}
+
+/// The diagnostic for a lock file that must not be used or overwritten.
+pub fn invalid_lock(code: str, path: str, reason: str) -> bskills.core.Diag {
+    bskills.core.diag(code, "Invalid ${path}: ${reason}. Fix or delete the file, then retry.")
+}
+
+/// Writes `lock` to `path` with sorted keys and a trailing newline.
+pub fn write_lock_file(path: str, lock: LockDocument) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_file_atomic(path, "${stringify_lock(lock.root)}\n")?
+}
+
+/// Replaces the file at `path` with `content` through a temporary sibling and a rename. A
+/// symbolic link stays a link and its target is replaced, so linked dotfiles keep working. A
+/// file that is not writable fails, although a rename alone would succeed.
+pub fn write_file_atomic(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let target = writable_target(path)?
+    let (pid, nonce) = std.sys.Fs.temp_seed(target)
+    let temp = "${target}.${pid}.${nonce}.tmp"
+    write_new_file(temp, content, 0o666)?
+    errdefer { let _ = removed(temp) }
+    std.sys.Fs.rename(temp, target)?
+}
+
+/// The file that a write to `path` replaces: where its links lead, or `path` itself when there is
+/// no file yet. Fails when the file exists and may not be written.
+priv fn writable_target(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let fd = std.sys.Fs.open(path, .WriteOnly)?
+        std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.resolve(path)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => path.clone(),
+        _ => ?,
+    }
+}
+
+/// Creates the file `path` with `content`, and `mode` narrowed by the umask. Fails `Exists` when
+/// something is there already, and leaves nothing behind when the write fails.
+pub fn write_new_file(path: str, content: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
+    let written = try std.sys.Fs.write_all(fd, content)
+    std.sys.Fs.close_quiet(move fd)
+    if written is .Err(problem) {
+        let _ = removed(path)
+        fail problem.clone()
+    }
+}

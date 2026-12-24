@@ -33,7 +33,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `src/commands/update/source.test.ts` | 12 | 0 | pending |  |
 | `src/commands/use.test.ts` | 9 | 0 | pending |  |
 | `src/config/config.test.ts` | 22 | 0 | pending |  |
-| `src/lock/global.test.ts` | 9 | 0 | pending |  |
+| `src/lock/global.test.ts` | 9 | 9 | ported |  |
 | `src/security/audit.test.ts` | 8 | 0 | pending |  |
 | `src/security/commit-policy.test.ts` | 4 | 0 | pending |  |
 | `src/skills/frontmatter.test.ts` | 11 | 11 | ported | time limits became large inputs without a clock |
@@ -70,7 +70,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `tests/installer-symlink.test.ts` | 12 | 0 | pending |  |
 | `tests/license-checker-execution.test.ts` | 2 | 0 | n/a | npm licence tooling |
 | `tests/list-installed.test.ts` | 7 | 0 | pending |  |
-| `tests/local-lock.test.ts` | 11 | 0 | pending |  |
+| `tests/local-lock.test.ts` | 11 | 7 | partial | the installer, separate process and two folder hash cases remain |
 | `tests/lock-commit-pin.test.ts` | 11 | 0 | pending |  |
 | `tests/networking-perf.test.ts` | 4 | 0 | pending |  |
 | `tests/parallel-source-fetch.test.ts` | 6 | 0 | pending |  |

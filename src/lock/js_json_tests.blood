@@ -1,0 +1,14 @@
+namespace bskills.lock
+
+// The expected texts were written by upstream's `stringifyLock` under node, from the same input.
+test "lock JSON has the bytes upstream writes" {
+    assert stringify_lock(parse_js_json("{\"version\":2,\"skills\":{}}")?) == "{\n  \"skills\": {},\n  \"version\": 2\n}"
+    assert stringify_lock(parse_js_json("{\"skills\":{\"b\":{\"z\":1,\"a\":[]},\"a\":{},\"10\":{},\"9\":{},\"01\":{},\"4294967294\":{},\"4294967295\":{},\"-1\":{},\"__proto__\":{\"x\":1}},\"version\":2.0}")?) == "{\n  \"skills\": {\n    \"9\": {},\n    \"10\": {},\n    \"4294967294\": {},\n    \"-1\": {},\n    \"01\": {},\n    \"4294967295\": {},\n    \"__proto__\": {\n      \"x\": 1\n    },\n    \"a\": {},\n    \"b\": {\n      \"a\": [],\n      \"z\": 1\n    }\n  },\n  \"version\": 2\n}"
+    assert stringify_lock(parse_js_json("{\"n\":[1e2,1.50,-0,1e21,123456789012345678901234567890,1e-7,0.000001,1.5e300,1e400,5e-324,100000000000000000000,0.1,-12.5,1e20,123456789.125,9007199254740993]}")?) == "{\n  \"n\": [\n    100,\n    1.5,\n    0,\n    1e+21,\n    1.2345678901234568e+29,\n    1e-7,\n    0.000001,\n    1.5e+300,\n    null,\n    5e-324,\n    100000000000000000000,\n    0.1,\n    -12.5,\n    100000000000000000000,\n    123456789.125,\n    9007199254740992\n  ]\n}"
+    assert stringify_lock(parse_js_json("{\"s\":\"\\u0000\\u0001\\b\\t\\n\\u000b\\f\\r\\u001b\\u007f\\\"\\\\/\\u2028é😀\\u0080\"}")?) == "{\n  \"s\": \"\\u0000\\u0001\\b\\t\\n\\u000b\\f\\r\\u001b\x7f\\\"\\\\/\u{2028}é😀\u{80}\"\n}"
+    assert stringify_lock(parse_js_json("{\"\\ud83d\\ude00\":1,\"\\uffff\":2,\"\\ue000\":3,\"é\":4,\"z\":5,\"Z\":6,\"\":7}")?) == "{\n  \"\": 7,\n  \"Z\": 6,\n  \"z\": 5,\n  \"é\": 4,\n  \"😀\": 1,\n  \"\u{e000}\": 3,\n  \"\u{ffff}\": 2\n}"
+    assert stringify_lock(parse_js_json("{\"a\":1,\"b\":2,\"a\":{\"y\":1,\"x\":[{\"q\":null,\"b\":true},[],{},[1,[2]]]}}")?) == "{\n  \"a\": {\n    \"x\": [\n      {\n        \"b\": true,\n        \"q\": null\n      },\n      [],\n      {},\n      [\n        1,\n        [\n          2\n        ]\n      ]\n    ],\n    \"y\": 1\n  },\n  \"b\": 2\n}"
+    assert stringify_lock(parse_js_json("null")?) == "null"
+    assert stringify_lock(parse_js_json("[]")?) == "[]"
+    assert stringify_lock(parse_js_json("\"x\"")?) == "\"x\""
+}
