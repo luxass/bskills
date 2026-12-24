@@ -1,0 +1,24 @@
+/// Tests for comparing installed skills with a lock. Upstream covers this through `list`.
+namespace bskills.skills
+
+priv fn installed_skill(name: str, global: bool = false) -> bskills.agents.InstalledSkill {
+    bskills.agents.InstalledSkill { name: name.clone(), description: "d", path: "/p/.agents/skills/${sanitize_name(name)}", global }
+}
+
+test "reports tracked, modified, untracked and missing skills" {
+    provide { std.sys.MemFs } {
+        for name in ["same", "changed", "extra", "my-skill"] { write_skill("/p/.agents/skills/${name}", name)? }
+        let clones = bskills.sources.CloneRoots.new()
+        let hash = compute_skill_folder_hash("/p/.agents/skills/same", clones)?
+        write_text("/p/skills-lock.json", "{\"version\":2,\"skills\":{\"changed\":{\"source\":\"o/r\",\"sourceType\":\"github\",\"computedHash\":\"old\"},\"same\":{\"source\":\"o/r\",\"sourceType\":\"github\",\"computedHash\":\"${hash}\"},\"My Skill\":{\"source\":\"o/r\",\"sourceType\":\"github\",\"skillName\":\"first\"},\"gone\":{\"source\":\"o/r\",\"sourceType\":\"github\"},\"damaged\":{\"source\":\"o/r\"}}}")?
+        let lock = bskills.lock.read_local_lock("/p")?
+        let installed: Vec<bskills.agents.InstalledSkill> = [installed_skill("same"), installed_skill("changed"), installed_skill("extra"), installed_skill("my-skill"), installed_skill("changed", true)]
+        let state = skill_list_state(installed, lock, false)
+        assert [status.id() for status in state.statuses] == ["tracked", "modified", "untracked", "tracked", "tracked"]
+        assert [named.name.clone() for named in state.missing] == ["gone"]
+        assert skill_list_state(installed, lock, true).missing == []
+        let .Some(entry) = state.lock_entry("my-skill") else { assert false; return }
+        assert entry.skill_name == .Some("first")
+        assert state.lock_entry("damaged") is .None
+    }
+}
