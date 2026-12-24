@@ -1,0 +1,354 @@
+/// Finds the skills that the project's npm packages ship or ask for. Mirrors the discovery part of
+/// upstream's `src/commands/sync.ts`.
+namespace bskills.commands
+
+priv const DEPENDENCY_FIELDS: [str; 4] = ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"]
+
+/// The folders of a package that hold one skill each.
+priv const PACKAGE_SKILL_DIRS: [str; 2] = ["skills", "dist/skills"]
+
+/// A skill in an installed npm package.
+@derive(Eq)
+pub struct PackageSkill {
+    pub skill: bskills.core.Skill,
+    pub package: str,
+    pub version: Option<str> = .None,
+    /// The path of `SKILL.md` in the package.
+    pub skill_path: str,
+    /// The package whose `skills` field asks for it.
+    pub via: Option<str> = .None,
+    /// 0 for a direct dependency; each `npm:` step adds one. The lowest wins.
+    pub depth: u64,
+}
+
+/// A git source that `skills` fields ask for.
+@derive(Eq)
+pub struct DeclaredSource {
+    pub parsed: bskills.core.ParsedSource,
+    /// Empty for all skills.
+    pub skills: Vec<str>,
+    /// The packages with this same request; `.` is the project. The first one goes into the lock.
+    pub declarers: Vec<str>,
+}
+
+pub fn DeclaredSource.via(source: DeclaredSource) -> str { source.declarers[0].clone() }
+
+pub struct PackageDiscovery {
+    pub skills: Vec<PackageSkill> = [],
+    pub remote: Vec<DeclaredSource> = [],
+    pub warnings: Vec<bskills.core.Diag> = [],
+    /// Problems of the project's own `package.json`, which stop the sync.
+    pub errors: Vec<bskills.core.Diag> = [],
+    /// A manifest could not be read, so skills may be missing here although their package has them.
+    pub is_incomplete: bool = false,
+    /// Real paths of `skills`.
+    priv seen: Vec<str> = [],
+    /// Manifests that could not be read, with the warnings.
+    priv unreadable: Vec<(str, bskills.core.Diag)> = [],
+}
+
+/// What reading a `package.json` gave.
+priv enum Manifest {
+    Missing,
+    Unreadable { reason: str },
+    Found { package: std.json.Value },
+}
+
+/// A package whose `skills` field counts.
+priv struct Declarer { name: str, dir: str, depth: u64 }
+
+/// The project or one of its workspace packages.
+priv struct SyncProject { name: str, dir: str, package: std.json.Value, depth: u64 }
+
+/// Why a manifest cannot be read, with the name that Node.js gives the error.
+priv fn unreadable_reason(kind: std.sys.IoKind) -> str {
+    let code: str = match kind {
+        .NotFound => "ENOENT",
+        .Denied => "EACCES",
+        .NotDir => "ENOTDIR",
+        .IsDir => "EISDIR",
+        _ => "${kind}",
+    }
+    "could not read file (${code})"
+}
+
+/// The manifest at the real path `file`. The reason never quotes the file, which may be a secret.
+priv fn read_manifest_at(file: str) -> Manifest needs { std.sys.Fs } {
+    let text = try { std.text.from_utf8_lossy(std.sys.Fs.read(file)?) } catch {
+        std.sys.IoError { kind, .. } => return .Unreadable { reason: unreadable_reason(kind) },
+    }
+    let package = bskills.lock.parse_js_json(text) catch { std.json.Bad { .. } => return .Unreadable { reason: "invalid JSON" } }
+    if bskills.lock.is_object(package) { .Found { package: move package } } else { .Unreadable { reason: "expected a JSON object" } }
+}
+
+priv fn read_manifest(dir: str) -> Manifest needs { std.sys.Fs } {
+    let file = bskills.utils.real_path(std.path.join(dir, "package.json")) catch {
+        std.sys.IoError { kind, .. } => return if kind == .NotFound { .Missing } else { .Unreadable { reason: unreadable_reason(kind) } },
+    }
+    read_manifest_at(file)
+}
+
+/// The project's own manifest. A link must not lead out of the project, and a broken one is an
+/// error, because treating it as absent would remove every synced skill.
+priv fn read_root_manifest(cwd: str) -> Manifest needs { std.sys.Fs } {
+    let path = std.path.join(cwd, "package.json")
+    try {
+        let _ = std.sys.Fs.lstat(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => return if kind == .NotFound { .Missing } else { .Unreadable { reason: unreadable_reason(kind) } },
+    }
+    try {
+        let file = bskills.utils.real_path(path)?
+        if !bskills.utils.is_path_within(file, bskills.utils.real_path(cwd)?) {
+            return .Unreadable { reason: "symlink target is outside the project directory" }
+        }
+        read_manifest_at(file)
+    } catch { std.sys.IoError { kind, .. } => .Unreadable { reason: unreadable_reason(kind) } }
+}
+
+priv fn invalid_package_json(dir: str, reason: str) -> bskills.core.Diag {
+    let path = bskills.skills.sanitize_metadata(std.path.join(dir, "package.json"))
+    bskills.core.Diag {
+        code: "SKILLS_INVALID_PACKAGE_JSON",
+        why: "Cannot load ${path}: ${reason}",
+        fix: "Fix package.json or reinstall the package; previously synced skills are kept until it can be read",
+    }
+}
+
+/// The manifest of a dependency or workspace package, or `.None` when it is not installed. One that
+/// cannot be read is remembered, because what the package ships is then unknown, not gone.
+priv fn PackageDiscovery.manifest(mut found: PackageDiscovery, dir: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    match read_manifest(dir) {
+        .Missing => .None,
+        .Found { package } => .Some(package.clone()),
+        .Unreadable { reason } => {
+            if !found.unreadable.any({ known => known.0 == dir }) { found.unreadable.push((dir.clone(), invalid_package_json(dir, reason))) }
+            .None
+        },
+    }
+}
+
+/// The skills that the package in `dir` ships: its root skill, or else those in its skill folders.
+priv fn PackageDiscovery.shipped_skills(mut found: PackageDiscovery, dir: str, package: str, depth: u64) -> Vec<PackageSkill>
+    needs { std.sys.Env, std.sys.Fs } {
+    let skills: Vec<PackageSkill> = []
+    let .Some(manifest) = found.manifest(dir) else { return skills }
+    let version = bskills.lock.text_member(manifest, "version")
+    if bskills.skills.has_skill_md(dir) {
+        if bskills.skills.parse_skill_md(std.path.join(dir, "SKILL.md"), false, mut found.warnings) is .Some(skill) {
+            return [PackageSkill { skill: skill.clone(), package: package.clone(), version, skill_path: "SKILL.md", depth }]
+        }
+    }
+    for folder in PACKAGE_SKILL_DIRS {
+        let base = std.path.join(dir, folder)
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(base) ?? []
+        for entry in entries {
+            let file = std.path.join(std.path.join(base, entry.name), "SKILL.md")
+            if !(std.sys.Fs.exists(file) ?? false) { continue }
+            let .Some(skill) = bskills.skills.parse_skill_md(file, false, mut found.warnings) else { continue }
+            skills.push(PackageSkill {
+                skill, package: package.clone(), version: version.clone(), skill_path: "${folder}/${entry.name}/SKILL.md", depth,
+            })
+        }
+    }
+    skills
+}
+
+/// Adds skills, each real folder once.
+priv fn PackageDiscovery.add_skills(mut found: PackageDiscovery, skills: Vec<PackageSkill>) needs { std.sys.Fs } {
+    for item in skills {
+        let path = bskills.utils.real_path(item.skill.path) catch { std.sys.IoError { .. } => item.skill.path.clone() }
+        if found.seen.contains(path) { continue }
+        found.seen.push(path)
+        found.skills.push(item.clone())
+    }
+}
+
+priv fn PackageDiscovery.add_remote(mut found: PackageDiscovery, request: bskills.skills.RemoteSkillsRequest, declarer: str) {
+    let at = found.remote.find_index({ known =>
+        known.parsed.url == request.parsed.url && known.parsed.git_ref == request.parsed.git_ref
+            && known.parsed.subpath == request.parsed.subpath && known.skills == request.skills
+    })
+    if at is .Some(i) {
+        if !found.remote[i].declarers.contains(declarer) { found.remote[i].declarers.push(declarer.clone()) }
+    } else {
+        found.remote.push(DeclaredSource { parsed: request.parsed.clone(), skills: request.skills.clone(), declarers: [declarer.clone()] })
+    }
+}
+
+/// The folder of the npm package `package`, searched upward from `from` as Node.js does. With a
+/// real path it also finds the packages of pnpm's isolated layout.
+priv fn find_installed_package(from: str, package: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = from.clone()
+    while true {
+        let candidate = bskills.utils.join_path_like_node(dir, "node_modules/${package}")
+        if std.sys.Fs.exists(std.path.join(candidate, "package.json")) ?? false { return .Some(candidate) }
+        let parent = std.path.parent(dir) ?? ""
+        if parent == "" || parent == dir { return .None }
+        dir = parent
+    }
+    .None
+}
+
+/// The workspace patterns of the root manifest and of `pnpm-workspace.yaml`.
+priv fn workspace_patterns(cwd: str, package: std.json.Value) -> Vec<str> needs { std.sys.Fs } {
+    let patterns: Vec<str> = []
+    let workspaces = bskills.lock.member(package, "workspaces") ?? .Null
+    if bskills.lock.is_object(workspaces) { workspaces = bskills.lock.member(workspaces, "packages") ?? .Null }
+    push_texts(mut patterns, workspaces)
+    let file = std.path.join(cwd, "pnpm-workspace.yaml")
+    let text = std.sys.Fs.read_text(bskills.utils.real_path(file) ?? file) ?? ""
+    let pnpm: Option<std.json.Value> = try bskills.config.parse_yaml_value(file, text)
+    if pnpm is .Some(root) { push_texts(mut patterns, bskills.lock.member(root, "packages") ?? .Null) }
+    patterns
+}
+
+priv fn push_texts(mut texts: Vec<str>, list: std.json.Value) {
+    let .List { items } = list else { return }
+    for i in 0..items.len() { if items[i] is .Str { value } { texts.push(value.clone()) } }
+}
+
+/// The folders of the workspace packages of `cwd`, sorted.
+priv fn find_workspace_packages(cwd: str, package: std.json.Value) -> Vec<str> needs { std.sys.Fs } {
+    let wanted: Vec<bskills.utils.Glob> = []
+    let refused: Vec<bskills.utils.Glob> = []
+    let depth: u64 = 0
+    let any_depth = false
+    for pattern in workspace_patterns(cwd, package) {
+        if pattern.starts_with("!") { refused.push(bskills.utils.Glob.new(pattern[1..].clone())); continue }
+        let path = std.path.normalize("${pattern}/package.json")
+        if path.contains("**") { any_depth = true }
+        let parts = path.split("/").len()
+        if parts > depth { depth = parts }
+        wanted.push(bskills.utils.Glob.new(path))
+    }
+    let dirs: Vec<str> = []
+    if wanted.len() > 0 { collect_workspace_dirs(cwd, "", if any_depth { .None } else { .Some(depth) }, wanted, refused, mut dirs) }
+    dirs.sort()
+    dirs
+}
+
+/// Adds the matching package folders below `cwd/dir`. `levels` limits how deep to look; without a
+/// limit, links to folders are not followed, because they could lead in a circle.
+priv fn collect_workspace_dirs(cwd: str, dir: str, levels: Option<u64>, wanted: Vec<bskills.utils.Glob>, refused: Vec<bskills.utils.Glob>, mut dirs: Vec<str>)
+    needs { std.sys.Fs } {
+    if levels == .Some(0) { return }
+    let below: Option<u64> = if levels is .Some(n) { .Some(n - 1) } else { .None }
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(if dir == "" { cwd.clone() } else { std.path.join(cwd, dir) }) ?? []
+    for entry in entries {
+        let path = if dir == "" { entry.name.clone() } else { "${dir}/${entry.name}" }
+        if entry.name == "package.json" {
+            let is_wanted = dir != "" && (wanted.any({ glob => glob.matches(path) })) && !(refused.any({ glob => glob.matches(dir) }))
+            if is_wanted { dirs.push(std.path.join(cwd, dir)) }
+            continue
+        }
+        if entry.name == "node_modules" || entry.name == ".git" { continue }
+        let kind = entry_kind_at(std.path.join(cwd, path))
+        if kind == .Some(.Dir) || (kind == .Some(.Symlink) && levels is .Some(_)) {
+            collect_workspace_dirs(cwd, path, below, wanted, refused, mut dirs)
+        }
+    }
+}
+
+/// The kind of the entry at `path` itself, or `.None` when there is none.
+priv fn entry_kind_at(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.lstat(path)?.kind) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// The names of the direct dependencies, each once.
+priv fn dependency_names(package: std.json.Value) -> Vec<str> {
+    let names: Vec<str> = []
+    for field in DEPENDENCY_FIELDS {
+        let members = bskills.lock.member(package, field) ?? .Null
+        if !bskills.lock.is_object(members) { continue }
+        for name in bskills.lock.member_names(members) { if !names.contains(name) { names.push(name.clone()) } }
+    }
+    names
+}
+
+/// Finds the skills of the direct dependencies and of the packages that `skills` fields name, and
+/// the git sources of those fields. `recursive` includes the workspace packages.
+pub fn discover_package_skills(cwd: str, recursive: bool) -> PackageDiscovery needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
+    let found = PackageDiscovery { }
+    let root = match read_root_manifest(cwd) {
+        .Missing => return found,
+        .Unreadable { reason } => {
+            found.errors.push(invalid_package_json(cwd, reason))
+            return found
+        },
+        .Found { package } => package.clone(),
+    }
+
+    let projects: Vec<SyncProject> = [SyncProject { name: ".", dir: cwd.clone(), package: root.clone(), depth: 0 }]
+    if recursive {
+        for dir in find_workspace_packages(cwd, root) {
+            let .Some(package) = found.manifest(dir) else { continue }
+            let name = bskills.lock.text_member(package, "name") ?? std.path.relative(cwd, dir)
+            projects.push(SyncProject { name, dir: dir.clone(), package, depth: 1 })
+        }
+    }
+
+    let declarers: Vec<Declarer> = []
+    for project in projects {
+        let installed: Vec<Declarer> = []
+        for name in dependency_names(project.package) {
+            if find_installed_package(project.dir, name) is .Some(dir) { installed.push(Declarer { name: name.clone(), dir, depth: project.depth + 1 }) }
+        }
+        for package in installed { found.add_skills(found.shipped_skills(package.dir, package.name, project.depth)) }
+        declarers.push(Declarer { name: project.name.clone(), dir: project.dir.clone(), depth: project.depth })
+        for package in installed { declarers.push(package.clone()) }
+    }
+
+    // The list grows while `npm:` entries name more packages.
+    let visited: Vec<str> = []
+    let next: u64 = 0
+    while next < declarers.len() {
+        let declarer = declarers[next].clone()
+        next += 1
+        let real = bskills.utils.real_path(declarer.dir) catch { std.sys.IoError { .. } => continue }
+        if visited.contains(real) { continue }
+        visited.push(real.clone())
+        for target in found.read_skills_field(declarer, real, root)? { declarers.push(target.clone()) }
+    }
+
+    for item in found.unreadable { found.warnings.push(item.1.clone()) }
+    found.is_incomplete = found.unreadable.len() > 0
+    found
+}
+
+/// Reads the `skills` field of one package, and answers the npm packages that it names. Mistakes
+/// of the project itself are errors; those of a dependency are warnings.
+priv fn PackageDiscovery.read_skills_field(mut found: PackageDiscovery, declarer: Declarer, real_dir: str, root: std.json.Value) -> Vec<Declarer>
+    needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
+    let targets: Vec<Declarer> = []
+    let is_project = declarer.name == "."
+    let manifest: Option<std.json.Value> = if is_project { .Some(root.clone()) } else { found.manifest(declarer.dir) }
+    let .Some(package) = manifest else { return targets }
+    let .Some(field) = bskills.lock.member(package, "skills") else { return targets }
+    let .List { items } = field else {
+        if is_project { found.errors.push(bskills.core.diag("SKILLS_PACKAGE_SKILLS_NOT_ARRAY", "package.json: \"skills\" must be an array")) }
+        return targets
+    }
+    let entries: Vec<std.json.Value> = [items[i].clone() for i in 0..items.len()]
+    let declarer_text = bskills.skills.sanitize_metadata(declarer.name)
+    let parsed = bskills.skills.parse_skills_field(entries, declarer_text)?
+    let problems = parsed.errors.clone()
+    for request in parsed.remote { found.add_remote(request, declarer.name) }
+    for request in parsed.npm {
+        let .Some(dir) = find_installed_package(real_dir, request.package) else {
+            let package_text = bskills.skills.sanitize_metadata(request.package)
+            problems.push(bskills.core.diag("SKILLS_PACKAGE_SKILLS_UNRESOLVED_NPM", "${declarer_text}: cannot resolve \"npm:${package_text}\"; is it a dependency?"))
+            continue
+        }
+        let matching: Vec<PackageSkill> = []
+        for item in found.shipped_skills(dir, request.package, declarer.depth) {
+            let folder = std.path.file_name(item.skill.path) ?? ""
+            let is_wanted = request.skills.len() == 0 || request.skills.contains(folder) || request.skills.contains(bskills.skills.sanitize_name(item.skill.name))
+            if is_wanted { matching.push(PackageSkill { via: .Some(declarer.name.clone()), ..item.clone() }) }
+        }
+        found.add_skills(matching)
+        targets.push(Declarer { name: request.package.clone(), dir, depth: declarer.depth + 1 })
+    }
+    for problem in problems { if is_project { found.errors.push(problem.clone()) } else { found.warnings.push(problem.clone()) } }
+    targets
+}

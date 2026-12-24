@@ -484,3 +484,80 @@ test "binds locked-path restores to their lock key when upstream frontmatter nam
         assert alpha.computed_hash == bskills.skills.compute_skill_folder_hash("${project}/.agents/skills/alpha", bskills.sources.CloneRoots.new())?
     }
 }
+
+/// A project with the package `my-lib`, which ships `skill`, and a lock that has only this skill.
+priv fn write_package_lock(project: str, skill: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    create_skill_package(project, "my-lib", skill)?
+    write_lock_entries(project, [(skill.clone(), r#"{"source":"my-lib","sourceType":"node_modules","computedHash":"x"}"#)])?
+}
+
+test "--copy copies node_modules skills through sync" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-install-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        write_package_lock(project, "alpha")?
+        declare_project(project, ["my-lib"])?
+        assert install_in(project, ["-a", "claude-code"])? == 0
+        assert kind_at("$project/.claude/skills/alpha")? == .Symlink
+        assert install_in(project, ["--copy", "-a", "claude-code"])? == 0
+        assert kind_at("$project/.claude/skills/alpha")? == .Dir
+        assert kind_at("$project/.agents/skills/alpha")? == .Dir
+    }
+}
+
+test "--copy copies unlocked package.json sources that sync installs" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-install-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        use_github_fixtures(root)
+        make_repo(root, "acme/skills.git", [("skills/alpha/SKILL.md", skill_text("alpha"))])?
+        write_package_lock(project, "packaged")?
+        declare_project(project, ["my-lib"], "[\"acme/skills\"]")?
+        assert install_in(project, ["--copy", "-a", "claude-code"])? == 0
+        assert is_installed_in(project, "alpha")
+        assert kind_at("$project/.claude/skills/alpha")? == .Dir
+        assert !std.sys.Fs.read_text("$project/skills-lock.json")?.contains("installMode")
+    }
+}
+
+test "should restore from lock file with experimental_install" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/work")?
+        let args: Vec<str> = []
+        let ctx = new_context(args, "/work", "1.0.0")?
+        assert run_install(mut ctx, args, true)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("No project skills found in skills-lock.json")
+    }
+}
+
+test "restores a skill renamed to beta with --frozen-lockfile" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    // `Beta` becomes the same folder name as `beta`, so only the name inside the file changes.
+    for source in ["alpha", "Beta"] {
+        provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+            let td = std.r#test.TempDir.with_prefix("bskills-install-")?
+            defer { std.r#test.TempDir.close_quiet(move td) }
+            let root = td.path().clone()
+            use_temp_home(root, path)?
+            let project = "$root/project"
+            std.sys.Fs.make_dir_all("$project/.claude")?
+            for name in ["alpha", "gamma", source.clone()] { write_file("$root/repo/skills/$name/SKILL.md", skill_text(name))? }
+            let added: Vec<str> = ["$root/repo", "--skill", source.clone(), "--rename", "beta", "-a", "claude-code", "-y"]
+            let ctx = new_context(added, project, "1.0.0")?
+            assert run_add(mut ctx, added)? == 0
+            std.sys.Fs.remove_tree("$project/.claude/skills")?
+            let restore: Vec<str> = ["--agent", "claude-code", "--frozen-lockfile"]
+            let again = new_context(restore, project, "1.0.0")?
+            assert run_install(mut again, restore, true)? == 0
+            assert std.sys.Fs.read_text("$project/.claude/skills/beta/SKILL.md")?.contains("name: beta\n")
+        }
+    }
+}

@@ -91,7 +91,7 @@ pub fn Context.restore_agents(ctx: Context, requested: Vec<str>) -> Vec<str> nee
     union_of(chosen, ctx.allowed_agents(bskills.agents.get_universal_agents()))
 }
 
-priv fn Context.skill_names_text(ctx: Context, names: Vec<str>) -> str {
+pub fn Context.skill_names_text(ctx: Context, names: Vec<str>) -> str {
     std.text.join([ctx.console.palette.cyan(bskills.skills.sanitize_metadata(name)) for name in names], ", ")
 }
 
@@ -362,7 +362,7 @@ priv fn Context.restore_group(
         },
     }
     if error is .Some(e) {
-        console.log_error("Failed to restore ${ctx.skill_names_text(group.names())} from ${source_text}: ${palette.format_diag(e)}")
+        console.log_error("Failed to restore ${ctx.skill_names_text(group.names())} from ${source_text}: ${e.why}")
         for name in group.names() { progress.failed_names.push(name.clone()) }
         return
     }

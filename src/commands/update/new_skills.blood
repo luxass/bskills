@@ -18,8 +18,6 @@ priv struct TrackedSource {
     paths: Vec<str> = [],
 }
 
-priv fn add_name(mut names: Vec<str>, name: str) { if !names.contains(name) { names.push(name.clone()) } }
-
 /// With `resolved`, the current paths of the locked skills, the source is matched by its URL.
 priv fn tracked_source(first: LockedSkill, lock: bskills.lock.LockDocument, global: bool, resolved: Option<Vec<str>>) -> TrackedSource {
     let tracked = TrackedSource {}

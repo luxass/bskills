@@ -1,0 +1,99 @@
+/// Which package skills and locked skills a sync is about: `--include`, `--exclude`, and the
+/// requests of `skills` fields.
+namespace bskills.commands
+
+/// Whether one of the patterns, `<package>` or `<package>#<skill>`, matches. npm package names
+/// never hold a `#`.
+priv fn matches_skill_patterns(name: str, package: str, patterns: Vec<str>) -> bool {
+    let safe_name = bskills.skills.sanitize_name(name)
+    for pattern in patterns {
+        let split = split_skill_pattern(pattern)
+        if !bskills.utils.Glob.new(split.0).matches(package) { continue }
+        if split.1 is .Some(skill) { if !bskills.utils.Glob.new(skill).matches(safe_name) { continue } }
+        return true
+    }
+    false
+}
+
+/// The package part and the skill part of a pattern.
+priv fn split_skill_pattern(pattern: str) -> (str, Option<str>) {
+    let at = std.text.find(pattern, "#") catch { std.NotFound { .. } => return (pattern.clone(), .None) }
+    (pattern[0..at].clone(), .Some(pattern[at + 1..pattern.len()].clone()))
+}
+
+/// Whether `--include` and `--exclude` allow the skill of the package.
+pub fn SyncOptions.allows(options: SyncOptions, name: str, package: str) -> bool {
+    (options.include.len() == 0 || matches_skill_patterns(name, package, options.include)) && !matches_skill_patterns(name, package, options.exclude)
+}
+
+/// Whether the options allow the skill for at least one package that declares the source.
+pub fn DeclaredSource.allows(source: DeclaredSource, name: str, options: SyncOptions) -> bool {
+    source.declarers.any({ package => options.allows(name, package) })
+}
+
+/// The sources that the options leave, each with only the declarers and skills that they allow.
+pub fn SyncOptions.filter_sources(options: SyncOptions, sources: Vec<DeclaredSource>) -> Vec<DeclaredSource> {
+    let kept: Vec<DeclaredSource> = []
+    for source in sources {
+        let declarers: Vec<str> = []
+        for package in source.declarers {
+            let is_included = options.include.len() == 0 || (options.include.any({ pattern => bskills.utils.Glob.new(split_skill_pattern(pattern).0).matches(package) }))
+            let is_excluded = options.exclude.any({ pattern => !pattern.contains("#") && bskills.utils.Glob.new(pattern).matches(package) })
+            if is_included && !is_excluded { declarers.push(package.clone()) }
+        }
+        if declarers.len() == 0 { continue }
+        let filtered = DeclaredSource { declarers, ..source.clone() }
+        if source.skills.len() > 0 {
+            filtered.skills = [name.clone() for name in source.skills if filtered.allows(name, options)]
+            if filtered.skills.len() == 0 { continue }
+        }
+        kept.push(filtered)
+    }
+    kept
+}
+
+/// Whether sync installed the entry, and so may replace or remove it.
+pub fn is_owned_by_sync(entry: bskills.lock.LocalLockEntry) -> bool { entry.source_type == "node_modules" || entry.via is .Some(_) }
+
+/// Whether a `skills` field with this source and ref gave the entry.
+pub fn DeclaredSource.gave(source: DeclaredSource, entry: bskills.lock.LocalLockEntry) -> bool {
+    entry.via is .Some(_) && entry.source == project_lock_source(source.parsed) && entry.git_ref == source.parsed.git_ref
+}
+
+/// Whether the selector `selected` names the locked skill, by its name in the source or its folder there.
+pub fn selects_locked_skill(selected: str, name: str, entry: bskills.lock.LocalLockEntry) -> bool {
+    bskills.skills.sanitize_name(selected) == bskills.skills.sanitize_name(entry.skill_name ?? name)
+        || selected == base_name(dir_name(entry.skill_path ?? ""))
+}
+
+/// Whether the source asks for the locked skill.
+pub fn DeclaredSource.requests(source: DeclaredSource, name: str, entry: bskills.lock.LocalLockEntry) -> bool {
+    source.gave(entry) && (source.skills.len() == 0 || (source.skills.any({ selected => selects_locked_skill(selected, name, entry) })))
+}
+
+/// The entries of the lock that the source asks for.
+pub fn DeclaredSource.locked_skills(source: DeclaredSource, lock: bskills.lock.LockDocument) -> Vec<bskills.lock.NamedLocalEntry> {
+    let found: Vec<bskills.lock.NamedLocalEntry> = []
+    for name in lock.skill_names() {
+        let .Some(entry) = lock.local_entry(name) else { continue }
+        if source.requests(name, entry) { found.push(bskills.lock.NamedLocalEntry { name: name.clone(), entry }) }
+    }
+    found
+}
+
+/// The entries whose names give the folder `folder`. Names that differ may share one.
+pub fn locked_in_folder(lock: bskills.lock.LockDocument, folder: str) -> Vec<bskills.lock.NamedLocalEntry> {
+    let found: Vec<bskills.lock.NamedLocalEntry> = []
+    for name in lock.skill_names() {
+        if bskills.skills.sanitize_name(name) != folder { continue }
+        if lock.local_entry(name) is .Some(entry) { found.push(bskills.lock.NamedLocalEntry { name: name.clone(), entry }) }
+    }
+    found
+}
+
+/// The entry for the folder `folder`. One that `skills add` made comes first, so that it is protected.
+pub fn locked_entry_of_folder(lock: bskills.lock.LockDocument, folder: str) -> Option<bskills.lock.LocalLockEntry> {
+    let all = locked_in_folder(lock, folder)
+    for item in all { if !is_owned_by_sync(item.entry) { return .Some(item.entry.clone()) } }
+    if all.len() > 0 { .Some(all[0].entry.clone()) } else { .None }
+}

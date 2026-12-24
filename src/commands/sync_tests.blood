@@ -1,0 +1,971 @@
+namespace bskills.commands
+
+/// What one `skills sync` printed and answered.
+priv struct SyncRun { status: u8, out: str, err: str }
+
+/// Runs `skills sync` in `cwd`.
+priv fn sync_in(cwd: str, args: Vec<str>) -> SyncRun
+    needs { CommandServices, std.sys.Stdio.CaptureControl } fails { bskills.core.Diag, std.sys.IoError, std.Malformed } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let ctx = new_context(args, cwd, "1.0.0")?
+    let status = run_sync(mut ctx, args)?
+    SyncRun { status, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()? }
+}
+
+/// Runs `skills sync -y -a claude-code` with `more` options.
+priv fn sync_claude(cwd: str, more: Vec<str> = []) -> SyncRun
+    needs { CommandServices, std.sys.Stdio.CaptureControl } fails { bskills.core.Diag, std.sys.IoError, std.Malformed } {
+    let args: Vec<str> = ["-y", "-a", "claude-code"]
+    for arg in more { args.push(arg.clone()) }
+    sync_in(cwd, args)?
+}
+
+/// Writes the project's `package.json` with these dependencies, and `skills` as JSON when given.
+priv fn declare_project(cwd: str, deps: Vec<str>, skills: str = "") needs { std.sys.Fs } fails { std.sys.IoError } {
+    let members: Vec<str> = ["\"${dep}\":\"*\"" for dep in deps]
+    let field = if skills == "" { "" } else { ",\"skills\":${skills}" }
+    write_file("${cwd}/package.json", "{\"name\":\"test-project\",\"dependencies\":{${std.text.join(members, ",")}}${field}}")?
+}
+
+/// Writes `node_modules/<name>/package.json` below `cwd`, with `skills` as JSON when given.
+priv fn create_package(cwd: str, name: str, skills: str = "") -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let field = if skills == "" { "" } else { ",\"skills\":${skills}" }
+    write_file("${cwd}/node_modules/${name}/package.json", "{\"name\":\"${name}\",\"version\":\"1.0.0\"${field}}")?
+    "${cwd}/node_modules/${name}"
+}
+
+/// A package in `node_modules` that ships the skill `skill`.
+priv fn create_skill_package(cwd: str, name: str, skill: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = create_package(cwd, name)?
+    add_test_skill("${dir}/skills", skill)?
+    dir
+}
+
+/// Makes the git source `https://git.example.com/<name>` with one skill folder per name.
+priv fn make_skills_repo(root: str, name: str, skills: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.NotFound, std.sys.IoError } {
+    make_repo(root, name, [("skills/${skill}/SKILL.md", skill_text(skill)) for skill in skills])?
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.lstat(path)?; true } catch { std.sys.IoError { .. } => false } }
+
+priv fn has_locked(cwd: str, name: str) -> bool needs { std.sys.Fs } fails { bskills.core.Diag, std.sys.IoError } {
+    bskills.lock.read_local_lock(cwd)?.local_entry(name) is .Some(_)
+}
+
+priv fn locked(cwd: str, name: str) -> bskills.lock.LocalLockEntry needs { std.sys.Fs } fails { bskills.core.Diag, std.sys.IoError, std.NotFound } {
+    bskills.lock.read_local_lock(cwd)?.local_entry(name) ?? fail std.NotFound {}
+}
+
+test "parses the options of sync" {
+    assert parse_sync_options(["-y", "-r", "--no-cleanup", "--no-remote", "--include", "a", "b#c", "--exclude", "d", "-a", "eve"])? == (SyncOptions {
+        yes: true, recursive: true, cleanup: false, remote: false, include: ["a", "b#c"], exclude: ["d"], agents: ["eve"],
+    })
+    for (line, wanted) in [
+        ("--gitignore", bskills.utils.GitignoreMode.Always), ("--gitignore -y", .Always), ("--gitignore auto", .Auto), ("--gitignore=never", .Never),
+        ("--gitignore --no-gitignore", .Never), ("--no-gitignore --gitignore=on", .Always),
+    ] {
+        let given: Vec<str> = [word.clone() for word in std.text.split(line, " ")]
+        assert parse_sync_options(given)?.gitignore == .Some(wanted)
+    }
+    let wrong: Result<SyncOptions, bskills.core.Diag> = try parse_sync_options(["--gitignore=sometimes"])
+    assert wrong is .Err(_)
+}
+
+test "configured agents: syncs with the allowed host and an excluded universal agent" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-sync-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        for rules in ["include: [codex]", "exclude: [cursor]"] {
+            let cwd = "$project/${if rules.starts_with("include") { "one" } else { "two" }}"
+            declare_project(cwd, ["lib"])?
+            create_skill_package(cwd, "lib", "demo")?
+            write_file("$cwd/skills.config.yaml", "agents: {${rules}}\n")?
+            std.sys.Env.Test.set("AI_AGENT", "codex")
+            let run = sync_in(cwd, [])?
+            assert run.status == 0
+            assert run.out.contains("demo from lib")
+            assert run.out.contains("Agent detected")
+            assert std.sys.Fs.read_text("$cwd/.agents/skills/demo/SKILL.md")? == std.sys.Fs.read_text("$cwd/node_modules/lib/skills/demo/SKILL.md")?
+            let entry = locked(cwd, "demo")?
+            assert entry.source == "lib" && entry.source_type == "node_modules"
+            assert entry.version == .Some("1.0.0")
+            assert entry.skill_path == .Some("skills/demo/SKILL.md")
+        }
+    }
+}
+
+test "configured agents: rejects an explicit disallowed agent, and does not fall back to defaults when all host candidates are filtered out" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-sync-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        std.sys.Env.Test.set("AI_AGENT", "codex")
+        declare_project(project, ["lib"])?
+        create_skill_package(project, "lib", "demo")?
+        for (rules, flags, code) in [
+            ("include: [codex]", "-y -a claude-code", "SKILLS_AGENT_NOT_ALLOWED"), ("include: [claude-code], default: [claude-code]", "", "SKILLS_NO_TARGET_AGENTS"),
+        ] {
+            write_file("$project/skills.config.yaml", "agents: {${rules}}\n")?
+            let args: Vec<str> = if flags == "" { [] } else { ["-y", "-a", "claude-code"] }
+            let run = sync_in(project, args)?
+            assert run.status == 1
+            assert run.out.contains(code)
+            for name in [".agents", ".claude", "skills-lock.json"] { assert !path_exists("$project/$name") }
+        }
+    }
+}
+
+test "root package.json: does nothing on a first sync without a package.json" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-sync-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        write_file("$project/node_modules/orphan-pkg/package.json", "{\"name\":\"orphan-pkg\"}")?
+        write_file("$project/node_modules/orphan-pkg/SKILL.md", skill_text("orphan-skill"))?
+        let run = sync_claude(project, ["--gitignore"])?
+        assert run.status == 0
+        assert run.out.contains("No skills found")
+        assert run.out.contains("Nothing to sync.")
+        for name in [".agents", ".claude", "skills-lock.json", ".gitignore"] { assert !path_exists("$project/$name") }
+    }
+}
+
+test "root package.json: rejects unreadable or non-object root package.json" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-sync-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        let manifest = "$project/package.json"
+        for (setup, reason) in [("dir", "EISDIR"), ("link", "ENOENT"), ("null", "expected a JSON object"), ("[]", "expected a JSON object"), ("MALFORMED_SECRET_PREFIX=123", "invalid JSON")] {
+            if setup == "dir" { std.sys.Fs.make_dir_all(manifest)? } else if setup == "link" { std.sys.Fs.symlink("$project/missing", manifest)? } else { write_file(manifest, setup)? }
+            let run = sync_in(project, ["-y"])?
+            assert run.status == 1
+            assert run.out.contains("SKILLS_INVALID_PACKAGE_JSON")
+            assert run.out.contains(manifest)
+            assert run.out.contains(reason)
+            assert !run.out.contains("MALFORMED_SECRET_PREFIX")
+            assert !run.err.contains("MALFORMED_SECRET_PREFIX")
+            std.sys.Fs.remove_tree(manifest)?
+        }
+    }
+}
+
+test "--frozen-lockfile: fails when a packaged skill is not in the lock" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-sync-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        declare_project(project, ["my-pkg"])?
+        create_skill_package(project, "my-pkg", "helper")?
+        let run = sync_claude(project, ["--frozen-lockfile"])?
+        assert run.status == 1
+        assert run.out.contains("helper is not in skills-lock.json")
+        assert !path_exists("$project/.agents/skills/helper")
+        assert !path_exists("$project/skills-lock.json")
+    }
+}
+
+test "--frozen-lockfile with a v1 lock: rejects a packaged skill changed after the v1 lock was written" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-sync-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        declare_project(project, ["my-pkg"])?
+        let skill_dir = "${create_skill_package(project, "my-pkg", "helper")?}/skills/helper"
+        assert sync_claude(project)?.status == 0
+        let old_hash = bskills.lock.legacy_folder_hash(skill_dir)? ?? ""
+        let lock = "{\"version\":1,\"skills\":{\"helper\":{\"source\":\"my-pkg\",\"sourceType\":\"node_modules\",\"version\":\"1.0.0\",\"computedHash\":\"${old_hash}\"}}}\n"
+        write_file("$project/skills-lock.json", lock)?
+        write_file("$skill_dir/SKILL.md", "---\nname: helper\ndescription: tampered\n---\n")?
+        let run = sync_claude(project, ["--frozen-lockfile"])?
+        assert run.status == 1
+        assert run.out.contains("helper has no content hash")
+        assert std.sys.Fs.read_text("$project/skills-lock.json")? == lock
+    }
+}
+
+test "linking: creates a named agent directory with --copy" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-sync-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        declare_project(project, ["my-lib"])?
+        create_skill_package(project, "my-lib", "trae-copy")?
+        assert sync_in(project, ["-y", "-a", "trae", "--copy"])?.status == 0
+        assert std.sys.Fs.exists("$project/.trae/skills/trae-copy/SKILL.md")?
+    }
+}
+
+test "linking: replaces a copy made by an earlier sync with a link" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-sync-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        declare_project(project, ["my-lib"])?
+        let skill_dir = "${create_skill_package(project, "my-lib", "migrated")?}/skills/migrated"
+        add_test_skill("$project/.agents/skills", "migrated")?
+        write_lock_entries(project, [("migrated", r#"{"source":"my-lib","sourceType":"node_modules","computedHash":"stale"}"#)])?
+        assert sync_claude(project)?.status == 0
+        let link = "$project/.agents/skills/migrated"
+        assert kind_at(link)? == .Symlink
+        assert bskills.utils.real_path(link)? == bskills.utils.real_path(skill_dir)?
+    }
+}
+
+test "conflicts: never replaces a hand-written skill directory" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-sync-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        declare_project(project, ["my-lib"])?
+        create_skill_package(project, "my-lib", "mine")?
+        add_test_skill("$project/.agents/skills", "mine")?
+        write_file("$project/.agents/skills/mine/notes.md", "keep me")?
+        let run = sync_claude(project)?
+        assert run.out.contains("Skipped")
+        assert run.out.contains("already exists")
+        assert std.sys.Fs.exists("$project/.agents/skills/mine/notes.md")?
+    }
+}
+
+/// Installs `gone` from `old-lib` and `kept` from `my-lib`, then drops `old-lib`.
+priv fn sync_then_remove_dependency(project: str, args: Vec<str>)
+    needs { CommandServices, std.sys.Stdio.CaptureControl } fails { bskills.core.Diag, std.sys.IoError, std.Malformed } {
+    declare_project(project, ["old-lib", "my-lib"])?
+    create_skill_package(project, "old-lib", "gone")?
+    create_skill_package(project, "my-lib", "kept")?
+    std.sys.Fs.make_dir_all("$project/.claude")?
+    assert sync_claude(project, args)?.status == 0
+    declare_project(project, ["my-lib"])?
+}
+
+/// The texts of `files`, or `<none>` for a missing one.
+priv fn snapshot_of(files: Vec<str>) -> Vec<str> needs { std.sys.Fs } { [std.sys.Fs.read_text(file) ?? "<none>" for file in files] }
+
+test "cleanup: preserves synced files when root package.json becomes invalid" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-sync-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        declare_project(project, ["my-lib"])?
+        let source = create_skill_package(project, "my-lib", "helper")?
+        let gitignore = "$project/.gitignore"
+        write_file(gitignore, "node_modules/\n")?
+        test_git(project, ["init", "-q"])?
+        assert sync_claude(project, ["--copy", "--no-remote", "--no-frozen-lockfile"])?.status == 0
+        let files: Vec<str> = [
+            "$project/.agents/skills/helper/SKILL.md", "$project/.claude/skills/helper/SKILL.md", "$source/skills/helper/SKILL.md",
+            "$project/skills-lock.json", gitignore.clone(),
+        ]
+        assert locked(project, "helper")?.source_type == "node_modules"
+        assert std.sys.Fs.read_text(gitignore)?.contains("/.claude/skills/helper")
+        let before = snapshot_of(files)
+        let manifest = "$project/package.json"
+        let outside = "$root/secret.env"
+        write_file(outside, "SECRET_SYNC_TOKEN=super-secret-value\n")?
+        for (is_link, reason) in [(false, "invalid JSON"), (true, "symlink target is outside the project directory")] {
+            std.sys.Fs.remove_tree(manifest)?
+            if is_link { std.sys.Fs.symlink(outside, manifest)? } else { write_file(manifest, "MALFORMED_SECRET_PREFIX={\"dependencies\":")? }
+            let run = sync_claude(project, ["--copy", "--no-remote", "--gitignore", "--no-frozen-lockfile"])?
+            assert run.status == 1
+            assert run.out.contains("SKILLS_INVALID_PACKAGE_JSON")
+            assert run.out.contains(manifest)
+            assert run.out.contains(reason)
+            for secret in ["MALFORMED_SECRET_PREFIX", "SECRET_SYNC_TOKEN", "super-secret-value"] { assert !run.out.contains(secret) && !run.err.contains(secret) }
+            for claim in ["No skills found", "no longer provided", "Would remove"] { assert !run.out.contains(claim) }
+            assert snapshot_of(files) == before
+        }
+    }
+}
+
+test "cleanup: keeps synced skills when a dependency or workspace package.json becomes invalid" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-sync-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        write_file("$project/package.json", r#"{"name":"root","workspaces":["packages/*"],"dependencies":{"dep-a":"*"}}"#)?
+        let dep_a = create_skill_package(project, "dep-a", "dep-skill")?
+        let workspace = "$project/packages/app"
+        let valid_workspace = r#"{"name":"app","dependencies":{"dep-b":"*"}}"#
+        write_file("$workspace/package.json", valid_workspace)?
+        create_skill_package(workspace, "dep-b", "ws-skill")?
+        let flags: Vec<str> = ["--recursive", "--copy", "--no-remote"]
+        assert sync_claude(project, flags)?.status == 0
+        assert locked(project, "dep-skill")?.source == "dep-a"
+        assert locked(project, "ws-skill")?.source == "dep-b"
+
+        // A broken dependency warns without its content, and nothing is cleaned up.
+        let dep_manifest = "$dep_a/package.json"
+        write_file(dep_manifest, "MALFORMED_DEP_SECRET={\"name\":\"dep-a\"")?
+        let run = sync_claude(project, flags)?
+        assert run.status == 0
+        assert run.out.contains("SKILLS_INVALID_PACKAGE_JSON") && run.out.contains(dep_manifest) && run.out.contains("invalid JSON")
+        assert !run.out.contains("MALFORMED_DEP_SECRET") && !run.err.contains("MALFORMED_DEP_SECRET")
+        assert !run.out.contains("no longer provided") && !run.out.contains("Would remove")
+        assert std.sys.Fs.exists("$project/.claude/skills/dep-skill/SKILL.md")?
+        assert locked(project, "dep-skill")?.source == "dep-a"
+
+        // The same for a broken workspace package.
+        write_file(dep_manifest, r#"{"name":"dep-a","version":"1.0.0"}"#)?
+        write_file("$workspace/package.json", "{\"name\":\"app\",\"depend")?
+        let run = sync_claude(project, flags)?
+        assert run.status == 0
+        assert run.out.contains("SKILLS_INVALID_PACKAGE_JSON") && run.out.contains("$workspace/package.json") && run.out.contains("invalid JSON")
+        assert !run.out.contains("no longer provided") && !run.out.contains("Would remove")
+        assert std.sys.Fs.exists("$project/.claude/skills/ws-skill/SKILL.md")?
+        assert locked(project, "ws-skill")?.source == "dep-b"
+
+        // Once they are repaired, the cleanup works again.
+        write_file("$workspace/package.json", valid_workspace)?
+        std.sys.Fs.remove_tree("$dep_a/skills")?
+        assert sync_claude(project, flags)?.status == 0
+        assert !path_exists("$project/.claude/skills/dep-skill")
+        assert !has_locked(project, "dep-skill")?
+        assert locked(project, "ws-skill")?.source == "dep-b"
+    }
+}
+
+test "cleanup: removes an unmodified copy sync made in data/skills/<name>" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-sync-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        sync_then_remove_dependency(project, ["-a", "astrbot", "--copy"])?
+        assert kind_at("$project/data/skills/gone")? == .Dir
+        assert sync_claude(project)?.status == 0
+        assert !path_exists("$project/data/skills/gone")
+    }
+}
+
+test "cleanup: removes an unmodified copy sync made for Eve in agent/skills/<name>" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-sync-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        sync_then_remove_dependency(project, ["-a", "eve"])?
+        assert kind_at("$project/agent/skills/gone")? == .Dir
+        let run = sync_claude(project)?
+        assert !path_exists("$project/agent/skills/gone")
+        assert !run.err.contains("SKILLS_REMOVE_UNMANAGED_DIR_KEPT")
+        assert !run.out.contains("SKILLS_REMOVE_UNMANAGED_DIR_KEPT")
+    }
+}
+
+test "cleanup: keeps an Eve copy the user edited" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-sync-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        sync_then_remove_dependency(project, ["-a", "eve"])?
+        write_file("$project/agent/skills/gone/notes.md", "my work")?
+        let run = sync_claude(project)?
+        assert std.sys.Fs.read_text("$project/agent/skills/gone/notes.md")? == "my work"
+        assert run.err.contains("SKILLS_REMOVE_UNMANAGED_DIR_KEPT")
+    }
+}
+
+test "skills field: follows npm: chains and stops at cycles" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-sync-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        declare_project(project, ["pack-a"])?
+        create_package(project, "pack-a", "[\"npm:pack-b\"]")?
+        create_package(project, "pack-b", "[\"npm:pack-a\",\"npm:leaf\"]")?
+        create_skill_package(project, "leaf", "leaf-skill")?
+        assert sync_claude(project)?.status == 0
+        assert path_exists("$project/.agents/skills/leaf-skill")
+        assert locked(project, "leaf-skill")?.via == .Some("pack-b")
+    }
+}
+
+test "skills field: prefers a direct dependency over a transitive package with the same skill" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-sync-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        declare_project(project, ["direct-lib", "my-pack"])?
+        create_skill_package(project, "direct-lib", "migrate")?
+        create_package(project, "my-pack", "[\"npm:far-lib\"]")?
+        create_skill_package(project, "far-lib", "migrate")?
+        assert sync_claude(project)?.out.contains("closer to the project")
+        assert locked(project, "migrate")?.source == "direct-lib"
+    }
+}
+
+test "skills field: stops when the project names a package that is not installed" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-sync-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        declare_project(project, ["ok-lib"], "[\"npm:missing-lib\"]")?
+        create_skill_package(project, "ok-lib", "ok")?
+        let run = sync_claude(project)?
+        assert run.status == 1
+        assert run.out.contains("cannot resolve \"npm:missing-lib\"")
+        assert !path_exists("$project/.agents/skills/ok")
+    }
+}
+
+test "skills field: stops on a malformed project field" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-sync-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        declare_project(project, [], r#"[{"source":"npm:x","ref":"v1"}]"#)?
+        let run = sync_claude(project)?
+        assert run.status == 1
+        assert run.out.contains("\"ref\" cannot be used")
+    }
+}
+
+test "skills field: ignores a dependency whose \"skills\" key is not an array" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-sync-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        declare_project(project, ["odd-lib"])?
+        create_package(project, "odd-lib", r#"{"something":"else"}"#)?
+        let run = sync_claude(project)?
+        assert run.status == 0
+        assert !run.out.contains("odd-lib:")
+    }
+}
+
+/// Restores the lock and `package.json` of `project` with `install <flag>`, in a new folder unless
+/// `flag` is `--force`. Answers the folder.
+priv fn restore_elsewhere(project: str, flag: str) -> str needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError, std.Malformed } {
+    let cwd = if flag == "--force" { project.clone() } else { "${project}/${flag}" }
+    let lock = std.sys.Fs.read_text("${project}/skills-lock.json")?
+    if flag != "--force" {
+        for name in ["package.json", "skills-lock.json", "node_modules/pack-a/package.json", "node_modules/pack-b/package.json"] {
+            if std.sys.Fs.exists("${project}/${name}")? { write_file("${cwd}/${name}", std.sys.Fs.read_text("${project}/${name}")?)? }
+        }
+    }
+    let names = bskills.lock.read_local_lock(cwd)?.skill_names()
+    for name in names { assert is_installed_in(cwd, name) == (flag == "--force") }
+    assert install_in(cwd, [flag.clone(), "-a", "codex"])? == 0
+    for name in names { assert is_installed_in(cwd, name) }
+    assert std.sys.Fs.read_text("${cwd}/skills-lock.json")? == lock
+    cwd
+}
+
+test "restoring sync ownership: removes a restored root skill when its declaration is withdrawn" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-sync-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        make_skills_repo(root, "example.git", ["demo"])?
+        declare_project(project, [], "[\"https://git.example.com/example.git\"]")?
+        assert sync_in(project, ["-y", "-a", "codex"])?.status == 0
+        let entry = locked(project, "demo")?
+        assert entry.via == .Some(".")
+        assert (entry.commit ?? "").len() == 40
+        assert entry.computed_hash != ""
+        for flag in ["--no-frozen-lockfile", "--frozen-lockfile"] {
+            let cwd = restore_elsewhere(project, flag)?
+            declare_project(cwd, [])?
+            assert sync_in(cwd, ["-y", "-a", "codex"])?.status == 0
+            assert !is_installed_in(cwd, "demo")
+            assert bskills.lock.read_local_lock(cwd)?.skill_names().len() == 0
+        }
+    }
+}
+
+test "restoring sync ownership: keeps separate owners and manual installs from the same commit" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-sync-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        make_skills_repo(root, "example.git", ["alpha", "beta", "manual"])?
+        let source = "https://git.example.com/example.git"
+        declare_project(project, ["pack-a", "pack-b"])?
+        for (name, skill) in [("pack-a", "alpha"), ("pack-b", "beta")] { create_package(project, name, "[{\"source\":\"${source}\",\"skills\":[\"${skill}\"]}]")? }
+        assert sync_in(project, ["-y", "-a", "codex"])?.status == 0
+        let args: Vec<str> = [source.clone(), "--skill", "manual", "-p", "-y", "-a", "codex"]
+        let ctx = new_context(args, project, "1.0.0")?
+        assert run_add(mut ctx, args)? == 0
+        let commit = locked(project, "alpha")?.commit
+        assert (commit ?? "").len() == 40
+        assert locked(project, "alpha")?.via == .Some("pack-a")
+        assert locked(project, "beta")?.via == .Some("pack-b") && locked(project, "beta")?.commit == commit
+        assert locked(project, "manual")?.via is .None && locked(project, "manual")?.commit == commit
+        let beta = locked_json(project, "beta")?
+        let manual = locked_json(project, "manual")?
+        for flag in ["--no-frozen-lockfile", "--frozen-lockfile", "--force"] {
+            let cwd = restore_elsewhere(project, flag)?
+            create_package(cwd, "pack-a")?
+            assert sync_in(cwd, ["-y", "-a", "codex"])?.status == 0
+            assert !is_installed_in(cwd, "alpha")
+            assert is_installed_in(cwd, "beta") && is_installed_in(cwd, "manual")
+            assert bskills.lock.read_local_lock(cwd)?.skill_names() == ["beta", "manual"]
+            assert locked_json(cwd, "beta")? == beta && locked_json(cwd, "manual")? == manual
+        }
+    }
+}
+
+test "remote skills field entries: restores missing skills without replacing cached siblings" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-sync-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        make_skills_repo(root, "repo.git", ["remote-a", "remote-b"])?
+        for (i, declaration) in [
+            ("one", "\"https://git.example.com/repo.git\""), ("two", "{\"source\":\"https://git.example.com/repo.git\",\"skills\":[\"remote-a\",\"remote-b\"]}"),
+        ] {
+            let cwd = "$project/$i"
+            declare_project(cwd, [], "[${declaration}]")?
+            assert sync_claude(cwd)?.status == 0
+            let lock = std.sys.Fs.read_text("$cwd/skills-lock.json")?
+            write_file("$cwd/.agents/skills/remote-a/SKILL.md", "---\nname: remote-a\ndescription: local edit\n---\n")?
+            for flag in ["--frozen-lockfile", "--no-frozen-lockfile"] {
+                std.sys.Fs.remove_tree("$cwd/.agents/skills/remote-b")?
+                assert sync_claude(cwd, [flag.clone()])?.status == 0
+                assert is_installed_in(cwd, "remote-b")
+                assert std.sys.Fs.read_text("$cwd/.agents/skills/remote-a/SKILL.md")?.contains("local edit")
+                assert std.sys.Fs.read_text("$cwd/skills-lock.json")? == lock
+            }
+        }
+    }
+}
+
+test "remote skills field entries: removes excluded remote skills without refetching the source" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-sync-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        make_skills_repo(root, "repo.git", ["remote-a", "remote-b"])?
+        declare_project(project, ["my-pack"])?
+        create_package(project, "my-pack", "[\"https://git.example.com/repo.git\"]")?
+        assert sync_claude(project)?.status == 0
+        std.sys.Fs.remove_tree("$root/repos/repo.git")?
+        assert sync_claude(project, ["--exclude", "my-pack#remote-a"])?.status == 0
+        assert !path_exists("$project/.agents/skills/remote-a")
+        assert !has_locked(project, "remote-a")?
+        assert is_installed_in(project, "remote-b")
+    }
+}
+
+test "remote skills field entries: keeps a shared remote request when another package still includes it" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-sync-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        make_skills_repo(root, "repo.git", ["remote-a"])?
+        declare_project(project, ["pack-a", "pack-b"])?
+        for name in ["pack-a", "pack-b"] { create_package(project, name, "[\"https://git.example.com/repo.git\"]")? }
+        assert sync_claude(project, ["--exclude", "pack-a"])?.status == 0
+        assert is_installed_in(project, "remote-a")
+        assert locked(project, "remote-a")?.via == .Some("pack-b")
+    }
+}
+
+test "remote skills field entries: only reports missing cached links with --dry-run" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-sync-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        make_skills_repo(root, "repo.git", ["remote-a"])?
+        declare_project(project, [], "[\"https://git.example.com/repo.git\"]")?
+        assert sync_in(project, ["-y", "-a", "codex"])?.status == 0
+        let before = std.sys.Fs.read_text("$project/skills-lock.json")?
+        std.sys.Fs.remove_tree("$root/repos/repo.git")?
+        let run = sync_claude(project, ["--dry-run"])?
+        assert run.status == 0
+        assert run.out.contains("remote-a")
+        assert run.out.contains("Dry run")
+        assert !path_exists("$project/.claude")
+        assert std.sys.Fs.read_text("$project/skills-lock.json")? == before
+    }
+}
+
+test "remote skills field entries: returns nonzero when a cached agent link cannot be created" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-sync-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        make_skills_repo(root, "repo.git", ["remote-a"])?
+        declare_project(project, [], "[\"https://git.example.com/repo.git\"]")?
+        assert sync_in(project, ["-y", "-a", "codex"])?.status == 0
+        let before = std.sys.Fs.read_text("$project/skills-lock.json")?
+        write_file("$project/.claude", "blocked")?
+        std.sys.Fs.remove_tree("$root/repos/repo.git")?
+        let run = sync_claude(project)?
+        assert run.status == 1
+        assert run.out.contains("Failed to install")
+        assert std.sys.Fs.read_text("$project/skills-lock.json")? == before
+        assert is_installed_in(project, "remote-a")
+    }
+}
+
+test "remote skills field entries: --no-remote neither installs nor removes remote skills" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-sync-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        make_skills_repo(root, "repo.git", ["remote-a", "remote-b"])?
+        declare_project(project, [], "[{\"source\":\"https://git.example.com/repo.git\",\"skills\":[\"remote-a\"]}]")?
+        assert sync_claude(project)?.status == 0
+        declare_project(project, [], "[{\"source\":\"https://git.example.com/repo.git\",\"skills\":[\"remote-b\"]}]")?
+        sync_claude(project, ["--no-remote"])?
+        assert is_installed_in(project, "remote-a")
+        assert !path_exists("$project/.agents/skills/remote-b")
+    }
+}
+
+test "remote skills field entries: never shadows a skill installed with skills add" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-sync-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        make_skills_repo(root, "repo.git", ["remote-a"])?
+        declare_project(project, [], "[\"https://git.example.com/repo.git\"]")?
+        add_test_skill("$project/.agents/skills", "remote-a")?
+        write_file("$project/.agents/skills/remote-a/mine.md", "keep")?
+        write_lock_entries(project, [("remote-a", r#"{"source":"owner/repo","sourceType":"github","computedHash":"x"}"#)])?
+        assert sync_claude(project)?.out.contains("installed with `skills add`")
+        assert std.sys.Fs.exists("$project/.agents/skills/remote-a/mine.md")?
+    }
+}
+
+test "remote skills field entries: copies remote skills with --copy and config.mode without recording installMode" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-sync-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        make_skills_repo(root, "repo.git", ["remote-a"])?
+        declare_project(project, [], "[\"https://git.example.com/repo.git\"]")?
+        assert sync_claude(project, ["--copy"])?.status == 0
+        assert kind_at("$project/.claude/skills/remote-a")? == .Dir
+        assert !std.sys.Fs.read_text("$project/skills-lock.json")?.contains("installMode")
+        write_file("$project/skills.config.yaml", "mode: copy\n")?
+        assert sync_in(project, ["-y", "-a", "trae"])?.status == 0
+        assert kind_at("$project/.trae/skills/remote-a")? == .Dir
+        assert !std.sys.Fs.read_text("$project/skills-lock.json")?.contains("installMode")
+    }
+}
+
+test "--recursive: continues past malformed dependency and workspace manifests" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-sync-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        write_file("$project/package.json", r#"{"name":"root","workspaces":["packages/*"],"dependencies":{"bad-lib":"*","good-lib":"*"}}"#)?
+        create_skill_package(project, "good-lib", "skill-a")?
+        let bad = create_skill_package(project, "bad-lib", "broken")?
+        write_file("$bad/package.json", "{\"dependencies\":")?
+        write_file("$project/packages/bad/package.json", "[]")?
+        assert sync_claude(project, ["--recursive"])?.status == 0
+        assert is_installed_in(project, "skill-a")
+        assert !path_exists("$project/.agents/skills/broken")
+    }
+}
+
+test "--recursive: reads pnpm workspace packages and their own node_modules" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-sync-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        write_file("$project/package.json", r#"{"name":"root"}"#)?
+        write_file("$project/pnpm-workspace.yaml", "packages:\n  - 'apps/*'\n  - '!apps/legacy'\n")?
+        for (app, dep, skill) in [("web", "lib-b", "skill-b"), ("legacy", "lib-c", "skill-c")] {
+            declare_project("$project/apps/$app", [dep.clone()])?
+            create_skill_package("$project/apps/$app", dep, skill)?
+        }
+        assert sync_claude(project, ["-r"])?.status == 0
+        assert is_installed_in(project, "skill-b")
+        assert !path_exists("$project/.agents/skills/skill-c")
+    }
+}
+
+test "--recursive: installs neither when two workspaces ship different copies of a skill" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-sync-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        write_file("$project/package.json", r#"{"name":"root","workspaces":["packages/*"]}"#)?
+        for app in ["one", "two"] {
+            declare_project("$project/packages/$app", ["shared-lib"])?
+            create_skill_package("$project/packages/$app", "shared-lib", "shared")?
+        }
+        assert sync_claude(project, ["-r"])?.out.contains("--exclude shared-lib#shared")
+        assert !path_exists("$project/.agents/skills/shared")
+    }
+}
+
+test ".gitignore management: auto ignores copied skill directories in --copy mode" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-sync-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        test_git(project, ["init", "-q"])?
+        declare_project(project, ["my-lib"])?
+        create_skill_package(project, "my-lib", "helper")?
+        assert sync_claude(project, ["--copy"])?.status == 0
+        assert std.sys.Fs.read_text("$project/.gitignore")? == "# skills:start\n/.claude/skills/helper\n# skills:end\n"
+        test_git(project, ["check-ignore", "-q", ".claude/skills/helper/SKILL.md"])?
+    }
+}
+
+test ".gitignore management: --gitignore and --gitignore=always create .gitignore outside a git repo" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-sync-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        declare_project(project, ["my-lib"])?
+        create_skill_package(project, "my-lib", "helper")?
+        assert sync_claude(project, ["--gitignore"])?.status == 0
+        assert std.sys.Fs.read_text("$project/.gitignore")? == "# skills:start\n/.agents/skills/helper\n/.claude/skills/helper\n# skills:end\n"
+    }
+}
+
+test ".gitignore management: removes entries when synced skills are pruned and cleans up an empty block" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-sync-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        test_git(project, ["init", "-q"])?
+        write_file("$project/.gitignore", "node_modules/\n")?
+        declare_project(project, ["lib-a", "lib-b"])?
+        create_skill_package(project, "lib-a", "skill-a")?
+        create_skill_package(project, "lib-b", "skill-b")?
+        sync_claude(project)?
+        let text = std.sys.Fs.read_text("$project/.gitignore")?
+        assert text.contains("/.agents/skills/skill-a") && text.contains("/.agents/skills/skill-b")
+        declare_project(project, ["lib-a"])?
+        sync_claude(project)?
+        assert std.sys.Fs.read_text("$project/.gitignore")? == "node_modules/\n\n# skills:start\n/.agents/skills/skill-a\n/.claude/skills/skill-a\n# skills:end\n"
+        declare_project(project, [])?
+        sync_claude(project)?
+        assert std.sys.Fs.read_text("$project/.gitignore")? == "node_modules/\n"
+    }
+}
+
+test ".gitignore management: does not modify .gitignore on --dry-run or under --frozen-lockfile in auto mode" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-sync-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        test_git(project, ["init", "-q"])?
+        write_file("$project/.gitignore", "node_modules/\n")?
+        declare_project(project, ["my-lib"])?
+        create_skill_package(project, "my-lib", "helper")?
+        let dry = sync_claude(project, ["--dry-run"])?
+        assert dry.status == 0
+        assert dry.out.contains("Would update")
+        assert std.sys.Fs.read_text("$project/.gitignore")? == "node_modules/\n"
+        sync_claude(project, ["--no-gitignore"])?
+        assert std.sys.Fs.read_text("$project/.gitignore")? == "node_modules/\n"
+        assert sync_claude(project, ["--frozen-lockfile"])?.status == 0
+        assert std.sys.Fs.read_text("$project/.gitignore")? == "node_modules/\n"
+    }
+}
+
+test "sync agent selection: preselects the last chosen agents and remembers the new choice" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-sync-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        std.sys.Env.Test.set("XDG_STATE_HOME", "$root/state")
+        declare_project(project, ["lib"])?
+        create_skill_package(project, "lib", "lib-skill")?
+        assert bskills.lock.save_selected_agents(["claude-code"])? is .None
+        let back = ""
+        // Enter alone keeps what was preselected.
+        std.sys.Stdio.Capture.feed_text("${bskills.ui.KEY_ENTER}n")
+        assert sync_in(project, [])?.out.contains("● Claude Code")
+        let kept = bskills.lock.last_selected_agents()? ?? []
+        assert kept.contains("claude-code") && !kept.contains("trae")
+        assert !path_exists("$project/.agents")
+        // Then the choice changes from Claude Code to Trae.
+        for _ in 0..6 { back = "${back}${bskills.ui.KEY_BACKSPACE}" }
+        std.sys.Stdio.Capture.feed_text("claude${bskills.ui.KEY_SPACE}${back}trae${bskills.ui.KEY_SPACE}${bskills.ui.KEY_ENTER}y")
+        assert sync_in(project, [])?.status == 0
+        let chosen = bskills.lock.last_selected_agents()? ?? []
+        assert chosen.contains("trae") && !chosen.contains("claude-code")
+        assert is_installed_in(project, "lib-skill")
+    }
+}
+
+/// A lock with the skill `gone` of a package that the project no longer has.
+priv const GONE_LOCK: str = "{\"version\":2,\"skills\":{\"gone\":{\"source\":\"old-lib\",\"sourceType\":\"node_modules\",\"computedHash\":\"x\"}}}"
+
+test "does not let a colliding remote request overwrite a stale skill replaced during confirmation" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-sync-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        let note = "$project/.claude/skills/gone/local-note.md"
+        write_file(note, "local changes")?
+        write_file("$project/skills-lock.json", GONE_LOCK)?
+        make_skills_repo(root, "repo.git", ["gone", "safe-remote"])?
+        declare_project(project, [], "[\"https://git.example.com/repo.git\"]")?
+        let options = SyncOptions { agents: ["claude-code"], frozen_lockfile: .Some(false) }
+        let ctx = new_context([], project, "1.0.0")?
+        ctx.load_config([])?
+        let plan = ctx.plan_sync(options)?
+
+        // While the question is open, the user installs another skill with this name.
+        let mine = "---\nname: gone\ndescription: Explicit user skill\n---\nUser content\n"
+        write_file("$project/.agents/skills/gone/SKILL.md", mine)?
+        write_lock_entries(project, [("gone", r#"{"source":"org/explicit","sourceType":"github","computedHash":"new-hash"}"#)])?
+        let replacement = locked_json(project, "gone")?
+
+        ctx.apply_sync(plan, options)?
+        assert std.sys.Fs.read_text(note)? == "local changes"
+        assert std.sys.Fs.read_text("$project/.agents/skills/gone/SKILL.md")? == mine
+        assert locked_json(project, "gone")? == replacement
+        let entry = locked(project, "safe-remote")?
+        assert entry.source == "https://git.example.com/repo.git" && entry.source_type == "git"
+        assert entry.via == .Some(".")
+    }
+}
+
+test "keeps lock entries added by another process while sync prunes" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-sync-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        write_file("$project/package.json", r#"{"name":"test-project"}"#)?
+        add_test_skill("$project/.agents/skills", "gone")?
+        write_file("$project/skills-lock.json", GONE_LOCK)?
+        let options = SyncOptions { yes: true, agents: ["claude-code"], frozen_lockfile: .Some(false) }
+        let ctx = new_context([], project, "1.0.0")?
+        ctx.load_config([])?
+        let plan = ctx.plan_sync(options)?
+        bskills.lock.add_to_local_lock(project, [bskills.lock.NamedLocalEntry {
+            name: "other", entry: bskills.lock.LocalLockEntry { source: "org/other", source_type: "github", computed_hash: "hash-other" },
+        }])?
+        assert ctx.apply_sync(plan, options)? == 0
+        assert !has_locked(project, "gone")?
+        assert locked(project, "other")?.source == "org/other"
+    }
+}
+
+test "advertises sync in banner" {
+    provide { std.sys.Env.Fixed(list_env()?), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24) } {
+        print_banner(bskills.ui.new_console([]))
+        let banner = std.sys.Stdio.Capture.stdout_text()?
+        assert banner.contains("skills sync")
+        assert !banner.contains("experimental_")
+    }
+}
