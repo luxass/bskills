@@ -164,7 +164,7 @@ pub fn Context.install_declared(mut ctx: Context, mut run: DeclaredInstall, sour
             },
         }
         if result.error is .Some(error) {
-            console.log_error("Failed to install from ${console.palette.cyan(label)}: ${console.palette.format_diag(error)}")
+            console.log_error("Failed to install from ${console.palette.cyan(label)}: ${error.why}")
             run.has_errors = true
             continue
         }

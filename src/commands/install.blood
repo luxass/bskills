@@ -362,7 +362,7 @@ priv fn Context.restore_group(
         },
     }
     if error is .Some(e) {
-        console.log_error("Failed to restore ${ctx.skill_names_text(group.names())} from ${source_text}: ${palette.format_diag(e)}")
+        console.log_error("Failed to restore ${ctx.skill_names_text(group.names())} from ${source_text}: ${e.why}")
         for name in group.names() { progress.failed_names.push(name.clone()) }
         return
     }

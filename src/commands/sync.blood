@@ -90,6 +90,7 @@ pub fn parse_sync_options(args: Vec<str>) -> SyncOptions fails { bskills.core.Di
 pub fn run_sync(mut ctx: Context, args: Vec<str>) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
     let options = parse_sync_options(args)?
     ctx.load_config(args)?
+    ctx.print_logo()
     ctx.sync_skills(options)?
 }
 
