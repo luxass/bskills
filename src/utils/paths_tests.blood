@@ -1,0 +1,13 @@
+namespace bskills.utils
+
+test "real_path follows links and fails on a missing path" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a/b")?
+        std.sys.Fs.symlink("a", "/link")?
+        std.sys.Fs.symlink("gone", "/broken")?
+        assert real_path("/link/b")? == "/a/b"
+        for path in ["/a/missing", "/broken"] {
+            assert (real_path(path) catch { std.sys.IoError { .. } => "failed" }) == "failed"
+        }
+    }
+}

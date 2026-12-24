@@ -1,0 +1,26 @@
+namespace bskills.sources
+
+test "findCloneRoot walks past submodule .git files and returns null after unmarking" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/clone/.git")?
+        std.sys.Fs.make_dir_all("/clone/skills/a")?
+        std.sys.Fs.make_dir_all("/clone/vendor/lib")?
+        std.sys.Fs.write("/clone/vendor/lib/.git", std.bytes.of_str("gitdir: ../../.git/modules/lib\n"))?
+        let roots = CloneRoots.new()
+        roots.mark("/clone")
+        assert (roots.find("/clone/vendor/lib")? ?? "") == "/clone"
+        roots.unmark("/clone")
+        assert roots.find("/clone/skills/a")? is .None
+    }
+}
+
+test "a repository nested in a clone is not part of it" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/clone/nested/.git")?
+        std.sys.Fs.make_dir_all("/clone/nested/skill")?
+        let roots = CloneRoots.new()
+        roots.mark("/clone")
+        assert roots.find("/clone/nested/skill")? is .None
+        assert (roots.find("/clone")? ?? "") == "/clone"
+    }
+}
