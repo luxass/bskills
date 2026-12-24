@@ -21,7 +21,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `src/commands/add/add-global-scope.test.ts` | 2 | 2 | ported |  |
 | `src/commands/add/add-prompt.test.ts` | 8 | 8 | ported |  |
 | `src/commands/add/add.test.ts` | 57 | 56 | partial | restoring with `experimental_install` waits for `install` |
-| `src/commands/args.test.ts` | 4 | 3 | partial | the fourth case is ported for `init`; its `install` options wait for `install` |
+| `src/commands/args.test.ts` | 4 | 4 | ported |  |
 | `src/commands/config.test.ts` | 7 | 7 | ported |  |
 | `src/commands/find.test.ts` | 20 | 0 | pending |  |
 | `src/commands/init.test.ts` | 5 | 5 | ported |  |
@@ -66,14 +66,14 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `tests/github-rename.test.ts` | 1 | 1 | ported |  |
 | `tests/github-repo-info.test.ts` | 2 | 2 | ported |  |
 | `tests/global-agent-skip.test.ts` | 8 | 8 | ported |  |
-| `tests/install-from-lock.test.ts` | 23 | 0 | pending |  |
+| `tests/install-from-lock.test.ts` | 23 | 23 | ported |  |
 | `tests/installer-symlink.test.ts` | 12 | 12 | ported |  |
 | `tests/license-checker-execution.test.ts` | 2 | 0 | n/a | npm licence tooling |
 | `tests/list-installed.test.ts` | 7 | 7 | ported |  |
-| `tests/local-lock.test.ts` | 11 | 9 | partial | the installer and separate process cases remain |
-| `tests/lock-commit-pin.test.ts` | 11 | 1 | partial | the `add` half of the resolved commit case is ported; the others wait for `install` and `update` |
+| `tests/local-lock.test.ts` | 11 | 10 | partial | the separate process case needs a built binary; the same race runs between tasks |
+| `tests/lock-commit-pin.test.ts` | 11 | 6 | partial | ported for `add`, `install` and `sync`; the resolved commit case lacks its `update` part, and the four cases that run only `update` wait for it |
 | `tests/networking-perf.test.ts` | 4 | 3 | partial | the shared clone is tested in `pipeline_tests.blood`; open: `remote_head_commit` against a real repository |
-| `tests/parallel-source-fetch.test.ts` | 6 | 1 | partial | the other cases restore from the lock, and wait for `install` |
+| `tests/parallel-source-fetch.test.ts` | 6 | 6 | ported |  |
 | `tests/plugin-manifest-discovery.test.ts` | 11 | 11 | ported | time limits became large inputs without a clock |
 | `tests/private-repo-add-security.test.ts` | 5 | 5 | ported |  |
 | `tests/reasonix-agent.test.ts` | 4 | 4 | ported |  |
@@ -86,10 +86,10 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `tests/skill-matching.test.ts` | 4 | 4 | ported |  |
 | `tests/skills-field.test.ts` | 3 | 3 | ported |  |
 | `tests/source-parser.test.ts` | 16 | 15 | ported | the other case runs only on Windows |
-| `tests/sync-agent-memory.test.ts` | 1 | 0 | pending |  |
-| `tests/sync-confirmation.test.ts` | 1 | 0 | pending |  |
-| `tests/sync-lock-race.test.ts` | 1 | 0 | pending |  |
-| `tests/sync.test.ts` | 37 | 0 | pending |  |
+| `tests/sync-agent-memory.test.ts` | 1 | 1 | ported |  |
+| `tests/sync-confirmation.test.ts` | 1 | 1 | ported |  |
+| `tests/sync-lock-race.test.ts` | 1 | 1 | ported |  |
+| `tests/sync.test.ts` | 37 | 37 | ported |  |
 | `tests/telemetry-endpoints.test.ts` | 3 | 2 | partial | the exit-timer case is n/a: `flush` is a call, and leaves no timer behind |
 | `tests/update-discover-new.test.ts` | 12 | 0 | pending |  |
 | `tests/update-global-agent.test.ts` | 7 | 0 | pending |  |

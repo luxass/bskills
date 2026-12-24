@@ -960,3 +960,12 @@ test "keeps lock entries added by another process while sync prunes" {
         assert locked(project, "other")?.source == "org/other"
     }
 }
+
+test "advertises sync in banner" {
+    provide { std.sys.Env.Fixed(list_env()?), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24) } {
+        print_banner(bskills.ui.new_console([]))
+        let banner = std.sys.Stdio.Capture.stdout_text()?
+        assert banner.contains("skills sync")
+        assert !banner.contains("experimental_")
+    }
+}

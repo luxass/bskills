@@ -82,6 +82,28 @@ test "restores an old pin even when the branch tip is too recent to use" {
     }
 }
 
+test "checks the resolved commit before restoring a Git skill" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-pin-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        set_commit_age(root, "0")?
+        publish(root, "v1")?
+        assert add_alpha(project)? == 0
+        let before = std.sys.Fs.read_text("$project/skills-lock.json")?
+        set_commit_age(root, "1440")?
+        std.sys.Fs.remove_tree("$project/.agents")?
+        take_output()?
+        assert install_in(project, ["--frozen-lockfile"])? == 1
+        assert take_output()?.contains("1440 minutes")
+        assert !path_exists("$project/.agents/skills/alpha")
+        assert std.sys.Fs.read_text("$project/skills-lock.json")? == before
+    }
+}
+
 test "only backfills a missing commit when the policy allows it" {
     let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
     provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
@@ -308,37 +330,6 @@ test "skills install fetches sources in parallel: verifies a well-known skill ag
         assert status == 1
         assert take_output()?.contains("gamma has changed")
         assert std.sys.Fs.read_text("$project/skills-lock.json")? == before
-    }
-}
-
-test "skills install fetches sources in parallel: deduplicates commit policy checks across shared clones and reuses the checked SHA" {
-    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
-        let td = std.r#test.TempDir.with_prefix("bskills-pin-")?
-        defer { std.r#test.TempDir.close_quiet(move td) }
-        let root = td.path().clone()
-        use_temp_home(root, path)?
-        let project = "$root/project"
-        std.sys.Env.Test.set("GIT_COMMITTER_DATE", "2020-01-01T00:00:00Z")
-        make_repo(root, "acme/alpha.git", [("skills/alpha/SKILL.md", skill_text("alpha")), ("skills/beta/SKILL.md", skill_text("beta"))])?
-        let commit = std.text.trim(std.sys.Fs.read_text("$root/repos/acme/alpha.git/.git/refs/heads/main")?)
-        log_git_calls(root)
-        let git = bskills.config.GitConfig { minimum_age: .Some(60u64), verified_only: .Some(false) }
-        let parsed = bskills.core.ParsedSource { kind: .Git, url: "https://git.example.com/acme/alpha.git" }
-        let ctx = new_context([], project, "1.0.0")?
-        ctx.load_config([])?
-        let fetched = ctx.fetch_sources([
-            SourceRequest { parsed: parsed.clone(), skills: ["alpha"], git: git.clone() }, SourceRequest { parsed, skills: ["beta"], git },
-        ])
-        assert fetched.len() == 2
-        for item in fetched {
-            let .Some(resolved) = item.resolved else { return assert false }
-            assert resolved.commit == .Some(commit.clone())
-        }
-        assert git_calls(root, " clone ")?.len() == 1
-        assert git_calls(root, "%ct")?.len() + git_calls(root, "rev-parse --verify")?.len() == 1
-        assert std.text.split(take_output()?, "SKILLS_UNVERIFIED_COMMIT_AGE").len() == 2
-        for item in fetched { ctx.release_source(item) }
     }
 }
 
