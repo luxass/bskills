@@ -1,0 +1,177 @@
+/// Skill search on skills.sh. Mirrors upstream's `src/sources/search.ts`.
+namespace bskills.sources
+
+priv const DEFAULT_SEARCH_API_BASE: str = "https://skills.sh"
+priv const SEARCH_TIMEOUT_MS: u64 = 30_000
+priv const MAX_SEARCH_RESPONSE_BYTES: u64 = 10_485_760
+
+// A query with few results is filled up: one term at a time is dropped, and the partial matches
+// follow the exact ones.
+priv const MIN_EXACT_RESULTS: u64 = 10
+priv const MAX_FALLBACK_TERMS: u64 = 6
+priv const MAX_MERGED_RESULTS: u64 = 25
+
+/// A skill that skills.sh found.
+@derive(Eq, Show)
+pub struct SearchSkill {
+    pub name: str,
+    /// `owner/repo/skill`, or empty when skills.sh reports none.
+    pub slug: str,
+    /// The repository, `owner/repo`.
+    pub source: str,
+    pub installs: Option<u64>,
+}
+
+/// Search results, best first. The first `exact_count` match every term.
+@derive(Eq, Show)
+pub struct RankedSearchResult {
+    pub skills: Vec<SearchSkill>,
+    pub exact_count: u64,
+}
+
+@derive(std.Json)
+priv struct SearchResponse { priv skills: Vec<SearchResponseSkill> }
+
+@derive(std.Json)
+priv struct SearchResponseSkill {
+    priv id: str,
+    priv name: str,
+    priv installs: Option<u64> = .None,
+    priv source: Option<str> = .None,
+}
+
+/// The search server: `SKILLS_API_URL` without final slashes, or skills.sh.
+pub fn search_api_base() -> str needs { std.sys.Env } {
+    let base: str = bskills.skills.sanitize_metadata(std.sys.Env.var("SKILLS_API_URL") ?? "")
+    let end: u64 = base.len
+    while end > 0 && base.byte(end - 1) == '/' { end -= 1 }
+    if end == 0 { DEFAULT_SEARCH_API_BASE } else { base[0..end].clone() }
+}
+
+/// `value` as a lowercase GitHub owner, or `None` when it cannot be one.
+pub fn normalize_search_owner(value: str) -> Option<str> {
+    let owner: str = std.text.lower(value.trim())
+    if owner.len == 0 || owner.len > 39 || owner.byte(0) == '-' { return .None }
+    for i in 0..owner.len {
+        let b: u8 = owner.byte(i)
+        if !(b >= 'a' && b <= 'z') && !(b >= '0' && b <= '9') && b != '-' { return .None }
+    }
+    .Some(owner)
+}
+
+priv fn search_failed(detail: str) -> bskills.core.Diag {
+    bskills.core.diag("SKILLS_SEARCH_FAILED", "Could not search for skills: $detail")
+}
+
+/// `owner/repo` from the slug `owner/repo/skill`.
+priv fn slug_repository(slug: str) -> str {
+    let end: u64 = slug.rfind("/") ?? return ""
+    slug[0..end].clone()
+}
+
+/// The skills that skills.sh finds for `query`, only from `owner` when it is given.
+pub fn fetch_search_matches(query: str, owner: Option<str>) -> Vec<SearchSkill> needs { http.Client, std.sys.Env } fails { bskills.core.Diag } {
+    fetch_matches_from(search_api_base(), query, owner)?
+}
+
+/// [[fetch_search_matches]] with the search server `base`.
+priv fn fetch_matches_from(base: str, query: str, owner: Option<str>) -> Vec<SearchSkill> needs { http.Client } fails { bskills.core.Diag } {
+    let params: str = ""
+    bskills.utils.push_param(mut params, "q", query)
+    if owner is .Some(name) { bskills.utils.push_param(mut params, "owner", name) }
+    let url: str = "$base/api/search?$params"
+    let response: http.ClientResponse = try { fetch_url(url, [], SEARCH_TIMEOUT_MS, MAX_SEARCH_RESPONSE_BYTES)? } catch {
+        http.ClientError.Request { kind, .. } => fail search_failed(request_failure(kind)),
+        http.ClientError.Response { status, .. } => {
+            fail search_failed(if status < 200 || status > 299 { "HTTP $status" } else { "the response could not be read" })
+        },
+    }
+    if !response.is_ok() { fail search_failed("HTTP ${response.status}") }
+    let found: SearchResponse = try { std.json.decode_bytes(response.body.view_of())? } catch {
+        _ => fail search_failed("the response is not valid"),
+    }
+    let skills: Vec<SearchSkill> = []
+    for skill in found.skills {
+        let slug: str = bskills.skills.sanitize_metadata(skill.id)
+        let source: str = bskills.skills.sanitize_metadata(skill.source ?? "")
+        skills.push(SearchSkill {
+            name: bskills.skills.sanitize_metadata(skill.name),
+            source: if source == "" { slug_repository(slug) } else { source },
+            slug,
+            installs: skill.installs,
+        })
+    }
+    skills
+}
+
+/// The different words of `query`, in order.
+priv fn search_terms(query: str) -> Vec<str> {
+    let terms: Vec<str> = []
+    for word in query.split_whitespace() {
+        if !(terms.any { term => term == word }) { terms.push(word.clone()) }
+    }
+    terms
+}
+
+/// A partial match, with the number of shorter queries that found it and its best place in them.
+priv struct PartialMatch {
+    priv skill: SearchSkill,
+    priv hits: u64,
+    priv best_rank: u64,
+}
+
+/// The skills of `lists` that are not in `exact`, best first.
+priv fn rank_partial_matches(exact: [SearchSkill], lists: [Vec<SearchSkill>]) -> Vec<SearchSkill> {
+    let exact_slugs: Set<str> = Set.new()
+    for skill in exact { let _ = exact_slugs.insert(skill.slug.clone()) }
+    let candidates: Vec<PartialMatch> = []
+    let index_of_slug: Map<str, u64> = Map.new()
+    for list in lists {
+        for rank in 0..list.len() {
+            let skill: SearchSkill = list[rank].clone()
+            if exact_slugs.contains(skill.slug) { continue }
+            match index_of_slug.lookup_str(skill.slug) {
+                .Some(at) => {
+                    candidates[at].hits += 1
+                    if rank < candidates[at].best_rank { candidates[at].best_rank = rank }
+                },
+                .None => {
+                    index_of_slug.put(skill.slug.clone(), candidates.len())
+                    candidates.push(PartialMatch { skill, hits: 1, best_rank: rank })
+                },
+            }
+        }
+    }
+    candidates.sort_by({ a, b =>
+        if a.hits != b.hits { b.hits.cmp(a.hits) }
+        else if a.best_rank != b.best_rank { a.best_rank.cmp(b.best_rank) }
+        else { (b.skill.installs ?? 0).cmp(a.skill.installs ?? 0) }
+    })
+    [candidate.skill.clone() for candidate in candidates]
+}
+
+/// Searches for `query`. When few skills match every term, skills that match all terms but one
+/// follow. Those extra searches may fail without an error.
+pub fn search_ranked_skills(query: str, owner: Option<str>) -> RankedSearchResult needs { http.Client, std.sys.Env, std.tasks.Tasks } fails { bskills.core.Diag } {
+    let base: str = search_api_base()
+    let skills: Vec<SearchSkill> = fetch_matches_from(base, query, owner)?
+    let exact_count: u64 = skills.len()
+    let terms: Vec<str> = search_terms(query)
+    if exact_count >= MIN_EXACT_RESULTS || terms.len() < 2 || terms.len() > MAX_FALLBACK_TERMS {
+        return RankedSearchResult { skills, exact_count }
+    }
+    let shorter: Vec<str> = []
+    for dropped in 0..terms.len() {
+        let kept: Vec<str> = []
+        for i in 0..terms.len() { if i != dropped { kept.push(terms[i].clone()) } }
+        shorter.push(std.text.join(kept, " "))
+    }
+    let lists: Vec<Vec<SearchSkill>> = bskills.utils.map_concurrent(shorter, MAX_FALLBACK_TERMS, { term: str =>
+        fetch_matches_from(base, term, owner) ?? []
+    })
+    for skill in rank_partial_matches(skills, lists) {
+        if skills.len() >= MAX_MERGED_RESULTS { break }
+        skills.push(skill.clone())
+    }
+    RankedSearchResult { skills, exact_count }
+}

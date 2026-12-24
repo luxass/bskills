@@ -1,0 +1,387 @@
+/// ZIP reading for archives that a source controls. Every size, offset and name is checked before
+/// it is used, and only regular files come out. Mirrors upstream's `src/sources/archive.ts`.
+///
+/// The `zip` package is not used here: it refuses CP437 names, Unicode Path extra fields and
+/// repeated names, all of which upstream accepts.
+namespace bskills.sources
+
+priv const ZIP_LOCAL_FILE_HEADER: u32 = 0x04034b50
+priv const ZIP_CENTRAL_DIRECTORY_HEADER: u32 = 0x02014b50
+priv const ZIP_END_OF_CENTRAL_DIRECTORY: u32 = 0x06054b50
+priv const ZIP64_END_OF_CENTRAL_DIRECTORY: u32 = 0x06064b50
+priv const ZIP64_END_OF_CENTRAL_DIRECTORY_LOCATOR: u32 = 0x07064b50
+priv const ZIP_END_MIN_SIZE: u64 = 22
+priv const ZIP_MAX_COMMENT_SIZE: u64 = 0xffff
+priv const ZIP64_EXTRA_FIELD: u64 = 0x0001
+priv const UNICODE_PATH_EXTRA_FIELD: u64 = 0x7075
+
+/// The 16-bit and 32-bit values that say "read the ZIP64 field instead".
+priv const U16_SENTINEL: u64 = 0xffff
+priv const U32_SENTINEL: u64 = 0xffff_ffff
+
+/// JavaScript's `Number.MAX_SAFE_INTEGER`, the largest ZIP64 value upstream accepts.
+priv const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991
+
+priv const CP437_HIGH_BYTES: str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u{a0}"
+
+/// How much an archive may hold.
+@derive(Eq, Show, Copy)
+pub struct ArchiveLimits {
+    pub max_extracted_bytes: u64,
+    pub max_entries: u64,
+}
+
+/// One regular file of an archive. The path is relative, uses `/`, and has no `..` part.
+@derive(Eq, Show)
+pub struct ArchiveFile {
+    pub path: str,
+    pub contents: Vec<u8>,
+    pub executable: bool = false,
+}
+
+priv fn invalid_archive(reason: str) -> bskills.core.Diag {
+    bskills.core.diag("SKILLS_ARCHIVE_INVALID", reason)
+}
+
+priv fn multi_disk_zip() -> bskills.core.Diag {
+    bskills.core.diag("SKILLS_ARCHIVE_MULTI_DISK_ZIP", "Multi-disk zip archives are not supported")
+}
+
+/// The archive names a path outside its own root.
+priv fn unsafe_archive_path(path: str) -> bskills.core.Diag {
+    bskills.core.diag("SKILLS_ARCHIVE_UNSAFE_PATH", "Archive contains unsafe path: ${bskills.skills.sanitize_metadata(path)}")
+}
+
+/// `override_env` is the variable that raises the limit, or empty when there is none.
+priv fn too_many_archive_files(count: u64, max: u64, override_env: str) -> bskills.core.Diag {
+    let hint: str = if override_env == "" { "" } else { " Set $override_env to override." }
+    bskills.core.diag("SKILLS_ARCHIVE_TOO_MANY_FILES", "Archive contains too many files ($count). Maximum is $max.$hint")
+}
+
+/// `override_env` is the variable that raises the limit, or empty when there is none.
+priv fn archive_too_large(max_bytes: u64, override_env: str) -> bskills.core.Diag {
+    let hint: str = if override_env == "" { "" } else { " Set $override_env to override." }
+    bskills.core.diag("SKILLS_ARCHIVE_TOO_LARGE", "Archive extracts to more than $max_bytes bytes.$hint")
+}
+
+/// Whether `d` refuses an archive on purpose, rather than saying that the bytes are no archive.
+pub fn is_rejected_archive(d: bskills.core.Diag) -> bool {
+    d.code == "SKILLS_ARCHIVE_UNSAFE_PATH" || d.code == "SKILLS_ARCHIVE_ENCRYPTED_ENTRY"
+        || d.code == "SKILLS_ARCHIVE_LINK_ENTRY" || d.code == "SKILLS_ARCHIVE_TOO_MANY_FILES"
+        || d.code == "SKILLS_ARCHIVE_TOO_LARGE"
+}
+
+priv fn ensure_range(data: [u8], offset: u64, length: u64, label: str) fails { bskills.core.Diag } {
+    if offset > data.len || length > data.len - offset {
+        fail invalid_archive("Invalid zip archive: $label is out of bounds")
+    }
+}
+
+priv fn u16_at(data: [u8], at: u64) -> u64 { std.bytes.load_u16_le(data, at).to_u64() }
+
+priv fn u32_at(data: [u8], at: u64) -> u64 { std.bytes.load_u32_le(data, at).to_u64() }
+
+priv fn safe_u64_at(data: [u8], at: u64, label: str) -> u64 fails { bskills.core.Diag } {
+    ensure_range(data, at, 8, label)?
+    let value: u64 = std.bytes.load_u64_le(data, at)
+    if value > MAX_SAFE_INTEGER {
+        fail invalid_archive("Invalid zip archive: $label exceeds the safe integer range")
+    }
+    value
+}
+
+priv fn find_end_of_central_directory(data: [u8]) -> Option<u64> {
+    if data.len < ZIP_END_MIN_SIZE { return .None }
+    let last: u64 = data.len - ZIP_END_MIN_SIZE
+    let first: u64 = if last > ZIP_MAX_COMMENT_SIZE { last - ZIP_MAX_COMMENT_SIZE } else { 0 }
+    let at: u64 = last
+    loop {
+        if std.bytes.load_u32_le(data, at) == ZIP_END_OF_CENTRAL_DIRECTORY
+            && at + ZIP_END_MIN_SIZE + u16_at(data, at + 20) == data.len {
+            return .Some(at)
+        }
+        if at == first { return .None }
+        at -= 1
+    }
+}
+
+@derive(Copy)
+priv struct CentralDirectory {
+    priv entries: u64,
+    priv offset: u64,
+    priv size: u64,
+    /// Where the records after the directory start. The directory must end before it.
+    priv trailer_offset: u64,
+}
+
+priv fn read_central_directory(data: [u8], end: u64) -> CentralDirectory fails { bskills.core.Diag } {
+    let on_disk: u64 = u16_at(data, end + 8)
+    let entries: u64 = u16_at(data, end + 10)
+    let size: u64 = u32_at(data, end + 12)
+    let offset: u64 = u32_at(data, end + 16)
+    let uses_zip64: bool = on_disk == U16_SENTINEL || entries == U16_SENTINEL || size == U32_SENTINEL
+        || offset == U32_SENTINEL
+    if u16_at(data, end + 4) != 0 || u16_at(data, end + 6) != 0 || (!uses_zip64 && on_disk != entries) {
+        fail multi_disk_zip()
+    }
+    if !uses_zip64 { return CentralDirectory { entries, offset, size, trailer_offset: end } }
+
+    if end < 20 { fail invalid_archive("Invalid zip archive: zip64 locator is out of bounds") }
+    let locator: u64 = end - 20
+    if std.bytes.load_u32_le(data, locator) != ZIP64_END_OF_CENTRAL_DIRECTORY_LOCATOR {
+        fail invalid_archive("Invalid zip64 locator")
+    }
+    if u32_at(data, locator + 4) != 0 || u32_at(data, locator + 16) != 1 { fail multi_disk_zip() }
+
+    let record: u64 = safe_u64_at(data, locator + 8, "zip64 end offset")?
+    ensure_range(data, record, 56, "zip64 end of central directory")?
+    if std.bytes.load_u32_le(data, record) != ZIP64_END_OF_CENTRAL_DIRECTORY {
+        fail invalid_archive("Invalid zip64 end of central directory")
+    }
+    let record_size: u64 = safe_u64_at(data, record + 4, "zip64 end size")?
+    if record_size < 44 { fail invalid_archive("Invalid zip64 end of central directory") }
+    ensure_range(data, record, record_size + 12, "zip64 end of central directory")?
+    if record + record_size + 12 != locator { fail invalid_archive("Invalid zip64 end of central directory") }
+    if u32_at(data, record + 16) != 0 || u32_at(data, record + 20) != 0 { fail multi_disk_zip() }
+
+    let on_disk64: u64 = safe_u64_at(data, record + 24, "zip64 entries on disk")?
+    let entries64: u64 = safe_u64_at(data, record + 32, "zip64 total entries")?
+    if on_disk64 != entries64 { fail multi_disk_zip() }
+    CentralDirectory {
+        entries: entries64,
+        size: safe_u64_at(data, record + 40, "zip64 central directory size")?,
+        offset: safe_u64_at(data, record + 48, "zip64 central directory offset")?,
+        trailer_offset: record,
+    }
+}
+
+/// Whether `path` starts with a Windows drive such as `C:`.
+priv fn has_drive_prefix(path: str) -> bool {
+    path.len >= 2 && std.text.is_ascii_alpha(path.byte(0)) && path.byte(1) == ':'
+}
+
+/// `raw` with `/` separators and without empty and `.` parts, or `None` when it could leave the
+/// archive's root. A directory keeps its final `/`.
+priv fn normalize_archive_path(raw: str) -> Option<str> {
+    if raw == "" || raw.contains("\0") { return .None }
+    let path: str = raw.replace("\\", "/")
+    if path.starts_with("/") || has_drive_prefix(path) { return .None }
+    let parts: Vec<str> = []
+    for part in path.split("/") {
+        if part == ".." { return .None }
+        if part != "" && part != "." { parts.push(part.clone()) }
+    }
+    let normalized: str = std.text.join(parts, "/")
+    let is_directory: bool = path.ends_with("/")
+    if normalized == "" && !is_directory { return .None }
+    .Some(if is_directory && normalized != "" { "$normalized/" } else { normalized })
+}
+
+/// The data of the first extra field with `id` in `extra`.
+priv fn find_extra_field(extra: [u8], id: u64) -> Option<[u8]> from { extra } fails { bskills.core.Diag } {
+    let at: u64 = 0
+    while at < extra.len {
+        if extra.len - at < 4 { fail invalid_archive("Invalid zip extra field") }
+        let size: u64 = u16_at(extra, at + 2)
+        let start: u64 = at + 4
+        if size > extra.len - start { fail invalid_archive("Invalid zip extra field") }
+        if u16_at(extra, at) == id { return .Some(extra[start..start + size]) }
+        at = start + size
+    }
+    .None
+}
+
+/// Strict UTF-8, without a leading byte order mark, as `TextDecoder` reads it.
+priv fn decode_utf8_name(bytes: [u8]) -> str fails { bskills.core.Diag } {
+    let has_bom: bool = bytes.len >= 3 && bytes[0] == 0xefu8 && bytes[1] == 0xbbu8 && bytes[2] == 0xbfu8
+    let text: [u8] = if has_bom { bytes[3..bytes.len] } else { bytes }
+    try { std.text.from_utf8_slice(text)? } catch {
+        std.Malformed { .. } => fail invalid_archive("Invalid zip entry name"),
+    }
+}
+
+priv fn decode_file_name(bytes: [u8], is_utf8: bool, extra: [u8]) -> str fails { bskills.core.Diag } {
+    // Upstream looks the field up first, so a broken extra field fails for UTF-8 names too.
+    let unicode_path: Option<[u8]> = find_extra_field(extra, UNICODE_PATH_EXTRA_FIELD)?
+    if is_utf8 { return decode_utf8_name(bytes)? }
+    // Info-ZIP Unicode Path: version 1, the CRC-32 of the raw name, then the UTF-8 name.
+    if unicode_path is .Some(field) {
+        if field.len >= 5 && field[0] == 1u8 && std.bytes.load_u32_le(field, 1) == std.hash.crc32(bytes) {
+            return decode_utf8_name(field[5..field.len])?
+        }
+    }
+    let high: Vec<str> = []
+    for c in CP437_HIGH_BYTES.chars() { high.push(std.text.from_scalar(c)) }
+    let name: str = ""
+    for b in bytes {
+        if b < 128u8 { name.push_byte(b) } else { name.push(high[b.to_u64() - 128]) }
+    }
+    name
+}
+
+@derive(Copy)
+priv struct EntryPlace {
+    priv compressed_size: u64,
+    priv uncompressed_size: u64,
+    priv local_header_offset: u64,
+}
+
+/// The sizes and offset of the central entry at `at`, taken from its ZIP64 field where needed.
+priv fn read_entry_place(data: [u8], at: u64, extra: [u8]) -> EntryPlace fails { bskills.core.Diag } {
+    let compressed_size: u64 = u32_at(data, at + 20)
+    let uncompressed_size: u64 = u32_at(data, at + 24)
+    let disk_start: u64 = u16_at(data, at + 34)
+    let local_header_offset: u64 = u32_at(data, at + 42)
+    if uncompressed_size == U32_SENTINEL || compressed_size == U32_SENTINEL
+        || local_header_offset == U32_SENTINEL || disk_start == U16_SENTINEL {
+        let field: [u8] = match find_extra_field(extra, ZIP64_EXTRA_FIELD)? {
+            .Some(found) => found,
+            .None => fail invalid_archive("Invalid zip64 extra field"),
+        }
+        let next: u64 = 0
+        if uncompressed_size == U32_SENTINEL {
+            uncompressed_size = next_zip64_value(field, mut next, "uncompressed size")?
+        }
+        if compressed_size == U32_SENTINEL {
+            compressed_size = next_zip64_value(field, mut next, "compressed size")?
+        }
+        if local_header_offset == U32_SENTINEL {
+            local_header_offset = next_zip64_value(field, mut next, "local header offset")?
+        }
+        if disk_start == U16_SENTINEL {
+            if field.len - next < 4 { fail invalid_archive("Invalid zip64 extra field: missing disk start") }
+            disk_start = u32_at(field, next)
+        }
+    }
+    if disk_start != 0 { fail multi_disk_zip() }
+    EntryPlace { compressed_size, uncompressed_size, local_header_offset }
+}
+
+priv fn next_zip64_value(field: [u8], mut at: u64, label: str) -> u64 fails { bskills.core.Diag } {
+    if field.len - at < 8 { fail invalid_archive("Invalid zip64 extra field: missing $label") }
+    let value: u64 = safe_u64_at(field, at, "zip64 $label")?
+    at += 8
+    value
+}
+
+/// The unpacked bytes of one entry. Inflating stops one byte past the declared size, so an entry
+/// that lies about its size cannot fill memory.
+priv fn unpack_entry(compressed: [u8], method: u64, size: u64, checksum: u32) -> Vec<u8> fails { bskills.core.Diag } {
+    let contents: Vec<u8> = if method == 0 {
+        compressed.to_vec()
+    } else if method == 8 {
+        let options = std.compress.deflate.Options { max_out: size + 1, size_hint: size }
+        try {
+            std.compress.deflate.inflate_consumed(compressed, options, std.compress.deflate.WINDOW)?.bytes
+        } catch {
+            _ => fail invalid_archive("Invalid zip entry data"),
+        }
+    } else {
+        fail bskills.core.diag("SKILLS_ARCHIVE_UNSUPPORTED_COMPRESSION", "Unsupported zip compression method: $method")
+    }
+    if contents.len() != size { fail invalid_archive("Zip entry size mismatch") }
+    if std.hash.crc32(contents.view_of()) != checksum { fail invalid_archive("Zip entry checksum mismatch") }
+    contents
+}
+
+/// Reads and checks a ZIP held in memory: entry and size limits, safe paths, no links, and headers
+/// and checksums that agree. When a name repeats, its last entry wins, as upstream's does.
+pub fn read_zip_archive(data: [u8], limits: ArchiveLimits) -> Vec<ArchiveFile> fails { bskills.core.Diag } {
+    let end: u64 = match find_end_of_central_directory(data) {
+        .Some(at) => at,
+        .None => fail invalid_archive("Invalid zip archive"),
+    }
+    let directory: CentralDirectory = read_central_directory(data, end)?
+    if directory.entries > limits.max_entries {
+        fail too_many_archive_files(directory.entries, limits.max_entries, "")
+    }
+    ensure_range(data, directory.offset, directory.size, "central directory")?
+    if directory.offset + directory.size > directory.trailer_offset {
+        fail invalid_archive("Invalid zip archive: central directory overlaps archive trailer")
+    }
+
+    let files: Vec<ArchiveFile> = []
+    let index_of_path: Map<str, u64> = Map.new()
+    let extracted: u64 = 0
+    let at: u64 = directory.offset
+    for _ in 0..directory.entries {
+        ensure_range(data, at, 46, "central directory entry")?
+        if std.bytes.load_u32_le(data, at) != ZIP_CENTRAL_DIRECTORY_HEADER {
+            fail invalid_archive("Invalid zip central directory entry")
+        }
+        let flags: u64 = u16_at(data, at + 8)
+        let method: u64 = u16_at(data, at + 10)
+        let checksum: u32 = std.bytes.load_u32_le(data, at + 16)
+        let name_start: u64 = at + 46
+        let name_length: u64 = u16_at(data, at + 28)
+        let extra_length: u64 = u16_at(data, at + 30)
+        let variable_size: u64 = name_length + extra_length + u16_at(data, at + 32)
+        let unix_mode: u64 = u32_at(data, at + 38) >> 16
+        ensure_range(data, name_start, variable_size, "central directory entry data")?
+
+        let name_bytes: [u8] = data[name_start..name_start + name_length]
+        let extra: [u8] = data[name_start + name_length..name_start + name_length + extra_length]
+        let place: EntryPlace = read_entry_place(data, at, extra)?
+        let raw_name: str = decode_file_name(name_bytes, (flags & 0x800) != 0, extra)?
+        let path: str = match normalize_archive_path(raw_name) {
+            .Some(safe) => safe,
+            .None => fail unsafe_archive_path(raw_name),
+        }
+        if (flags & 1) != 0 {
+            fail bskills.core.diag("SKILLS_ARCHIVE_ENCRYPTED_ENTRY", "Encrypted zip entries are not supported")
+        }
+        // Symlinks and special Unix file types never leave the archive.
+        let file_type: u64 = unix_mode & 0o170000
+        if file_type != 0 && file_type != 0o100000 && file_type != 0o040000 {
+            fail bskills.core.diag("SKILLS_ARCHIVE_LINK_ENTRY", "Archive links are not supported")
+        }
+
+        at = name_start + variable_size
+        extracted += place.uncompressed_size
+        if extracted > limits.max_extracted_bytes { fail archive_too_large(limits.max_extracted_bytes, "") }
+        if raw_name.ends_with("/") || raw_name.ends_with("\\") || file_type == 0o040000 { continue }
+
+        let payload: [u8] = read_entry_payload(data, directory.offset, place, flags, method, name_bytes)?
+        let contents: Vec<u8> = unpack_entry(payload, method, place.uncompressed_size, checksum)?
+        let executable: bool = (unix_mode & 0o111) != 0
+        match index_of_path.lookup_str(path) {
+            .Some(index) => files[index] = ArchiveFile { path, contents, executable },
+            .None => {
+                index_of_path.put(path.clone(), files.len())
+                files.push(ArchiveFile { path, contents, executable })
+            },
+        }
+    }
+    if at != directory.offset + directory.size { fail invalid_archive("Invalid zip central directory size") }
+    files
+}
+
+/// The stored bytes of an entry, once its local header agrees with the central directory.
+priv fn read_entry_payload(
+    data: [u8],
+    directory_offset: u64,
+    place: EntryPlace,
+    flags: u64,
+    method: u64,
+    name: [u8],
+) -> [u8] from { data } fails { bskills.core.Diag } {
+    let header: u64 = place.local_header_offset
+    ensure_range(data, header, 30, "local file header")?
+    if std.bytes.load_u32_le(data, header) != ZIP_LOCAL_FILE_HEADER {
+        fail invalid_archive("Invalid zip local file header")
+    }
+    let name_start: u64 = header + 30
+    let name_length: u64 = u16_at(data, header + 26)
+    let extra_length: u64 = u16_at(data, header + 28)
+    ensure_range(data, name_start, name_length + extra_length, "local file header data")?
+    let same_name: bool = std.bytes.eq(data[name_start..name_start + name_length], name)
+    if u16_at(data, header + 6) != flags || u16_at(data, header + 8) != method || !same_name {
+        fail invalid_archive("Zip local header does not match central directory")
+    }
+    let start: u64 = name_start + name_length + extra_length
+    ensure_range(data, start, place.compressed_size, "file data")?
+    if start + place.compressed_size > directory_offset {
+        fail invalid_archive("Invalid zip archive: file data overlaps central directory")
+    }
+    data[start..start + place.compressed_size]
+}
