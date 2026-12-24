@@ -165,7 +165,7 @@ priv fn SourceTree.search_dirs(mut tree: SourceTree, search_path: str, agent_ski
     for dir in agent_skill_dirs {
         if tree.real_case(search_path, dir) is .Some(real) { found.push(SkillSearchDir { dir: real, depth: container_depth }) }
     }
-    for dir in skills_sh_search_dirs(search_path) { found.push(SkillSearchDir { dir: dir.clone(), depth: container_depth }) }
+    for dir in bskills.sources.skills_sh_search_dirs(search_path) { found.push(SkillSearchDir { dir: dir.clone(), depth: container_depth }) }
     for dir in plugin_skill_paths(search_path) { found.push(SkillSearchDir { dir: dir.clone(), depth: 1, is_plugin_skill_dir: true }) }
 
     let unique: Vec<SkillSearchDir> = []
@@ -390,21 +390,4 @@ priv fn SourceTree.skill_file_at(tree: SourceTree, path: str) -> Option<str> nee
     if !is_skill_md_name(std.path.file_name(file) ?? "") { return .None }
     if tree.contained_real_path(std.path.parent(file) ?? "") is .None { return .None }
     if tree.contained_real_path(file) is .Some(real) && is_file(real) { .Some(file) } else { .None }
-}
-
-/// The folders that `skills.sh.json` in `base` lists, below `base`. Empty when the file is missing,
-/// unreadable, or a link that leaves `base`.
-// TODO(merge): use bskills.sources.skills_sh_search_dirs
-priv fn skills_sh_search_dirs(base: str) -> Vec<str> needs { std.sys.Fs } {
-    let dirs: Vec<str> = []
-    let .Some(config) = read_contained_json(base, "skills.sh.json") else { return dirs }
-    for path in text_list(config, "paths") {
-        // A backslash could leave the repository on Windows, as in `./a\..\..`.
-        if !path.starts_with("./") || path.contains("\\") { continue }
-        let folder = std.path.normalize(path)
-        if folder == "." || folder == ".." || folder.starts_with("../") { continue }
-        let dir = std.path.join(base, folder)
-        if !dirs.contains(dir) { dirs.push(dir) }
-    }
-    dirs
 }
