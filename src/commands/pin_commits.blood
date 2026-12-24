@@ -55,7 +55,7 @@ priv fn is_skill_file_inside(real_root: str, dir: str, name: str) -> bool needs 
 }
 
 /// The skill of the clone in `dir` that a later restore at `commit` would install for `item`.
-priv fn Context.find_restorable_skill(mut ctx: Context, dir: str, item: bskills.lock.NamedLocalEntry, commit: str) -> Option<SourceSkill> needs { CommandServices } {
+pub fn Context.find_restorable_skill(mut ctx: Context, dir: str, item: bskills.lock.NamedLocalEntry, commit: str) -> Option<SourceSkill> needs { CommandServices } {
     let locked_path = item.entry.skill_path ?? ""
     if locked_path == "" || !bskills.skills.is_subpath_safe(dir, locked_path) { return .None }
     let file = std.path.normalize(std.path.join(dir, locked_path))

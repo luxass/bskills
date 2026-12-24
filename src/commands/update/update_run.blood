@@ -1,0 +1,349 @@
+/// The options of `update` and `check`, and what one run found and did.
+namespace bskills.commands
+
+/// What the command line asks for. Upstream's `UpdateCheckOptions`.
+@derive(Eq, Show)
+pub struct UpdateOptions {
+    pub global: bool = false,
+    pub project: bool = false,
+    pub yes: bool = false,
+    pub prune: bool = false,
+    pub discover: bool = false,
+    pub bypass_audit: bool = false,
+    pub audit: bool = false,
+    pub json: bool = false,
+    pub source: Option<str> = .None,
+    pub skills: Vec<str> = [],
+}
+
+pub fn parse_update_options(args: Vec<str>) -> UpdateOptions fails { bskills.core.Diag } {
+    let parsed = verify_args(args, [
+        switch_option("global", "g"),
+        switch_option("project", "p"),
+        switch_option("yes", "y"),
+        switch_option("prune"),
+        switch_option("discover"),
+        switch_option("bypass-audit"),
+        switch_option("audit"),
+        switch_option("no-telemetry"),
+        switch_option("no-config"),
+        switch_option("json"),
+        single_value_option("source", "", "a skill source"),
+    ])?
+    UpdateOptions {
+        global: parsed.has("global"),
+        project: parsed.has("project"),
+        yes: parsed.has("yes"),
+        prune: parsed.has("prune"),
+        discover: parsed.has("discover"),
+        bypass_audit: parsed.has("bypass-audit"),
+        audit: parsed.has("audit"),
+        json: parsed.has("json"),
+        source: parsed.first("source"),
+        skills: parsed.positionals.clone(),
+    }
+}
+
+/// What happened to a skill, as `--json` names it.
+@derive(Eq, Show, Copy)
+pub enum UpdateStatus { Updated, Failed, Skipped, Outdated, Missing }
+
+pub fn UpdateStatus.id(status: UpdateStatus) -> str {
+    match status { .Updated => "updated", .Failed => "failed", .Skipped => "skipped", .Outdated => "outdated", .Missing => "missing" }
+}
+
+@derive(Eq, Show)
+pub struct SkillReport {
+    pub name: str,
+    pub status: UpdateStatus,
+    pub detail: Option<str> = .None,
+    /// Where a skill came from that was not installed before.
+    pub source: Option<str> = .None,
+    pub latest_hash: Option<str> = .None,
+    pub compare_url: Option<str> = .None,
+}
+
+/// The run of one scope. Skills without a report are up to date.
+pub struct UpdateRun {
+    pub options: UpdateOptions,
+    pub global: bool,
+    /// Report what is out of date and install nothing.
+    pub check_only: bool,
+    pub success_count: u64 = 0,
+    pub fail_count: u64 = 0,
+    pub updated_names: Vec<str> = [],
+    pub reports: Vec<SkillReport> = [],
+    /// Without `--json`, how many skills `check` found an update for.
+    pub outdated_count: u64 = 0,
+    /// A deleted skill could not be removed, so the exit status is 1.
+    pub has_removal_error: bool = false,
+}
+
+/// A failure stays a failure, also when a later step reports the skill again.
+pub fn UpdateRun.record(mut run: UpdateRun, report: SkillReport) {
+    let known = run.reports.find_index({ old => old.name == report.name })
+    match known {
+        .Some(at) => { if run.reports[at].status != .Failed { run.reports[at] = report.clone() } },
+        .None => run.reports.push(report.clone()),
+    }
+}
+
+pub fn UpdateRun.record_failed(mut run: UpdateRun, name: str, detail: str) {
+    run.fail_count += 1
+    run.record(SkillReport { name: name.clone(), status: .Failed, detail: .Some(detail.clone()) })
+}
+
+pub fn UpdateRun.record_skipped(mut run: UpdateRun, name: str, detail: str) {
+    run.record(SkillReport { name: name.clone(), status: .Skipped, detail: .Some(detail.clone()) })
+}
+
+/// Reports an update that `check` found.
+pub fn Context.report_outdated(ctx: Context, mut run: UpdateRun, report: SkillReport) needs { std.sys.Stdio } {
+    run.outdated_count += 1
+    run.record(report)
+    if run.options.json { return }
+    ctx.say_text("↑ ${bskills.skills.sanitize_metadata(report.name)} has an update")
+    if report.compare_url is .Some(url) { ctx.console.print_line("  Repository changes: ${url}") }
+}
+
+pub fn Context.say_dim(ctx: Context, message: str) needs { std.sys.Stdio } {
+    ctx.console.print_line("${ctx.console.palette.start_dim()}${message}${ctx.console.palette.reset()}")
+}
+
+pub fn Context.say_text(ctx: Context, message: str) needs { std.sys.Stdio } {
+    ctx.console.print_line("${ctx.console.palette.start_text()}${message}${ctx.console.palette.reset()}")
+}
+
+/// `  <mark> <message>` with a dim line, as failures below a source are printed.
+pub fn Context.say_failure(ctx: Context, message: str) needs { std.sys.Stdio } {
+    ctx.console.print_line("  ${ctx.console.palette.start_dim()}✗ ${message}${ctx.console.palette.reset()}")
+}
+
+pub fn Context.print_fetching(ctx: Context, sources: u64) needs { std.sys.Stdio } {
+    if sources > 0 { ctx.say_dim("Fetching ${sources} ${bskills.ui.noun_for(sources, "source")}…") }
+}
+
+pub fn Context.print_checking_source(ctx: Context, source: str) needs { std.sys.Stdio } {
+    let clear = if ctx.console.json { "" } else { bskills.ui.clear_line() }
+    ctx.console.print_line("${clear}${ctx.console.palette.start_dim()}Checking skills from source: ${source}${ctx.console.palette.reset()}")
+}
+
+pub fn Context.warn_skill_skipped(ctx: Context, name: str, reason: str) needs { std.sys.Stdio } {
+    ctx.console.warn(bskills.core.diag("SKILLS_SKILL_SKIPPED", "⚠ Skipped ${bskills.skills.sanitize_metadata(name)} — ${reason}"))
+}
+
+/// What an install gave for one skill.
+pub struct InstallOutcome {
+    pub ok: bool,
+    /// One line for each agent.
+    pub failed: Vec<str> = [],
+    pub error: Option<str> = .None,
+}
+
+pub fn Context.report_install(ctx: Context, mut run: UpdateRun, name: str, outcome: InstallOutcome) needs { std.sys.Stdio } {
+    let safe_name = bskills.skills.sanitize_metadata(name)
+    for failure in outcome.failed { ctx.say_failure(failure) }
+    if outcome.ok && outcome.error is .None {
+        ctx.console.print_line("  ${ctx.console.palette.start_text()}✓${ctx.console.palette.reset()} Updated ${safe_name}")
+        run.success_count += 1
+        if !run.updated_names.contains(name) { run.updated_names.push(name.clone()) }
+        run.record(SkillReport { name: name.clone(), status: .Updated })
+        return
+    }
+    let lines = std.text.join(outcome.failed, "; ")
+    let detail = if outcome.error is .Some(error) { ": ${error}" } else { "" }
+    ctx.say_failure("Failed to update ${safe_name}${detail}")
+    run.record_failed(name, outcome.error.clone() ?? (if lines == "" { "Installation failed" } else { lines }))
+}
+
+/// The message of a failure for the user and for `--json`.
+pub fn Context.failure_text(ctx: Context, d: bskills.core.Diag) -> str {
+    if d.code == "" { d.why.clone() } else { ctx.console.palette.format_diag(d) }
+}
+
+/// `source`, or `.None` for a URL that may hold a secret.
+priv fn sanitize_json_source(source: str) -> Option<str> {
+    let parsed: Option<std.url.Url> = try std.url.parse(source)
+    let .Some(url) = parsed else { return .Some(source.clone()) }
+    let holds_more = url.userinfo != "" || (url.query.clone() ?? "") != "" || (url.fragment.clone() ?? "") != ""
+    if holds_more { .None } else { .Some(source.clone()) }
+}
+
+/// `detail`, unless it could show a source that `--json` must not.
+pub fn UpdateRun.source_failure_detail(run: UpdateRun, source: str, detail: str) -> str {
+    if run.options.json && sanitize_json_source(source) is .None { "Failed to check skill source" } else { detail.clone() }
+}
+
+pub fn matches_skill_filter(name: str, filter: Vec<str>) -> bool {
+    if filter.len() == 0 { return true }
+    let lower = bskills.utils.to_lowercase(name)
+    filter.any({ pattern => bskills.utils.to_lowercase(pattern) == lower })
+}
+
+/// The wanted names, with a folder name such as `web-design` replaced by its lock key `Web Design`.
+/// An exact name wins, and a folder that two keys share matches neither.
+pub fn UpdateOptions.with_locked_names(options: UpdateOptions, names: Vec<str>) -> UpdateOptions {
+    let skills: Vec<str> = []
+    for input in options.skills {
+        if names.any({ name => matches_skill_filter(name, [input.clone()]) }) { skills.push(input.clone()); continue }
+        let folder = bskills.utils.nfc(bskills.utils.to_lowercase(input))
+        let matches: Vec<str> = [name.clone() for name in names if bskills.skills.sanitize_name(name) == folder]
+        skills.push(if matches.len() == 1 { matches[0].clone() } else { input.clone() })
+    }
+    UpdateOptions { skills, ..options.clone() }
+}
+
+/// A lock entry of either scope, with the fields that updates need.
+pub struct LockedSkill {
+    pub name: str,
+    pub source: UpdateSource,
+    /// The source's own name for a renamed skill.
+    pub skill_name: Option<str>,
+    pub commit: str,
+    /// `skillFolderHash` or `computedHash`. Empty when unknown.
+    pub hash: str,
+    pub well_known_digest: str,
+    /// Eve's subagents, for project skills only.
+    pub subagents: Vec<str> = [],
+    pub copied: bool,
+}
+
+pub fn LockedSkill.source_name(locked: LockedSkill) -> str { locked.skill_name.clone() ?? locked.name.clone() }
+
+pub fn LockedSkill.is_git(locked: LockedSkill) -> bool {
+    let kind = locked.source.source_type
+    kind == "github" || kind == "gitlab" || kind == "git"
+}
+
+/// Names the repository and ref that the skill follows.
+pub fn LockedSkill.tracked_source_key(locked: LockedSkill) -> str {
+    let source = locked.source
+    "${source.source_type}\n${if source.source_url != "" { source.source_url } else { source.source }}\n${source.git_ref.clone() ?? ""}"
+}
+
+priv fn locked_skill_of(lock: bskills.lock.LockDocument, name: str, global: bool) -> Option<LockedSkill> {
+    let raw = lock.raw_entry(name) ?? return .None
+    if global {
+        let entry = bskills.lock.GlobalLockEntry.from_json(raw)
+        return .Some(LockedSkill {
+            name: name.clone(), source: UpdateSource.of_global(entry), skill_name: entry.skill_name.clone(), commit: entry.commit.clone() ?? "",
+            hash: entry.skill_folder_hash.clone(), well_known_digest: entry.well_known_digest.clone() ?? "", copied: entry.copied,
+        })
+    }
+    let entry = bskills.lock.LocalLockEntry.from_json(raw)
+    .Some(LockedSkill {
+        name: name.clone(), source: UpdateSource.of_local(entry), skill_name: entry.skill_name.clone(), commit: entry.commit.clone() ?? "",
+        hash: entry.computed_hash.clone(), well_known_digest: entry.well_known_digest.clone() ?? "", subagents: entry.subagents.clone() ?? [], copied: entry.copied,
+    })
+}
+
+priv fn locked_skills_of(lock: bskills.lock.LockDocument, global: bool) -> Vec<LockedSkill> {
+    let skills: Vec<LockedSkill> = []
+    for name in lock.skill_names() { if locked_skill_of(lock, name, global) is .Some(locked) { skills.push(locked) } }
+    skills
+}
+
+pub fn Context.read_scope_lock(ctx: Context, global: bool) -> bskills.lock.LockDocument
+    needs { std.sys.Fs, std.sys.Env } fails { bskills.core.Diag, std.sys.IoError } {
+    if global { bskills.lock.read_global_lock()? } else { bskills.lock.read_local_lock(ctx.host.cwd)? }
+}
+
+/// The names of the skills that are installed in the scope.
+pub fn Context.installed_skill_names(ctx: Context, global: bool) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let found = bskills.agents.list_installed_skills(ctx.host, bskills.agents.detect_installed_agents(ctx.host), bskills.agents.ListOptions { global: .Some(global) })
+    [skill.name.clone() for skill in found.skills]
+}
+
+/// Whether a person can answer about flagged skills.
+pub fn Context.can_ask_about_audits(ctx: Context, options: UpdateOptions) -> bool needs { std.sys.Stdio } {
+    !options.yes && std.sys.Stdio.is_tty(0) && ctx.running_agent is .None
+}
+
+/// Asks about flagged skills, or fails for a critical finding without `--yes`.
+pub fn Context.approve_flagged(mut ctx: Context, names: Vec<str>, flagged: Vec<bskills.security.FlaggedSkillAudit>, options: UpdateOptions) -> bool
+    needs { std.sys.Stdio, std.sys.Tty } fails { bskills.core.Diag } {
+    let decision: bskills.security.FlaggedDecision = if ctx.can_ask_about_audits(options) { .Ask } else { .Unattended { explicit_yes: options.yes } }
+    let palette = ctx.console.palette
+    for name in names {
+        for audit in flagged {
+            if audit.skill.name != name { continue }
+            let agreed = bskills.security.confirm_flagged_skill(palette, audit, decision, { safe_name =>
+                let answer = ctx.console.confirm("Install the update for ${safe_name} anyway?", false) ?? false
+                if !answer { ctx.console.print_line("  ${palette.start_dim()}Skipped ${safe_name}${palette.reset()}") }
+                answer
+            })?
+            if !agreed { return false }
+        }
+    }
+    true
+}
+
+/// The audits of skills in public GitHub repositories. Prints a warning for a repository that may
+/// be private, whose name is not sent.
+pub fn Context.audit_update_skills(mut ctx: Context, sources: Vec<(bskills.core.ParsedSource, Vec<bskills.core.Skill>)>, options: UpdateOptions) -> Vec<bskills.security.FlaggedSkillAudit>
+    needs { CommandServices } {
+    if options.bypass_audit || sources.len() == 0 || !bskills.security.is_audit_enabled(ctx.policy, ctx.telemetry) { return [] }
+    let targets: Vec<bskills.security.AuditTarget> = []
+    let repos: Map<str, bskills.sources.GitHubRepoInfo> = Map.new()
+    for (parsed, skills) in sources {
+        if parsed.kind != .Github || skills.len() == 0 { continue }
+        let repo = bskills.sources.owner_repo_of(parsed) ?? continue
+        if !(targets.any({ target => target.repo == repo })) { if ctx.github.fetch_repo_info(repo) is .Some(info) { repos.insert(repo.clone(), info) } }
+        targets.push(bskills.security.AuditTarget { repo, skills: skills.clone() })
+    }
+    let found = bskills.security.find_flagged_audits(targets, ctx.policy, ctx.telemetry, { repo => repos.lookup(repo) })
+    for warning in found.warnings { ctx.console.warn(warning) }
+    found.flagged
+}
+
+/// What the steps of one scope share.
+pub struct UpdateState {
+    pub lock: bskills.lock.LockDocument,
+    /// The names of the installed skills.
+    pub on_disk: Vec<str>,
+    pub planner: PlacementPlanner,
+}
+
+/// What an update writes to a lock entry.
+pub struct LockChange {
+    pub skill_path: str,
+    pub hash: Option<str> = .None,
+    /// `.None` keeps the old commit, and `.Some(.None)` removes it.
+    pub commit: Option<Option<str>> = .None,
+}
+
+/// Writes `change` to the entry `name` of `lock` and leaves its other fields as they are.
+pub fn Context.update_lock_entry(ctx: Context, lock: bskills.lock.LockDocument, name: str, global: bool, change: LockChange)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bskills.core.Diag, std.sys.IoError } {
+    let raw = lock.raw_entry(name) ?? return
+    if global {
+        let entry = bskills.lock.GlobalLockEntry.from_json(raw)
+        entry.skill_path = .Some(change.skill_path.clone())
+        if change.hash is .Some(hash) { entry.skill_folder_hash = hash.clone() }
+        if change.commit is .Some(commit) { entry.commit = commit.clone() }
+        bskills.lock.add_to_global_lock([bskills.lock.NamedGlobalEntry { name: name.clone(), entry }])?
+        return
+    }
+    let entry = bskills.lock.LocalLockEntry.from_json(raw)
+    entry.skill_path = .Some(change.skill_path.clone())
+    if change.hash is .Some(hash) { entry.computed_hash = hash.clone() }
+    if change.commit is .Some(commit) {
+        entry.commit = commit.clone()
+        // A clone gives the hash of the whole folder.
+        entry.hash_covers_skill_file = false
+    }
+    let _ = bskills.lock.add_to_local_lock(ctx.host.cwd, [bskills.lock.NamedLocalEntry { name: name.clone(), entry }])?
+}
+
+/// `source` under the locked name, when the lock says that it was renamed.
+pub fn LockedSkill.named(locked: LockedSkill, source: SourceSkill) -> SourceSkill {
+    if locked.skill_name is .Some(_) { source.renamed(locked.name) } else { source.clone() }
+}
+
+/// What writing one skill to its agents gave.
+pub fn target_outcome(results: Vec<TargetInstallResult>) -> InstallOutcome {
+    InstallOutcome {
+        ok: results.any({ r => r.result.success }),
+        failed: ["${r.agent_name()}: ${r.result.error.clone() ?? "Unknown error"}" for r in results if !r.result.success],
+    }
+}

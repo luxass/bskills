@@ -1,0 +1,234 @@
+/// Updates skills that came from a well-known site. Mirrors `checkWellKnownForUpdates` and
+/// `processWellKnownUpdates` of upstream's `src/commands/update/update.ts`.
+namespace bskills.commands
+
+/// A locked skill to look for in the index of its site.
+@derive(Eq, Show)
+pub struct WellKnownUpdateItem {
+    pub name: str,
+    pub skill_name: Option<str> = .None,
+    pub digest: str,
+    pub subagents: Vec<str> = [],
+    pub copied: bool = false,
+}
+
+@derive(Eq, Show)
+pub enum WellKnownCheck {
+    /// The site gave no usable answer.
+    Failed { error: Option<str> }
+    Current { new_skills: Vec<str> }
+    Changed { changed: Vec<str>, removed: Vec<str>, new_skills: Vec<str> }
+}
+
+/// The locked skills of one site.
+pub struct WellKnownGroup {
+    pub base_url: str,
+    pub items: Vec<WellKnownUpdateItem>,
+}
+
+pub fn WellKnownUpdateItem.source_name(item: WellKnownUpdateItem) -> str { item.skill_name.clone() ?? item.name.clone() }
+
+/// The digest of one entry's files, `.None` when they cannot be read.
+priv struct EntryDigest { priv name: str, priv digest: Option<str>, priv is_incomplete: bool }
+
+priv fn digest_of_entry(entry: bskills.sources.WellKnownEntry) -> EntryDigest needs { http.Client, std.sys.Env, std.tasks.Tasks } {
+    let fetched: Result<Option<bskills.sources.WellKnownSkill>, bskills.core.Diag> = try bskills.sources.fetch_well_known_entry(entry)
+    match move fetched {
+        .Ok(.Some(skill)) => EntryDigest { name: skill.install_name.clone(), digest: .Some(bskills.sources.compute_well_known_skill_digest(skill)), is_incomplete: false },
+        .Ok(.None) => EntryDigest { name: entry.name.clone(), digest: .None, is_incomplete: false },
+        .Err(error) => EntryDigest { name: entry.name.clone(), digest: .None, is_incomplete: error.code == "SKILLS_WELLKNOWN_FILE_FETCH_FAILED" },
+    }
+}
+
+/// Compares `items` with the index at `base_url`. `locked_names` are the names that some lock entry
+/// already has from this site, and `locked_artifacts` the locked artifact URLs with their names.
+/// Skills whose files could not all be read are left out rather than reported as changed.
+pub fn check_well_known_for_updates(base_url: str, items: Vec<WellKnownUpdateItem>, locked_names: Vec<str>, locked_artifacts: Vec<(str, str)>, options: bskills.sources.WellKnownOptions, palette: bskills.ui.Palette) -> WellKnownCheck
+    needs { http.Client, std.sys.Env, std.tasks.Tasks } {
+    let answer: Result<Option<bskills.sources.WellKnownIndex>, bskills.core.Diag> = try bskills.sources.fetch_well_known_index(base_url, options)
+    let index = match move answer {
+        .Ok(.Some(found)) => found,
+        .Ok(.None) => return .Failed { error: .None },
+        .Err(error) => return .Failed { error: .Some(palette.format_diag(error)) },
+    }
+
+    let removed: Vec<str> = []
+    let changed: Vec<str> = []
+    let unclear: Vec<WellKnownUpdateItem> = []
+    for item in items {
+        // The last entry of a name counts.
+        let entry: Option<bskills.sources.WellKnownEntry> = .None
+        for candidate in index.entries { if candidate.name == item.source_name() { entry = .Some(candidate.clone()) } }
+        let .Some(found) = entry else { removed.push(item.name.clone()); continue }
+        if found.location is .Artifact { digest, .. } {
+            if item.digest == "" || digest != item.digest { changed.push(item.name.clone()) }
+        } else {
+            unclear.push(item.clone())
+        }
+    }
+    let new_skills: Vec<str> = [entry.name.clone() for entry in index.entries
+        if !locked_names.contains(entry.name) && !locked_artifacts.contains((bskills.sources.well_known_entry_source_url(entry), entry.name.clone()))]
+
+    if unclear.len() > 0 {
+        let wanted: Vec<bskills.sources.WellKnownEntry> = [entry.clone() for entry in index.entries if unclear.any({ item => item.source_name() == entry.name })]
+        let digests: Vec<EntryDigest> = [digest_of_entry(entry) for entry in wanted]
+        if !(digests.any({ found => found.digest is .Some(_) })) { return .Failed { error: .None } }
+        for item in unclear {
+            let name = item.source_name()
+            if digests.any({ found => found.name == name && found.is_incomplete }) { continue }
+            let latest = ""
+            for found in digests { if found.name == name { latest = found.digest.clone() ?? latest } }
+            if latest == "" || latest != item.digest { changed.push(item.name.clone()) }
+        }
+    }
+    if changed.len() == 0 && removed.len() == 0 { .Current { new_skills } } else { .Changed { changed, removed, new_skills } }
+}
+
+/// Runs in a task, which cannot use the environment of the process, so it gets a copy.
+priv fn check_well_known_with_env(env: std.sys.EnvMap, group: WellKnownGroup, locked_names: Vec<str>, locked_artifacts: Vec<(str, str)>, options: bskills.sources.WellKnownOptions, palette: bskills.ui.Palette) -> WellKnownCheck
+    needs { http.Client, std.tasks.Tasks } {
+    provide { std.sys.Env.Fixed(env.clone()) } {
+        check_well_known_for_updates(group.base_url, group.items, locked_names, locked_artifacts, options, palette)
+    }
+}
+
+/// Names a site regardless of a query or a final slash.
+priv fn well_known_collection_key(url: str) -> str {
+    let key = without_secrets(url)
+    if key.ends_with("/") { key[0..key.len - 1].clone() } else { key }
+}
+
+pub fn Context.print_new_well_known_skills(ctx: Context, base_url: str, new_skills: Vec<str>, global: bool) needs { std.sys.Stdio } {
+    if new_skills.len() == 0 { return }
+    let palette = ctx.console.palette
+    let names: Vec<str> = [bskills.skills.sanitize_metadata(name) for name in new_skills]
+    ctx.console.print_line("  ${palette.start_dim()}${names.len()} new skill(s) available from this source:${palette.reset()} ${std.text.join(names, ", ")}")
+    ctx.console.print_line("    ${palette.start_dim()}To install: ${palette.start_text()}npx skills add ${base_url} --skill ${std.text.join(names, " ")}${if global { " -g" } else { "" }}${palette.reset()}")
+}
+
+/// The changed skills of one site.
+pub struct PendingWellKnown {
+    pub base_url: str,
+    pub items: Vec<WellKnownUpdateItem>,
+}
+
+/// Checks all sites and installs what changed. Answers whether any site had a change.
+pub fn Context.process_well_known_updates(mut ctx: Context, mut run: UpdateRun, groups: Vec<WellKnownGroup>, lock: bskills.lock.LockDocument) -> bool
+    needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    if groups.len() == 0 { return false }
+    let locked_names: Vec<(str, str)> = []
+    let locked_artifacts: Vec<(str, str)> = []
+    for locked in locked_skills_of(lock, run.global) {
+        if locked.source.source_type != "well-known" { continue }
+        let url = if run.global { locked.source.source_base_url.clone() } else { locked.source.source_url.clone() }
+        if url != "" { locked_names.push((well_known_collection_key(url), locked.source_name())) }
+        if run.global && locked.source.source_url != "" { locked_artifacts.push((locked.source.source_url.clone(), locked.source_name())) }
+    }
+
+    ctx.print_fetching(groups.len())
+    let options = bskills.sources.WellKnownOptions { max_index_bytes: ctx.policy.max_index_bytes, is_update_check: true }
+    let env = environment_copy()
+    let palette = ctx.console.palette
+    let results: Vec<WellKnownCheck> = bskills.utils.map_concurrent(groups, bskills.utils.http_concurrency(), { group: WellKnownGroup =>
+        let key = well_known_collection_key(group.base_url)
+        let names: Vec<str> = [name.clone() for (site, name) in locked_names if site == key]
+        if names.len() == 0 { names = [item.source_name() for item in group.items] }
+        check_well_known_with_env(env, group, names, locked_artifacts, options, palette)
+    })
+
+    let has_change = false
+    let pending: Vec<PendingWellKnown> = []
+    for at in 0..groups.len() {
+        let group = groups[at].clone()
+        ctx.print_checking_source(group.base_url)
+        match results[at] {
+            .Failed { error } => {
+                let detail = run.source_failure_detail(group.base_url, error.clone() ?? "Failed to check ${group.base_url}")
+                for item in group.items { run.record_failed(item.name, detail) }
+                ctx.say_failure("Failed to check skills from ${group.base_url}")
+                if error is .Some(text) { ctx.console.print_line("    ${text.replace("\n", "\n    ")}") }
+            },
+            .Current { new_skills } => ctx.print_new_well_known_skills(group.base_url, new_skills, run.global),
+            .Changed { changed, removed, new_skills } => {
+                has_change = true
+                ctx.prompt_deletions(mut run, group.base_url, removed, .None, .None)?
+                ctx.print_new_well_known_skills(group.base_url, new_skills, run.global)
+                if run.check_only {
+                    for name in changed { ctx.report_outdated(mut run, SkillReport { name: name.clone(), status: .Outdated }) }
+                } else if changed.len() > 0 {
+                    pending.push(PendingWellKnown { base_url: group.base_url.clone(), items: [item.clone() for item in group.items if changed.contains(item.name)] })
+                }
+            },
+        }
+    }
+    if pending.len() > 0 { ctx.install_well_known_updates(mut run, pending)? }
+    has_change
+}
+
+pub fn Context.install_well_known_updates(mut ctx: Context, mut run: UpdateRun, pending: Vec<PendingWellKnown>)
+    needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    let requests: Vec<SourceRequest> = []
+    for site in pending {
+        requests.push(SourceRequest {
+            parsed: bskills.sources.parse_source(site.base_url)?, skills: [item.source_name() for item in site.items],
+            git: ctx.policy.git.clone(), max_index_bytes: ctx.policy.max_index_bytes,
+        })
+    }
+    let fetched = ctx.fetch_sources(requests)
+    let planner = PlacementPlanner { global: run.global }
+    let stopped: Option<bskills.core.Diag> = .None
+    for at in 0..pending.len() {
+        for item in pending[at].items {
+            if stopped is .Some(_) { break }
+            try { ctx.install_well_known_update(mut run, mut planner, fetched[at], pending[at].base_url, item)? } catch {
+                bskills.core.Diag { code, why, fix } => stopped = .Some(bskills.core.Diag { code, why, fix }),
+                std.sys.IoError { kind, path } => stopped = .Some(io_diag(std.sys.IoError { kind, path })),
+            }
+        }
+        ctx.release_source(fetched[at])
+    }
+    if stopped is .Some(error) { fail error }
+}
+
+pub fn Context.install_well_known_update(mut ctx: Context, mut run: UpdateRun, mut planner: PlacementPlanner, source: FetchedSource, base_url: str, item: WellKnownUpdateItem)
+    needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    let placement = ctx.plan_placement(mut planner, .Some(item.name.clone()), if run.global { [] } else { item.subagents.clone() }, item.copied)?
+    let outcome = ctx.install_fetched_skill(source, item.name, item.skill_name, placement)
+    if run.global {
+        let entries: Vec<bskills.lock.NamedGlobalEntry> = []
+        for installed in outcome.installed {
+            let .WellKnown { fetched } = installed.source.content else { continue }
+            let entry = global_well_known_entry(base_url, fetched)
+            entry.skill_name = installed.source.skill.renamed_from.clone()
+            entry.copied = item.copied
+            entries.push(bskills.lock.NamedGlobalEntry { name: installed.source.skill.name.clone(), entry })
+        }
+        bskills.lock.add_to_global_lock(entries)?
+    } else {
+        let installed = outcome.installed.clone()
+        // The config may allow only some of the locked subagents.
+        if item.subagents.len() > 0 { for one in mut installed { one.subagents = item.subagents.clone() } }
+        ctx.write_project_lock(ctx.project_lock_entries(source, installed, Map.new(), item.copied))?
+    }
+    ctx.report_install(mut run, item.name, ctx.install_outcome_of(outcome))
+}
+
+/// Installs one skill of a fetched source under its locked name.
+pub fn Context.install_fetched_skill(ctx: Context, source: FetchedSource, name: str, skill_name: Option<str>, placement: InstallPlacement) -> FetchedInstallOutcome
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    ctx.say_text("Updating ${bskills.skills.sanitize_metadata(name)}…")
+    let selected: Result<Vec<SourceSkill>, bskills.core.Diag> = try source.select_skills([skill_name.clone() ?? name.clone()])
+    match move selected {
+        .Err(error) => FetchedInstallOutcome { error: .Some(error) },
+        .Ok(found) => {
+            let skills: Vec<SourceSkill> = [if skill_name is .Some(_) { skill.renamed(name) } else { skill.clone() } for skill in found]
+            ctx.install_fetched(skills, placement)
+        },
+    }
+}
+
+pub fn Context.install_outcome_of(ctx: Context, outcome: FetchedInstallOutcome) -> InstallOutcome {
+    let error: Option<str> = .None
+    if outcome.error is .Some(d) { error = .Some(ctx.failure_text(d)) }
+    InstallOutcome { ok: outcome.installed.len() > 0, failed: outcome.failed.clone(), error }
+}
