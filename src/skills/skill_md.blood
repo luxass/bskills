@@ -1,0 +1,154 @@
+/// Finding and reading `SKILL.md` files. Mirrors the first half of upstream's
+/// `src/skills/discovery.ts`.
+namespace bskills.skills
+
+/// A valid `SKILL.md`.
+@derive(Eq)
+pub struct SkillMd {
+    /// Safe to print, as is `description`.
+    pub name: str,
+    pub description: str,
+    /// The frontmatter's `metadata`, when it is an object.
+    pub metadata: Option<std.json.Value>,
+    /// The whole file.
+    pub raw_content: str,
+}
+
+/// Whether the environment asks for internal skills: `INSTALL_INTERNAL_SKILLS` is `1` or `true`.
+pub fn should_install_internal_skills() -> bool needs { std.sys.Env } {
+    let value = std.sys.Env.var("INSTALL_INTERNAL_SKILLS") ?? ""
+    value == "1" || value == "true"
+}
+
+/// Whether a skill's `metadata` marks it as internal.
+pub fn is_internal_skill(metadata: Option<std.json.Value>) -> bool {
+    let .Some(object) = metadata else { return false }
+    match bskills.lock.member(object, "internal") {
+        .Some(.Bool { value }) => value,
+        .Some(.Str { value }) => value == "true" || value == "1",
+        _ => false,
+    }
+}
+
+priv fn is_skill_md_name(name: str) -> bool { bskills.utils.to_lowercase(name) == "skill.md" }
+
+/// The entries of `entries` that may be a `SKILL.md`, the exact name first.
+priv fn skill_md_names(entries: [std.sys.DirEntry]) -> Vec<str> {
+    let names: Vec<str> = []
+    let exact = false
+    for entry in entries {
+        if !(entry.kind == .File || entry.kind == .Symlink) || !is_skill_md_name(entry.name) { continue }
+        if entry.name == "SKILL.md" { exact = true } else { names.push(entry.name.clone()) }
+    }
+    names.sort()
+    if !exact { return names }
+    let ordered: Vec<str> = ["SKILL.md"]
+    for name in names { ordered.push(name.clone()) }
+    ordered
+}
+
+/// Whether `path` is a file, or a link to one.
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.lstat(bskills.utils.real_path(path)?)?.kind == .File } catch { std.sys.IoError { .. } => false }
+}
+
+/// The path of the `SKILL.md` in `dir`, in any letter case. The exact name comes first.
+pub fn find_skill_md_file(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) ?? []
+    for name in skill_md_names(entries) {
+        let path = std.path.join(dir, name)
+        if is_file(path) { return .Some(path) }
+    }
+    .None
+}
+
+pub fn has_skill_md(dir: str) -> bool needs { std.sys.Fs } { find_skill_md_file(dir) is .Some(_) }
+
+priv fn skipped_skill(path: str, reason: str) -> bskills.core.Diag {
+    bskills.core.diag("SKILLS_SKILL_SKIPPED", "⚠ Skipped ${sanitize_metadata(path)} — ${strip_terminal_escapes(reason)}")
+}
+
+/// Whether JavaScript treats `value` as false.
+priv fn is_falsy(value: std.json.Value) -> bool {
+    match value {
+        .Null => true,
+        .Bool { value: on } => !on,
+        .Str { value: text } => text == "",
+        .Number { value: number } => bskills.lock.js_number_text(number.text) == "0",
+        .List { .. } | .Object { .. } => false,
+    }
+}
+
+priv fn js_type_name(value: std.json.Value) -> str {
+    match value {
+        .Bool { .. } => "boolean",
+        .Str { .. } => "string",
+        .Number { .. } => "number",
+        .Null | .List { .. } | .Object { .. } => "object",
+    }
+}
+
+/// Reads the `SKILL.md` at `path`. A file that is no valid skill gives a warning; a missing one
+/// does not when `silent_missing`.
+pub fn read_skill_md(path: str, silent_missing: bool, mut warnings: Vec<bskills.core.Diag>) -> Option<SkillMd> needs { std.sys.Fs } {
+    let read: Option<str> = try { .Some(std.text.from_utf8_lossy(std.sys.Fs.read(bskills.utils.real_path(path)?)?)) } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(silent_missing && (kind == .NotFound || kind == .NotDir)) {
+                warnings.push(skipped_skill(path, "failed to read file: ${kind}"))
+            }
+            .None
+        },
+    }
+    let .Some(raw_content) = read else { return .None }
+    let data: std.json.Value = try { parse_frontmatter(raw_content)?.data } catch {
+        yaml.Error { msg, .. } => {
+            warnings.push(skipped_skill(path, "YAML parse error: ${msg}"))
+            return .None
+        },
+    }
+    let name = bskills.lock.member(data, "name") ?? .Null
+    let description = bskills.lock.member(data, "description") ?? .Null
+    let missing: Vec<str> = []
+    if is_falsy(name) { missing.push("name") }
+    if is_falsy(description) { missing.push("description") }
+    if missing.len() > 0 {
+        warnings.push(skipped_skill(path, "missing required frontmatter field(s): ${std.text.join(missing, ", ")}"))
+        return .None
+    }
+    if !(name is .Str { .. } && description is .Str { .. }) {
+        warnings.push(skipped_skill(path, "frontmatter \"name\" and \"description\" must be strings (got ${js_type_name(name)} and ${js_type_name(description)})"))
+        return .None
+    }
+    let skill = SkillMd {
+        name: sanitize_metadata(bskills.lock.text_member(data, "name") ?? ""),
+        description: sanitize_metadata(bskills.lock.text_member(data, "description") ?? ""),
+        metadata: .None,
+        raw_content,
+    }
+    if skill.name == "" { missing.push("name") }
+    if skill.description == "" { missing.push("description") }
+    if missing.len() > 0 {
+        warnings.push(skipped_skill(path, "empty required frontmatter field(s): ${std.text.join(missing, ", ")}"))
+        return .None
+    }
+    if bskills.lock.member(data, "metadata") is .Some(metadata) && metadata is .Object { .. } { skill.metadata = .Some(metadata.clone()) }
+    .Some(skill)
+}
+
+/// The skill whose `SKILL.md` is at the absolute `path`. `.None` for an invalid one, which gives a
+/// warning, and for an internal one unless `include_internal` or the environment asks for it.
+pub fn parse_skill_md(path: str, include_internal: bool, mut warnings: Vec<bskills.core.Diag>) -> Option<bskills.core.Skill>
+    needs { std.sys.Env, std.sys.Fs } {
+    let .Some(read) = read_skill_md(path, false, mut warnings) else { return .None }
+    let internal = is_internal_skill(read.metadata)
+    if internal && !include_internal && !should_install_internal_skills() { return .None }
+    let file_name = std.path.file_name(path) ?? ""
+    .Some(bskills.core.Skill {
+        name: read.name.clone(),
+        description: read.description.clone(),
+        path: std.path.parent(path) ?? "",
+        raw_content: .Some(read.raw_content.clone()),
+        internal,
+        skill_md_file: if file_name == "SKILL.md" { .None } else { .Some(file_name) },
+    })
+}

@@ -1,0 +1,101 @@
+/// Comparing the installed skills with a lock file, for `list`. Mirrors upstream's
+/// `src/skills/list-state.ts`.
+namespace bskills.skills
+
+/// What `list` shows of a lock entry.
+@derive(Eq, Show)
+pub struct ListLockEntry {
+    pub source: str,
+    pub source_type: str,
+    pub source_url: Option<str> = .None,
+    pub git_ref: Option<str> = .None,
+    pub commit: Option<str> = .None,
+    pub plugin_name: Option<str> = .None,
+    pub computed_hash: Option<str> = .None,
+    /// The skill's name in its source, when it was renamed.
+    pub skill_name: Option<str> = .None,
+}
+
+@derive(Eq, Show)
+pub struct NamedListEntry {
+    pub name: str,
+    pub entry: ListLockEntry,
+}
+
+@derive(Eq, Show, Copy)
+pub enum SkillListStatus { Tracked, Modified, Untracked }
+
+/// The name that `--json` output uses for `status`.
+pub fn SkillListStatus.id(status: SkillListStatus) -> str {
+    match status {
+        .Tracked => "tracked",
+        .Modified => "modified",
+        .Untracked => "untracked",
+    }
+}
+
+@derive(Eq, Show)
+pub struct SkillListState {
+    /// The status of each installed skill, in the order given.
+    pub statuses: Vec<SkillListStatus> = [],
+    /// The locked skills that are not installed.
+    pub missing: Vec<NamedListEntry> = [],
+    priv entries: Vec<NamedListEntry> = [],
+}
+
+/// The entries of `lock` that have a source. Others are damaged and count as absent.
+priv fn list_lock_entries(lock: bskills.lock.LockDocument) -> Vec<NamedListEntry> {
+    let entries: Vec<NamedListEntry> = []
+    for name in lock.skill_names() {
+        let raw = lock.raw_entry(name) ?? .Null
+        let .Some(source) = bskills.lock.text_member(raw, "source") else { continue }
+        let .Some(source_type) = bskills.lock.text_member(raw, "sourceType") else { continue }
+        entries.push(NamedListEntry { name: name.clone(), entry: ListLockEntry {
+            source,
+            source_type,
+            source_url: bskills.lock.text_member(raw, "sourceUrl"),
+            git_ref: bskills.lock.text_member(raw, "ref"),
+            commit: bskills.lock.text_member(raw, "commit"),
+            plugin_name: bskills.lock.text_member(raw, "pluginName"),
+            computed_hash: bskills.lock.text_member(raw, "computedHash"),
+            skill_name: bskills.lock.text_member(raw, "skillName"),
+        } })
+    }
+    entries
+}
+
+/// The entry of the skill `name`: by its exact name, or else by its folder name.
+pub fn SkillListState.lock_entry(state: SkillListState, name: str) -> Option<ListLockEntry> {
+    let folder = sanitize_name(name)
+    let by_folder: Option<ListLockEntry> = .None
+    for named in state.entries {
+        if named.name == name { return .Some(named.entry.clone()) }
+        // The last one counts, as in upstream's map.
+        if sanitize_name(named.name) == folder { by_folder = .Some(named.entry.clone()) }
+    }
+    by_folder
+}
+
+/// Compares `installed` with `lock`, a project or global lock. When `installed` holds the skills of
+/// some agents only, set `is_filtered`: the other skills are then not reported as missing.
+pub fn skill_list_state(installed: Vec<bskills.agents.InstalledSkill>, lock: bskills.lock.LockDocument, is_filtered: bool) -> SkillListState
+    needs { std.sys.Fs } {
+    let state = SkillListState { entries: list_lock_entries(lock) }
+    let folders: std.Set<str> = std.Set.new()
+    for skill in installed {
+        folders.insert(sanitize_name(skill.name))
+        let status: SkillListStatus = .Untracked
+        if state.lock_entry(skill.name) is .Some(entry) {
+            status = .Tracked
+            // Only project skills have a hash of the installed files.
+            if !skill.global && entry.computed_hash is .Some(hash) && bskills.lock.locked_skill_state(hash, skill.path) == .Modified { status = .Modified }
+        }
+        state.statuses.push(status)
+    }
+    if !is_filtered {
+        for named in state.entries {
+            if !folders.contains(sanitize_name(named.name)) { state.missing.push(named.clone()) }
+        }
+    }
+    state
+}

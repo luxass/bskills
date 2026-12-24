@@ -74,17 +74,17 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `tests/lock-commit-pin.test.ts` | 11 | 0 | pending |  |
 | `tests/networking-perf.test.ts` | 4 | 0 | pending |  |
 | `tests/parallel-source-fetch.test.ts` | 6 | 0 | pending |  |
-| `tests/plugin-manifest-discovery.test.ts` | 11 | 0 | pending |  |
+| `tests/plugin-manifest-discovery.test.ts` | 11 | 11 | ported | time limits became large inputs without a clock |
 | `tests/private-repo-add-security.test.ts` | 5 | 0 | pending |  |
 | `tests/reasonix-agent.test.ts` | 4 | 4 | ported |  |
 | `tests/remove-telemetry-source.test.ts` | 4 | 0 | pending |  |
 | `tests/rename-telemetry.test.ts` | 9 | 0 | pending |  |
 | `tests/rename.test.ts` | 3 | 0 | pending |  |
 | `tests/sanitize-terminal.test.ts` | 9 | 8 | partial | the archive path diagnostic belongs to the download source |
-| `tests/skill-discovery.test.ts` | 10 | 0 | pending | the Git tree parts are in `tree_skills_tests.blood`; the rest needs discovery |
+| `tests/skill-discovery.test.ts` | 13 | 8 | partial | four more cases are ported except their GitHub tree half (`findSkillMdPaths`) or their `add` pipeline half; one tests GitHub trees only |
 | `tests/skill-hash.test.ts` | 4 | 4 | ported |  |
-| `tests/skill-matching.test.ts` | 4 | 0 | pending |  |
-| `tests/skills-field.test.ts` | 3 | 0 | pending |  |
+| `tests/skill-matching.test.ts` | 4 | 4 | ported |  |
+| `tests/skills-field.test.ts` | 3 | 3 | ported |  |
 | `tests/source-parser.test.ts` | 16 | 15 | ported | the other case runs only on Windows |
 | `tests/sync-agent-memory.test.ts` | 1 | 0 | pending |  |
 | `tests/sync-confirmation.test.ts` | 1 | 0 | pending |  |

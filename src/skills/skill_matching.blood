@@ -1,0 +1,151 @@
+/// Choosing skills by the names and patterns of `--skill` and `--exclude`. Mirrors the last part of
+/// upstream's `src/skills/discovery.ts`.
+namespace bskills.skills
+
+/// What a selector is compared with. A skill can have several names, such as a new one and the one
+/// in its source.
+@derive(Eq, Show)
+pub struct SelectableSkill {
+    pub names: Vec<str>,
+    pub internal: bool = false,
+}
+
+/// The skill's name, or its folder's name when it has none.
+pub fn skill_display_name(skill: bskills.core.Skill) -> str {
+    if skill.name != "" { skill.name.clone() } else { std.path.file_name(skill.path) ?? "" }
+}
+
+/// Whether `selector` has wildcards.
+pub fn is_skill_glob(selector: str) -> bool {
+    for i in 0..selector.len() {
+        let b = selector.byte(i)
+        if b == '*' || b == '?' || b == '[' || b == ']' || b == '{' || b == '}' { return true }
+        if (b == '!' || b == '+' || b == '@') && i + 1 < selector.len() && selector.byte(i + 1) == '(' { return true }
+    }
+    false
+}
+
+/// The positions of the skills called `input`: in any letter case, or else with `-`, `_` and spaces
+/// counted as equal.
+priv fn match_skill_name(skills: [SelectableSkill], input: str) -> Vec<u64> {
+    let lower = bskills.utils.to_lowercase(input)
+    let exact = [i for i in 0..skills.len() if skills[i].names.any({ name => bskills.utils.to_lowercase(name) == lower })]
+    if exact.len() > 0 { return exact }
+    let normalized = normalize_skill_name(input)
+    [i for i in 0..skills.len() if skills[i].names.any({ name => normalize_skill_name(name) == normalized })]
+}
+
+priv fn match_glob_names(skills: [SelectableSkill], selector: str) -> Vec<u64> {
+    let glob = bskills.utils.Glob.new(bskills.utils.to_lowercase(selector))
+    [i for i in 0..skills.len() if skills[i].names.any({ name => glob.matches(bskills.utils.to_lowercase(name)) })]
+}
+
+/// The positions of the skills that the pattern `selector` matches. Internal skills count only when
+/// the environment asks for them.
+pub fn match_skill_glob(skills: Vec<SelectableSkill>, selector: str) -> Vec<u64> needs { std.sys.Env } {
+    let with_internal = should_install_internal_skills()
+    [i for i in match_glob_names(skills, selector) if with_internal || !skills[i].internal]
+}
+
+/// The positions, in order, of the skills that `--exclude` removes. A name wins over a pattern, and
+/// a pattern matches internal skills too.
+pub fn match_skill_exclusions(skills: Vec<SelectableSkill>, patterns: Vec<str>) -> Vec<u64> {
+    let excluded: Vec<bool> = [false for _ in 0..skills.len()]
+    for pattern in patterns {
+        let matches = if pattern == "*" { [i for i in 0..skills.len()] } else { match_skill_name(skills, pattern.replace("\\,", ",")) }
+        if matches.len() == 0 && is_skill_glob(pattern) { matches = match_glob_names(skills, pattern) }
+        for i in matches { excluded[i] = true }
+    }
+    [i for i in 0..skills.len() if excluded[i]]
+}
+
+priv fn selectable_skills(skills: [bskills.core.Skill]) -> Vec<SelectableSkill> {
+    [SelectableSkill { names: [skill_display_name(skill)], internal: skill.internal } for skill in skills]
+}
+
+/// The skills that have one of the names `inputs`.
+pub fn filter_skills(skills: Vec<bskills.core.Skill>, inputs: Vec<str>) -> Vec<bskills.core.Skill> {
+    let selectable = selectable_skills(skills)
+    let matched: std.Set<u64> = std.Set.new()
+    for input in inputs {
+        for i in match_skill_name(selectable, input) { matched.insert(i) }
+    }
+    [skills[i].clone() for i in 0..skills.len() if matched.contains(i)]
+}
+
+/// The skills that `add` installs for `selectors`. A selector is a pattern only when no skill has it
+/// as a name.
+pub fn filter_skills_for_add(skills: Vec<bskills.core.Skill>, selectors: Vec<str>) -> Vec<bskills.core.Skill> needs { std.sys.Env } {
+    let selectable = selectable_skills(skills)
+    let matched: std.Set<u64> = std.Set.new()
+    for selector in selectors {
+        let named = match_skill_name(selectable, selector)
+        if named.len() == 0 && is_skill_glob(selector) { named = match_skill_glob(selectable, selector) }
+        for i in named { matched.insert(i) }
+    }
+    [skills[i].clone() for i in 0..skills.len() if matched.contains(i)]
+}
+
+/// The offset of the `]` that closes the `[` at `start`, or `.None`.
+priv fn character_class_end(value: str, start: u64) -> Option<u64> {
+    let len = value.len()
+    let is_negated = start + 1 < len && (value.byte(start + 1) == '!' || value.byte(start + 1) == '^')
+    let first: u64 = if is_negated { start + 2 } else { start + 1 }
+    let i = first
+    while i < len {
+        let b = value.byte(i)
+        if b == '\\' {
+            i += 1
+        } else if b == '[' && i + 1 < len && value.byte(i + 1) == ':' {
+            let close = i + 2
+            while close < len && std.text.is_ascii_alpha(value.byte(close)) { close += 1 }
+            if close > i + 2 && value[close..].starts_with(":]") { i = close + 1 }
+        } else if b == ']' && i > first {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Splits the value of `--exclude` at its commas. Commas inside `{..}`, `[..]` and `@(..)`, and those
+/// after a backslash, belong to a pattern.
+pub fn split_exclude_patterns(value: str) -> Vec<str> {
+    let braces: Vec<u64> = []
+    let groups: Vec<u64> = []
+    let commas: Vec<u64> = []
+    let i: u64 = 0
+    while i < value.len() {
+        let b = value.byte(i)
+        if b == '\\' {
+            i += 1
+        } else if b == '[' {
+            if character_class_end(value, i) is .Some(end) { i = end }
+        } else if b == ',' {
+            commas.push(i)
+        } else if b == '{' {
+            braces.push(i)
+        } else if (b == '?' || b == '*' || b == '+' || b == '@' || b == '!') && i + 1 < value.len() && value.byte(i + 1) == '(' {
+            groups.push(i)
+            i += 1
+        } else if b == '}' || b == ')' {
+            let start: Option<u64> = if b == '}' { last_removed(mut braces) } else { last_removed(mut groups) }
+            // An opening character that never closes is text, so its commas are dropped only here.
+            if start is .Some(open) { commas.retain({ comma => comma < open }) }
+        }
+        i += 1
+    }
+    commas.push(value.len())
+    let patterns: Vec<str> = []
+    let start: u64 = 0
+    for end in commas {
+        let pattern = bskills.utils.trim_js(value[start..end].clone())
+        if pattern != "" { patterns.push(pattern) }
+        start = end + 1
+    }
+    patterns
+}
+
+priv fn last_removed(mut offsets: Vec<u64>) -> Option<u64> {
+    if offsets.len() == 0 { .None } else { .Some(offsets.pop() ?? 0) }
+}

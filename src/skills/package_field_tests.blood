@@ -1,0 +1,53 @@
+/// Tests for the `skills` field of a `package.json`.
+namespace bskills.skills
+
+priv fn parsed_field(json: str, declarer: str) -> ParsedSkillsField needs { std.sys.Env, std.sys.Fs } fails { std.json.Bad, bskills.core.Diag } {
+    let entries: Vec<std.json.Value> = []
+    if bskills.lock.parse_js_json(json)? is .List { items } {
+        for i in 0..items.len() { entries.push(items[i].clone()) }
+    }
+    parse_skills_field(entries, declarer)?
+}
+
+priv fn messages(field: ParsedSkillsField) -> Vec<str> { [error.why.clone() for error in field.errors] }
+
+test "rejects sources that are not git-hosted" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        assert messages(parsed_field("[\"./local\", \"https://example.com/skills\"]", "my-pack")?) == [
+            "my-pack: \"./local\" is not a git source",
+            "my-pack: \"https://example.com/skills\" is not a git source",
+        ]
+    }
+}
+
+test "rejects a ref on a source that already has one" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let json = "[{\"source\":\"owner/repo#v1\",\"ref\":\"v2\"},{\"source\":\"https://github.com/o/r/tree/main/x\",\"ref\":\"v2\"}]"
+        assert messages(parsed_field(json, ".")?) == [
+            ".: \"owner/repo#v1\" already has a ref; remove \"ref\"",
+            ".: \"https://github.com/o/r/tree/main/x\" already has a ref; remove \"ref\"",
+        ]
+    }
+}
+
+test "rejects malformed entries and keeps the valid ones" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let field = parsed_field("[42, {\"skills\":[\"a\"]}, {\"source\":\"npm:x\",\"skills\":\"a\"}, \"npm:ok\"]", ".")?
+        assert messages(field) == [
+            ".: invalid \"skills\" entry 42",
+            ".: invalid \"skills\" entry {\"skills\":[\"a\"]}",
+            ".: invalid \"skills\" entry {\"source\":\"npm:x\",\"skills\":\"a\"}",
+        ]
+        assert field.npm == [NpmSkillsRequest { package: "ok", skills: [] }]
+    }
+}
+
+test "adds the ref and the skill of the source to a request" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let field = parsed_field("[{\"source\":\"owner/repo@one\",\"ref\":\"v2\",\"skills\":[\"two\"]}, {\"source\":\"npm:x\",\"ref\":\"v1\"}, {\"source\":\"a/b\",\"ref\":null}]", ".")?
+        assert field.remote.len() == 1
+        assert field.remote[0].skills == ["two", "one"]
+        assert field.remote[0].parsed.git_ref == .Some("v2")
+        assert messages(field) == [".: \"ref\" cannot be used with \"npm:x\"", ".: invalid \"skills\" entry {\"source\":\"a/b\",\"ref\":null}"]
+    }
+}

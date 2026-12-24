@@ -1,0 +1,80 @@
+/// The `skills` field of a `package.json`. Mirrors upstream's `src/skills/package-field.ts`.
+namespace bskills.skills
+
+/// Skills from an npm dependency. No `skills` means all of them.
+@derive(Eq, Show)
+pub struct NpmSkillsRequest {
+    pub package: str,
+    pub skills: Vec<str>,
+}
+
+/// Skills from a git source. No `skills` means all of them.
+@derive(Eq, Show)
+pub struct RemoteSkillsRequest {
+    pub parsed: bskills.core.ParsedSource,
+    pub skills: Vec<str>,
+}
+
+@derive(Eq, Show)
+pub struct ParsedSkillsField {
+    pub npm: Vec<NpmSkillsRequest> = [],
+    pub remote: Vec<RemoteSkillsRequest> = [],
+    pub errors: Vec<bskills.core.Diag> = [],
+}
+
+/// A valid entry: a source, or an object with one.
+priv struct SkillsFieldEntry {
+    source: str,
+    skills: Vec<str>,
+    git_ref: Option<str>,
+}
+
+priv fn skills_field_entry(raw: std.json.Value) -> Option<SkillsFieldEntry> {
+    if raw is .Str { value } { return .Some(SkillsFieldEntry { source: value.clone(), skills: [], git_ref: .None }) }
+    let .Some(source) = bskills.lock.text_member(raw, "source") else { return .None }
+    let skills: Vec<str> = match bskills.lock.member(raw, "skills") {
+        .None => [],
+        .Some(value) => {
+            let texts = text_list(raw, "skills")
+            if !value.is_array() || texts.len() != value.len() { return .None }
+            texts
+        },
+    }
+    let git_ref = bskills.lock.text_member(raw, "ref")
+    if git_ref is .None && bskills.lock.member(raw, "ref") is .Some(_) { return .None }
+    .Some(SkillsFieldEntry { source, skills, git_ref })
+}
+
+/// Reads the `entries` of the field in the package `declarer`. A wrong entry gives an error and the
+/// others still count. Fails when a source leaves its repository.
+pub fn parse_skills_field(entries: Vec<std.json.Value>, declarer: str) -> ParsedSkillsField
+    needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
+    let field = ParsedSkillsField {}
+    for raw in entries {
+        let .Some(entry) = skills_field_entry(raw) else {
+            field.errors.push(bskills.core.diag("SKILLS_PACKAGE_SKILLS_INVALID_ENTRY", "${declarer}: invalid \"skills\" entry ${std.json.encode(raw)}"))
+            continue
+        }
+        let source = entry.source.clone()
+        if source.starts_with("npm:") {
+            if entry.git_ref is .Some(_) {
+                field.errors.push(bskills.core.diag("SKILLS_PACKAGE_SKILLS_REF_NOT_ALLOWED", "${declarer}: \"ref\" cannot be used with \"${source}\""))
+            } else {
+                field.npm.push(NpmSkillsRequest { package: source[4..].clone(), skills: entry.skills.clone() })
+            }
+            continue
+        }
+        let parsed = bskills.sources.parse_source(source)?
+        if !(parsed.kind is .Github | .Gitlab | .Git) {
+            field.errors.push(bskills.core.diag("SKILLS_PACKAGE_SKILLS_NOT_GIT_SOURCE", "${declarer}: \"${source}\" is not a git source"))
+        } else if entry.git_ref is .Some(_) && parsed.git_ref is .Some(_) {
+            field.errors.push(bskills.core.diag("SKILLS_PACKAGE_SKILLS_DUPLICATE_REF", "${declarer}: \"${source}\" already has a ref; remove \"ref\""))
+        } else {
+            let skills = entry.skills.clone()
+            if parsed.skill_filter is .Some(skill) && skill != "" { skills.push(skill.clone()) }
+            if entry.git_ref is .Some(git_ref) { parsed.git_ref = .Some(git_ref.clone()) }
+            field.remote.push(RemoteSkillsRequest { parsed, skills })
+        }
+    }
+    field
+}
