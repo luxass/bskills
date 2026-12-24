@@ -1,0 +1,40 @@
+namespace bskills.utils
+
+// Expected values come from `path.posix.matchesGlob` of Node.js 26.
+
+priv fn matching(pattern: str, paths: Vec<str>) -> Vec<str> {
+    let glob = Glob.new(pattern)
+    [path.clone() for path in paths if glob.matches(path)]
+}
+
+test "matches wildcards and leaves names with a leading dot out" {
+    assert matching("*", ["a", ".a", "a/b", ""]) == ["a"]
+    assert matching("web-*", ["web-design", "web-", "web", "my-web-x"]) == ["web-design", "web-"]
+    assert matching("?b", ["ab", ".b", "éb", "b"]) == ["ab", "éb"]
+    assert matching("[!a]b", ["ab", "bb", ".b"]) == ["bb"]
+}
+
+test "expands braces" {
+    assert matching("{my-skill,foo}", ["my-skill", "foo", "bar"]) == ["my-skill", "foo"]
+    assert matching("v{1..3}", ["v1", "v3", "v4"]) == ["v1", "v3"]
+    assert matching("{a,b", ["{a,b", "a"]) == ["{a,b"]
+}
+
+test "matches folders with **" {
+    assert matching("a/**/b", ["a/b", "a/x/y/b", "a/.x/b", "b"]) == ["a/b", "a/x/y/b"]
+    assert matching("a/**", ["a", "a/", "a/b/c"]) == ["a/", "a/b/c"]
+}
+
+test "matches groups" {
+    assert matching("+(a|@(b|c))", ["abc", "a", "d", ""]) == ["abc", "a"]
+    assert matching("!(a)", ["a", "b", ".b"]) == ["b"]
+    assert matching("@(a|*)", ["a", ".x"]) == ["a"]
+}
+
+test "ends on hostile patterns" {
+    let text = ""
+    for _ in 0..400 { text.push("a") }
+    assert !Glob.new("+(+(a|aa)|a)b").matches(text)
+    assert !Glob.new("*a*a*a*a*a*a*a*a*a*b").matches(text)
+    assert !Glob.new("{1..99999}{1..99999}").matches(text)
+}
