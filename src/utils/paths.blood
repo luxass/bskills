@@ -1,0 +1,10 @@
+/// File system paths.
+namespace bskills.utils
+
+/// `path` without symlinks, like Node.js's `realpath`. Unlike `Fs.resolve`, it fails when the path
+/// does not exist.
+pub fn real_path(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let resolved = std.sys.Fs.resolve(path)?
+    let _ = std.sys.Fs.lstat(resolved)?
+    resolved
+}
