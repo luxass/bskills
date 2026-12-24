@@ -1,0 +1,607 @@
+/// What `add` prints: the plan before an install, the results after it, and lists of skills.
+/// Mirrors upstream's `src/commands/add/output.ts`.
+namespace bskills.commands
+
+/// A category folder of an agent, with skills inside, where a skill should be installed.
+@derive(Eq, Show)
+pub struct CategoryConflict {
+    pub path: str,
+    pub skills: Vec<str>,
+}
+
+/// What is in the way of installing one skill to one target.
+@derive(Eq, Show)
+pub struct PlannedInstall {
+    pub skill: str,
+    /// The [[InstallTarget.key]].
+    pub target_key: str,
+    pub overwrites: bool,
+    pub conflict: Option<CategoryConflict> = .None,
+}
+
+@derive(Eq, Show)
+pub struct InstallPlan {
+    pub installs: Vec<PlannedInstall>,
+}
+
+/// The skills and targets that a category folder blocks, for [[InstallPlacement.skip]].
+pub fn InstallPlan.blocked(plan: InstallPlan) -> Vec<(str, str)> {
+    [(install.skill.clone(), install.target_key.clone()) for install in plan.installs if install.conflict is .Some(_)]
+}
+
+priv fn InstallPlan.find(plan: InstallPlan, skill: str, target: InstallTarget) -> Option<PlannedInstall> {
+    let key = target.key()
+    for install in plan.installs {
+        if install.skill == skill && install.target_key == key { return .Some(install.clone()) }
+    }
+    .None
+}
+
+/// Items by plugin: each plugin's title with the positions of its items, sorted by plugin, and the
+/// positions of the items without one. An item can be in several plugins.
+@derive(Eq, Show)
+pub struct PluginGroups {
+    pub groups: Vec<(str, Vec<u64>)>,
+    pub ungrouped: Vec<u64>,
+}
+
+/// Groups items that have the plugins `plugins_of[i]`.
+pub fn group_by_plugin(plugins_of: Vec<Vec<str>>) -> PluginGroups {
+    let names: Vec<str> = []
+    let ungrouped: Vec<u64> = []
+    for i in 0..plugins_of.len() {
+        if plugins_of[i].len() == 0 { ungrouped.push(i) }
+        for plugin in plugins_of[i] {
+            if !names.contains(plugin) { names.push(plugin.clone()) }
+        }
+    }
+    names.sort()
+    let groups: Vec<(str, Vec<u64>)> = []
+    for name in names {
+        let members: Vec<u64> = [i for i in 0..plugins_of.len() if plugins_of[i].contains(name)]
+        groups.push((bskills.ui.kebab_to_title(name), members))
+    }
+    PluginGroups { groups, ungrouped }
+}
+
+/// Every position, those in a plugin first.
+priv fn PluginGroups.order(all: PluginGroups) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for group in all.groups {
+        for i in group.1 { order.push(i) }
+    }
+    for i in all.ungrouped { order.push(i) }
+    order
+}
+
+/// Adds lines with a title for each plugin; `lines_of(i)` gives those of item `i`.
+pub fn lines_by_plugin(palette: bskills.ui.Palette, plugins_of: Vec<Vec<str>>, lines_of: |u64| -> Vec<str>) -> Vec<str> {
+    let lines: Vec<str> = []
+    let all = group_by_plugin(plugins_of)
+    let sections = all.groups.clone()
+    if all.ungrouped.len() > 0 { sections.push((if sections.len() > 0 { "General" } else { "" }, all.ungrouped.clone())) }
+    for section in sections {
+        if section.0 != "" {
+            if lines.len() > 0 { lines.push("") }
+            lines.push(palette.bold(section.0))
+        }
+        for i in section.1 {
+            for line in lines_of(i) { lines.push(line.clone()) }
+        }
+    }
+    lines
+}
+
+/// The plugins of something that is in one at most.
+priv fn as_plugins(plugin: Option<str>) -> Vec<str> {
+    if plugin is .Some(name) { if name != "" { return [name.clone()] } }
+    []
+}
+
+/// A line such as `  symlink: Cursor, Codex +2 more`. Nothing without items. `label` and `colon`
+/// come styled.
+priv fn labeled_line(palette: bskills.ui.Palette, label: str, colon: str, items: Vec<str>, suffix: str = "") -> Vec<str> {
+    if items.len() == 0 { return [] }
+    let count = if items.len() > 3 { palette.dim(" (${items.len()})") } else { "" }
+    ["  ${label}${count}${colon} ${bskills.ui.format_list(items, 3)}${suffix}"]
+}
+
+priv fn joined_lines(parts: Vec<Vec<str>>) -> Vec<str> {
+    let lines: Vec<str> = []
+    for part in parts {
+        for line in part { lines.push(line.clone()) }
+    }
+    lines
+}
+
+priv fn missing_folder_suffix(palette: bskills.ui.Palette) -> str { " ${palette.dim("(project directory not found)")}" }
+
+/// Whether the agent reads the shared folder in this scope, so that it needs no link of its own.
+priv fn reads_shared_folder(agent: str, global: bool) -> bool {
+    agent_has(agent, { spec => if global { spec.reads_canonical_globally() } else { spec.is_universal() } })
+}
+
+priv fn universal_agent_names(agents: Vec<str>, global: bool) -> Vec<str> {
+    [agent_display_name(agent) for agent in agents if reads_shared_folder(agent, global)]
+}
+
+priv fn linked_agent_names(agents: Vec<str>, global: bool) -> Vec<str> {
+    [agent_display_name(agent) for agent in agents if !reads_shared_folder(agent, global)]
+}
+
+priv fn char_count(text: str) -> u64 {
+    let count: u64 = 0
+    for _c in text.chars() { count += 1 }
+    count
+}
+
+/// The question whether to install for an agent that only this project uses.
+pub fn project_exclusive_prompt(palette: bskills.ui.Palette, agent: str, skills: Vec<bskills.core.Skill>) -> str {
+    let names: Vec<str> = [palette.cyan(bskills.skills.skill_display_name(skill)) for skill in skills]
+    let listed = bskills.ui.format_list(names, 3)
+    let subject = if char_count(bskills.skills.strip_terminal_escapes(listed)) <= 80 { listed } else { "${skills.len()} selected skills" }
+    let name = agent_display_name(agent)
+    if agent == "eve" { return "Detected an eve project. Install ${subject} for your eve agent to use?" }
+    "Detected a ${name} project. Install ${subject} for ${name}?"
+}
+
+/// Looks up what each skill would overwrite, and which category folders are in the way.
+pub fn Context.check_install_plan(ctx: Context, skills: Vec<str>, targets: Vec<InstallTarget>, global: bool) -> InstallPlan
+    needs { std.sys.Env, std.sys.Fs } {
+    let installs: Vec<PlannedInstall> = []
+    for skill in skills {
+        for target in targets {
+            let .Some(spec) = bskills.agents.get_agent(target.agent) else { continue }
+            let conflict: Option<CategoryConflict> = try {
+                let path = bskills.agents.get_install_path(skill, spec, global, ctx.host, target.subagent)?
+                let nested = bskills.agents.find_category_dir_skills(path)
+                if nested.len() > 0 { .Some(CategoryConflict { path, skills: nested }) } else { .None }
+            } catch { bskills.core.Diag { .. } => .None }
+            let overwrites = bskills.agents.is_skill_installed(skill, spec, global, ctx.host, target.subagent)
+            installs.push(PlannedInstall { skill: skill.clone(), target_key: target.key(), overwrites, conflict })
+        }
+    }
+    InstallPlan { installs }
+}
+
+pub fn category_conflict_line(palette: bskills.ui.Palette, target_name: str, conflict: CategoryConflict) -> str {
+    let shown: Vec<str> = [conflict.skills[i].clone() for i in 0..std.num.min(conflict.skills.len(), 3)]
+    let more = if conflict.skills.len() > 3 { ", …" } else { "" }
+    "  ${palette.red("conflicts with category:")} ${target_name} ${palette.dim("(${base_name(conflict.path)}/ contains ${std.text.join(shown, ", ")}${more})")}"
+}
+
+/// Warns once about each category folder that blocked an install.
+pub fn warn_category_conflicts(console: bskills.ui.Console, plan: InstallPlan) needs { std.sys.Stdio } {
+    let warned: Vec<str> = []
+    for install in plan.installs {
+        let .Some(conflict) = install.conflict else { continue }
+        if warned.contains(conflict.path) { continue }
+        if warned.len() == 0 && !console.rail_warnings { console.print_line() }
+        console.warn(bskills.agents.category_dir_conflict(conflict.path, conflict.skills))
+        warned.push(conflict.path.clone())
+    }
+}
+
+/// How the skill gets to each target.
+pub fn target_summary_lines(palette: bskills.ui.Palette, targets: Vec<InstallTarget>, mode: bskills.agents.InstallMode, global: bool) -> Vec<str> {
+    let agents: Vec<str> = [target.agent.clone() for target in targets if target.subagent is .None]
+    let subagents: Vec<str> = [target.display_name() for target in targets if target.subagent is .Some(_)]
+    let mode_label = if mode == .Symlink { "symlink" } else { "copy" }
+    joined_lines([
+        labeled_line(palette, palette.green("universal"), palette.green(":"), universal_agent_names(agents, global)),
+        labeled_line(palette, palette.dim(mode_label), palette.dim(":"), linked_agent_names(agents, global)),
+        labeled_line(palette, palette.dim("copy"), palette.dim(":"), subagents),
+    ])
+}
+
+/// The last part of `path`.
+priv fn base_name(path: str) -> str { std.path.file_name(path) ?? path }
+
+priv fn dir_name(path: str) -> str { std.path.parent(path) ?? "" }
+
+/// The folders where `skill` goes, each once, in the order of the targets.
+/// @fails bskills.core.Diag for a name that is no safe folder name.
+priv fn Context.planned_paths(ctx: Context, skill: str, targets: Vec<InstallTarget>, mode: bskills.agents.InstallMode, global: bool) -> Vec<str>
+    needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
+    let paths: Vec<str> = []
+    for target in targets {
+        let spec = known_agent(target.agent)?
+        let path = if mode == .Copy {
+            bskills.agents.get_install_path(skill, spec, global, ctx.host, target.subagent)?
+        } else {
+            bskills.agents.get_canonical_path(skill, global, ctx.host, .Some(spec), target.subagent)?
+        }
+        if !paths.contains(path) { paths.push(path) }
+    }
+    paths
+}
+
+/// The folders of `skill` for the user: at most four lines. In the folder `shared_dir` only the
+/// last part shows.
+pub fn Context.summary_path_lines(ctx: Context, skill: str, targets: Vec<InstallTarget>, mode: bskills.agents.InstallMode, global: bool, shared_dir: str = "") -> Vec<str>
+    needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
+    let palette = ctx.console.palette
+    let lines: Vec<str> = []
+    for path in ctx.planned_paths(skill, targets, mode, global)? {
+        let shown = if shared_dir != "" && dir_name(path) == shared_dir { base_name(path) } else { bskills.ui.shorten_path(path, ctx.host.cwd) }
+        let line = palette.cyan(shown)
+        if !lines.contains(line) { lines.push(line) }
+    }
+    if lines.len() <= 4 { return lines }
+    let more = lines.len() - 3
+    lines.truncate(3)
+    lines.push(palette.dim("… +${more} more paths"))
+    lines
+}
+
+/// The lines that all of several groups have in common, when they are all the same.
+priv fn common_lines(groups: Vec<Vec<str>>) -> Option<Vec<str>> {
+    if groups.len() <= 1 || groups[0].len() == 0 { return .None }
+    for group in groups {
+        if group != groups[0] { return .None }
+    }
+    .Some(groups[0].clone())
+}
+
+/// The question before the install.
+pub fn confirm_proceed_message(plan: InstallPlan, flagged: bool = false) -> str {
+    if flagged { return "Security findings flagged above. Proceed with installation anyway?" }
+    let overwritten: Vec<str> = []
+    for install in plan.installs {
+        if install.overwrites && install.conflict is .None && !overwritten.contains(install.skill) { overwritten.push(install.skill.clone()) }
+    }
+    if overwritten.len() == 0 { return "Proceed with installation?" }
+    "Proceed with installation? (${bskills.ui.pluralize(overwritten.len(), "existing skill")} will be overwritten)"
+}
+
+/// One skill in the summary.
+@derive(Eq, Show)
+pub struct SummaryItem {
+    pub name: str,
+    pub plugin_name: Option<str> = .None,
+    /// More lines about it.
+    pub extra: Vec<str> = [],
+}
+
+/// Where and how a summary says that the skills go.
+@derive(Eq)
+pub struct SummaryOptions {
+    pub targets: Vec<InstallTarget>,
+    pub mode: bskills.agents.InstallMode,
+    pub global: bool,
+    /// A question about it follows, so it also shows when quiet.
+    pub interactive: bool,
+    pub by_plugin: bool = false,
+}
+
+/// A skill in the tree of folders.
+priv struct SummaryEntry {
+    dir: str,
+    leaf: str,
+    plugin: str,
+    /// The other folders of the skill.
+    more_paths: Vec<str>,
+    details: Vec<str>,
+}
+
+priv fn trimmed_lines(lines: Vec<str>) -> Vec<str> { [std.text.trim_start(line).clone() for line in lines] }
+
+/// `leaf` with the plugin's name in a column of its own.
+priv fn plugin_column(palette: bskills.ui.Palette, leaf: str, plugin: str, width: u64) -> str {
+    if plugin == "" { return "" }
+    let gap = std.num.max(width + 2 - std.num.min(leaf.len(), width), 2)
+    let spaces = ""
+    for _i in 0..gap { spaces.push(" ") }
+    "${spaces}${palette.dim(plugin)}"
+}
+
+/// Shows what will be installed where, and answers what is in the way.
+pub fn Context.render_install_summary(ctx: Context, items: Vec<SummaryItem>, options: SummaryOptions) -> InstallPlan
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { bskills.core.Diag } {
+    let palette = ctx.console.palette
+    let plan = ctx.check_install_plan([item.name.clone() for item in items], options.targets, options.global)
+    let order: Vec<u64> = if options.by_plugin {
+        group_by_plugin([as_plugins(item.plugin_name) for item in items]).order()
+    } else { [i for i in 0..items.len()] }
+
+    let agent_lines: Vec<Vec<str>> = []
+    for i in order {
+        let name = items[i].name.clone()
+        let free: Vec<InstallTarget> = [target.clone() for target in options.targets if !is_blocked(plan, name, target)]
+        agent_lines.push(target_summary_lines(palette, free, options.mode, options.global))
+    }
+    let shared: Option<Vec<str>> = if order.len() == 1 {
+        let is_plain = !plan.installs.any({ install => install.overwrites || install.conflict is .Some(_) })
+        if is_plain && agent_lines[0].len() > 0 { .Some(agent_lines[0].clone()) } else { .None }
+    } else { common_lines(agent_lines) }
+
+    let dirs: Vec<str> = []
+    let entries: Vec<SummaryEntry> = []
+    for n in 0..order.len() {
+        let item = items[order[n]].clone()
+        let entry = ctx.summary_entry(item, plan, options)?
+        let details = if shared is .None { agent_lines[n].clone() } else { [] }
+        for line in entry.details { details.push(line.clone()) }
+        entry.details = details
+        if !dirs.contains(entry.dir) { dirs.push(entry.dir.clone()) }
+        entries.push(entry)
+    }
+
+    let lines: Vec<str> = []
+    for d in 0..dirs.len() {
+        if d > 0 { lines.push("") }
+        if dirs[d] != "" { lines.push(palette.dim(dirs[d])) }
+        let width: u64 = 0
+        for entry in entries { if entry.dir == dirs[d] { width = std.num.max(width, entry.leaf.len()) } }
+        let is_first = true
+        for entry in entries {
+            if entry.dir != dirs[d] { continue }
+            if !is_first && (shared is .None || entry.details.len() > 0) { lines.push("") }
+            is_first = false
+            lines.push("  ${palette.cyan(entry.leaf)}${plugin_column(palette, entry.leaf, entry.plugin, width)}")
+            let count = entry.more_paths.len()
+            for i in 0..(if count <= 3 { count } else { 2 }) { lines.push("    ${palette.dim("+ ${entry.more_paths[i]}")}") }
+            if count > 3 { lines.push("    ${palette.dim("… +${count - 2} more paths")}") }
+            for line in entry.details { lines.push("  ${line}") }
+        }
+    }
+    if shared is .Some(common) {
+        lines.push("")
+        for line in trimmed_lines(common) { lines.push(line.clone()) }
+    }
+    ctx.console.confirmation_note(std.text.join(lines, "\n"), "Installation Summary", options.interactive)
+    plan
+}
+
+priv fn is_blocked(plan: InstallPlan, skill: str, target: InstallTarget) -> bool {
+    if plan.find(skill, target) is .Some(install) { install.conflict is .Some(_) } else { false }
+}
+
+/// The entry of `item`, without how it gets to each agent.
+priv fn Context.summary_entry(ctx: Context, item: SummaryItem, plan: InstallPlan, options: SummaryOptions) -> SummaryEntry
+    needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
+    let palette = ctx.console.palette
+    let paths = ctx.planned_paths(item.name, options.targets, options.mode, options.global)?
+    let overwritten: Vec<str> = []
+    let blocked_lines: Vec<str> = []
+    for target in options.targets {
+        let .Some(install) = plan.find(item.name, target) else { continue }
+        if install.conflict is .Some(conflict) {
+            blocked_lines.push(category_conflict_line(palette, target.display_name(), conflict))
+        } else if install.overwrites { overwritten.push(target.display_name()) }
+    }
+    let first = if paths.len() > 0 { paths[0].clone() } else { "" }
+    let plugin = item.plugin_name.clone() ?? ""
+    SummaryEntry {
+        dir: if first == "" { "" } else { bskills.ui.display_path(dir_name(first), ctx.host.cwd) },
+        leaf: if first == "" { item.name.clone() } else { base_name(first) },
+        plugin: if options.by_plugin && plugin != "" { bskills.ui.kebab_to_title(plugin) } else { "" },
+        more_paths: [bskills.ui.display_path(paths[i], ctx.host.cwd) for i in 1..std.num.max(paths.len(), 1)],
+        details: joined_lines([
+            item.extra.clone(),
+            labeled_line(palette, palette.yellow("overwrites"), palette.yellow(":"), overwritten),
+            blocked_lines,
+        ]),
+    }
+}
+
+/// The lines about one skill that was copied. `results` are those of that skill.
+pub fn Context.copy_result_lines(ctx: Context, skill: str, results: Vec<TargetInstallResult>) -> Vec<str> needs { std.sys.Env } {
+    let palette = ctx.console.palette
+    let paths: Vec<str> = []
+    let skipped: Vec<str> = []
+    for r in results {
+        if r.result.missing_agent_project_directory { skipped.push(r.agent_name()); continue }
+        let short = bskills.ui.shorten_path(r.result.path, ctx.host.cwd)
+        if !paths.contains(short) { paths.push(short) }
+    }
+    let lines: Vec<str> = ["${palette.green("✓")} ${skill} ${palette.dim("(copied)")}"]
+    for i in 0..(if paths.len() <= 4 { paths.len() } else { 3 }) { lines.push("  ${palette.dim("→")} ${paths[i]}") }
+    if paths.len() > 4 { lines.push("  ${palette.dim("… +${paths.len() - 3} more paths")}") }
+    joined_lines([lines, labeled_line(palette, palette.yellow("skipped"), palette.yellow(":"), skipped, missing_folder_suffix(palette))])
+}
+
+/// The lines about one skill that was linked. `results` are those of that skill that did not
+/// fail; `failed` names the agents where it did.
+pub fn result_lines(palette: bskills.ui.Palette, results: Vec<TargetInstallResult>, agents: Vec<str>, global: bool, failed: Vec<str> = []) -> Vec<str> {
+    let universal = universal_agent_names(agents, global)
+    let linked = linked_agent_names(agents, global)
+    let symlinked: Vec<str> = []
+    let copied: Vec<str> = []
+    let skipped: Vec<str> = []
+    for r in results {
+        let name = r.agent_name()
+        if r.result.skipped {
+            if r.result.missing_agent_project_directory && linked.contains(name) { skipped.push(name) }
+        } else if r.result.symlink_failed { copied.push(name) } else if !universal.contains(name) { symlinked.push(name) }
+    }
+    joined_lines([
+        labeled_line(palette, palette.green("universal"), palette.green(":"), [name.clone() for name in universal if !failed.contains(name)]),
+        labeled_line(palette, palette.dim("symlinked"), palette.dim(":"), symlinked),
+        labeled_line(palette, palette.yellow("copied"), palette.yellow(":"), copied),
+        labeled_line(palette, palette.yellow("skipped"), palette.yellow(":"), skipped, missing_folder_suffix(palette)),
+    ])
+}
+
+/// Says which skills are installed without a question.
+pub fn log_auto_selected_skills(console: bskills.ui.Console, entries: Vec<SkillListEntry>) needs { std.sys.Stdio } {
+    if entries.len() != 1 {
+        console.log_info("Installing all ${entries.len()} skills")
+        return
+    }
+    console.log_info("Skill: ${console.palette.cyan(entries[0].label)}")
+    if entries[0].description != "" { console.log_message(console.palette.dim(entries[0].description)) }
+}
+
+/// A skill to show in a list. The texts must be free of terminal escapes.
+@derive(Eq, Show)
+pub struct SkillListEntry {
+    pub label: str,
+    pub description: str,
+    pub extra: str = "",
+    pub plugin_names: Vec<str> = [],
+}
+
+/// Shows the skills of a source, by plugin.
+pub fn show_skill_list(console: bskills.ui.Console, entries: Vec<SkillListEntry>, outro: str) needs { std.sys.Stdio } {
+    let palette = console.palette
+    console.print_line()
+    console.log_step(palette.bold("Available Skills"))
+    let all = group_by_plugin([entry.plugin_names.clone() for entry in entries])
+    for group in all.groups {
+        console.print_line(palette.bold(group.0))
+        print_skill_entries(console, entries, group.1)
+        console.print_line()
+    }
+    if all.ungrouped.len() > 0 {
+        if all.groups.len() > 0 { console.print_line(palette.bold("General")) }
+        print_skill_entries(console, entries, all.ungrouped)
+    }
+    console.print_line()
+    console.outro(outro)
+}
+
+priv fn print_skill_entries(console: bskills.ui.Console, entries: Vec<SkillListEntry>, members: Vec<u64>) needs { std.sys.Stdio } {
+    for i in members {
+        console.log_message("  ${console.palette.cyan(entries[i].label)}")
+        console.log_message("    ${console.palette.dim(entries[i].description)}")
+        if entries[i].extra != "" { console.log_message("    ${console.palette.dim(entries[i].extra)}") }
+    }
+}
+
+/// Shows what was installed and what failed. Answers the exit status: 1 when something failed.
+pub fn Context.report_install_results(ctx: Context, results: Vec<TargetInstallResult>, agents: Vec<str>, global: bool) -> u8
+    needs { std.sys.Env, std.sys.Stdio } {
+    let palette = ctx.console.palette
+    let installed: Vec<TargetInstallResult> = [r.clone() for r in results if r.result.success]
+    let failed: Vec<TargetInstallResult> = [r.clone() for r in results if !r.result.success]
+    if installed.len() > 0 {
+        let names: Vec<str> = []
+        for r in installed { if !names.contains(r.skill) { names.push(r.skill.clone()) } }
+        let lines = ctx.installed_lines(names, installed, failed, agents, global)
+        let title = palette.green("Installed ${bskills.ui.pluralize(names.len(), "skill")}")
+        ctx.console.log_success(bskills.ui.rail_section(title, std.text.join(lines, "\n")))
+
+        let copied: Vec<str> = []
+        for r in installed {
+            let name = r.agent_name()
+            if r.result.mode == .Symlink && r.result.symlink_failed && !copied.contains(name) { copied.push(name) }
+        }
+        if copied.len() > 0 {
+            ctx.console.log_warn("${palette.yellow("Symlinks failed for: ${bskills.ui.format_list(copied)}")}\n${palette.dim("Files were copied instead. On Windows, enable Developer Mode for symlink support.")}")
+        }
+    }
+    if failed.len() == 0 { return 0 }
+    let lines: Vec<str> = [palette.red("Failed to install ${failed.len()}")]
+    for r in failed { lines.push("${palette.red("✗")} ${r.skill} → ${r.agent_name()}: ${palette.dim(r.result.error.clone() ?? "")}") }
+    ctx.console.log_error(std.text.join(lines, "\n"))
+    1
+}
+
+/// A linked skill in the tree of folders.
+priv struct LinkedSkill {
+    skill: str,
+    plugin: Option<str>,
+    dir: str,
+    leaf: str,
+    details: Vec<str>,
+}
+
+/// The tree of the installed skills `names`: the linked ones by folder, then the copied ones.
+priv fn Context.installed_lines(ctx: Context, names: Vec<str>, installed: Vec<TargetInstallResult>, failed: Vec<TargetInstallResult>, agents: Vec<str>, global: bool) -> Vec<str>
+    needs { std.sys.Env } {
+    let palette = ctx.console.palette
+    let linked: Vec<LinkedSkill> = []
+    let copied: Vec<str> = []
+    // One result stands for each skill.
+    let chosen: Vec<TargetInstallResult> = []
+    for name in names {
+        let own: Vec<TargetInstallResult> = [r.clone() for r in installed if r.skill == name]
+        let at = own.find_index({ r => r.result.canonical_path is .Some(_) }) ?? 0
+        chosen.push(own[at].clone())
+    }
+    for i in group_by_plugin([as_plugins(r.plugin_name) for r in chosen]).order() {
+        let r = chosen[i].clone()
+        let own: Vec<TargetInstallResult> = [other.clone() for other in installed if other.skill == r.skill]
+        if r.result.mode == .Copy { copied.push(r.skill.clone()); continue }
+        let failed_agents: Vec<str> = [other.agent_name() for other in failed if other.skill == r.skill]
+        let path = r.result.canonical_path.clone() ?? ""
+        linked.push(LinkedSkill {
+            skill: r.skill.clone(),
+            plugin: r.plugin_name.clone(),
+            dir: if path == "" { "" } else { bskills.ui.display_path(dir_name(path), ctx.host.cwd) },
+            leaf: if path == "" { r.skill.clone() } else { base_name(path) },
+            details: result_lines(palette, own, agents, global, failed_agents),
+        })
+    }
+    let shared: Option<Vec<str>> = if copied.len() > 0 { .None } else { common_lines([entry.details.clone() for entry in linked]) }
+
+    let lines: Vec<str> = []
+    let dirs: Vec<str> = []
+    for entry in linked { if !dirs.contains(entry.dir) { dirs.push(entry.dir.clone()) } }
+    for dir in dirs {
+        if lines.len() > 0 { lines.push("") }
+        if dir != "" { lines.push(palette.dim(dir)) }
+        let width: u64 = 0
+        for entry in linked { if entry.dir == dir { width = std.num.max(width, entry.leaf.len()) } }
+        let is_first = true
+        for entry in linked {
+            if entry.dir != dir { continue }
+            if !is_first && shared is .None { lines.push("") }
+            is_first = false
+            let plugin = if entry.plugin is .Some(name) { bskills.ui.kebab_to_title(name) } else { "" }
+            lines.push("  ${palette.green("✓")} ${entry.leaf}${plugin_column(palette, entry.leaf, plugin, width)}")
+            if shared is .None { for line in entry.details { lines.push("  ${line}") } }
+        }
+    }
+    for name in copied {
+        if lines.len() > 0 { lines.push("") }
+        for line in ctx.copy_result_lines(name, [r.clone() for r in installed if r.skill == name]) { lines.push(line.clone()) }
+    }
+    if shared is .Some(common) {
+        lines.push("")
+        for line in trimmed_lines(common) { lines.push(line.clone()) }
+    }
+    lines
+}
+
+/// The last line of a successful install.
+pub fn Context.print_done(ctx: Context) needs { std.sys.Stdio } {
+    let palette = ctx.console.palette
+    ctx.console.outro("${palette.green("Done!")}${palette.dim(" Review skills before use; they run with full agent permissions.")}")
+}
+
+/// Says what happened to `.gitignore`, if anything.
+pub fn log_gitignore_update(console: bskills.ui.Console, update: bskills.utils.GitignoreUpdate, dry_run: bool = false) needs { std.sys.Stdio } {
+    let file = console.palette.cyan(".gitignore")
+    match update.status {
+        .Malformed => console.log_warn("Skipped updating ${file}: found ${bskills.utils.GITIGNORE_START_MARKER} without matching ${bskills.utils.GITIGNORE_END_MARKER}"),
+        .Unsafe => console.log_warn("Skipped updating ${file}: target is a symlink or not a regular file"),
+        .Skipped => {},
+        .Unchanged => {},
+        .Created => console.log_info("${if dry_run { "Would create" } else { "Created" }} ${file}${gitignore_counts(console.palette, update)}"),
+        .Updated => console.log_info("${if dry_run { "Would update" } else { "Updated" }} ${file}${gitignore_counts(console.palette, update)}"),
+    }
+}
+
+priv fn gitignore_counts(palette: bskills.ui.Palette, update: bskills.utils.GitignoreUpdate) -> str {
+    let parts: Vec<str> = []
+    if update.added.len() > 0 { parts.push("+${update.added.len()}") }
+    if update.removed.len() > 0 { parts.push("-${update.removed.len()}") }
+    if parts.len() == 0 { "" } else { " ${palette.dim("(${std.text.join(parts, ", ")})")}" }
+}
+
+/// Adds the folders that `installed` wrote to the project's `.gitignore`. A failure is a warning.
+pub fn Context.ignore_installed_skills(ctx: Context, installed: Vec<TargetInstallResult>) needs { std.sys.Fs, std.sys.Stdio } {
+    let written: Vec<str> = []
+    for r in installed {
+        if !r.result.success { continue }
+        if r.result.canonical_path is .Some(path) { written.push(path.clone()) }
+        if !r.result.skipped { written.push(r.result.path.clone()) }
+    }
+    let paths = bskills.utils.collect_installed_paths_for_gitignore(ctx.host.cwd, written)
+    if paths.len() == 0 { return }
+    try { log_gitignore_update(ctx.console, bskills.utils.add_paths_to_gitignore(ctx.host.cwd, paths)?) } catch {
+        std.sys.IoError { kind, path } => ctx.console.log_warn("Could not update .gitignore: ${io_diag(std.sys.IoError { kind, path }).why}"),
+    }
+}
