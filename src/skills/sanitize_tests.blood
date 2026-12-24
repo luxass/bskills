@@ -1,0 +1,85 @@
+namespace bskills.skills
+
+test "handles ESC immediately preceding ST" {
+    assert strip_terminal_escapes("\x1b]0;title\x1b\x1b\\after") == "after"
+    assert strip_terminal_escapes("\x1bPdata\x1b\x1b\\after") == "after"
+}
+
+test "strips other two-byte escapes" {
+    assert strip_terminal_escapes("\x1bM") == ""
+    assert strip_terminal_escapes("\x1bc") == ""
+}
+
+test "strips null bytes" {
+    assert strip_terminal_escapes("hello\0world") == "helloworld"
+}
+
+test "strips combined title change + clear + cursor move + colored text" {
+    assert strip_terminal_escapes("\x1b]0;pwned\x07\x1b[3J\x1b[2J\x1b[H\x1b[32mFake output\x1b[0m") == "Fake output"
+}
+
+test "handles repeated unterminated OSC/DCS/PM/APC/CSI openers in linear time" {
+    for opener in ["\x1b]", "\x1bP", "\x1b^", "\x1b_", "\x1b["] {
+        assert strip_terminal_escapes(opener.repeat(50_000)) == ""
+    }
+    assert strip_terminal_escapes("\x1b[${"0".repeat(50_000)}") == "0".repeat(50_000)
+    assert strip_terminal_escapes("safe-${"\x1b]\x1bP\x1b^\x1b_".repeat(15_000)}-tail") == "safe--tail"
+}
+
+test "strips C1 controls and keeps tabs, line feeds and other scripts" {
+    assert strip_terminal_escapes("a\u{85}b\u{9b}c\tд\n\u{a0}代\x7f\r") == "abc\tд\n\u{a0}代"
+}
+
+test "metadata becomes one trimmed line" {
+    assert sanitize_metadata("  one\r\n\n two\x1b[31m\n") == "one  two"
+}
+
+test "drops unattached combining marks in sanitizeName and falls back when nothing else remains" {
+    assert sanitize_name("\u{301}") == "unnamed-skill"
+    assert sanitize_name("\u{301}-\u{302}") == "unnamed-skill"
+    assert sanitize_name("\u{301}代码") == "代码"
+    assert sanitize_name("代码 \u{301}审查") == "代码-审查"
+}
+
+test "trims leading, trailing, and all-punctuation dots and hyphens while keeping internal ones" {
+    assert sanitize_name("my-skill") == "my-skill"
+    assert sanitize_name("..leading") == "leading"
+    assert sanitize_name("--leading") == "leading"
+    assert sanitize_name("trailing..") == "trailing"
+    assert sanitize_name("trailing--") == "trailing"
+    assert sanitize_name("..a.b..") == "a.b"
+    assert sanitize_name("-.-a_b-.-") == "a_b"
+    assert sanitize_name(" .-.a.-.b.-. ") == "a.-.b"
+    assert sanitize_name("...") == "unnamed-skill"
+    assert sanitize_name("---") == "unnamed-skill"
+    assert sanitize_name(".-.--.") == "unnamed-skill"
+    assert sanitize_name("") == "unnamed-skill"
+}
+
+test "handles 100k dot and alternating dot-hyphen runs in linear time" {
+    assert sanitize_name("a${".".repeat(100_000)}b") == "a${".".repeat(254)}"
+    assert sanitize_name("a${".-".repeat(50_000)}b") == "a${".-".repeat(127)}"
+    assert sanitize_name(".".repeat(100_000)) == "unnamed-skill"
+    assert sanitize_name(".-".repeat(50_000)) == "unnamed-skill"
+}
+
+test "cuts long names in other scripts between graphemes" {
+    assert sanitize_name("代".repeat(200)) == "代".repeat(85)
+    assert sanitize_name("क्षि".repeat(60)) == "क्षि".repeat(21)
+}
+
+test "names match upstream for every scalar" {
+    let first: Vec<u8> = []
+    let second: Vec<u8> = []
+    for cp in 0u32..0x110000 {
+        if std.text.Char.check(cp) is .Some(scalar) {
+            let c = ""
+            std.text.push_scalar(mut c, scalar)
+            first.push_bytes("${sanitize_name("é${c} ${c}Ω-${c}")}\n")
+            second.push_bytes("${sanitize_name("${c}-${c}代${c}")}\n")
+        }
+    }
+    // Upstream's sanitizeName on Node.js 26 gives these digests for the same loop.
+    assert std.text.to_hex(std.crypto.sha256(first).to_vec()) == "9410d8725c80aca1edfd2e575028c2ac525e6fa543ef9e4d7ce7413b222932bb"
+    assert std.text.to_hex(std.crypto.sha256(second).to_vec()) == "ee22a5de8306173b65b2b956877aa4a0fe9fa3501a2f3cc88d534262bb1c4ced"
+}
