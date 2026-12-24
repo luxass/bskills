@@ -1,0 +1,209 @@
+/// What a git remote URL says: its host, its GitHub repository, and the text of it that is safe to
+/// print. Holds the URL functions of upstream's `src/sources/git.ts`.
+namespace bskills.sources
+
+/// How many UTF-16 units of a submodule URL a warning shows.
+priv const MAX_SUBMODULE_WARNING_URL_LENGTH: u64 = 512
+
+/// A repository on GitHub or on the configured GitHub Enterprise host.
+@derive(Eq, Show)
+pub struct GitHubRemote {
+    pub host: str,
+    pub owner: str,
+    pub repo: str,
+}
+
+pub fn GitHubRemote.slug(remote: GitHubRemote) -> str { "${remote.owner}/${remote.repo}" }
+
+pub fn GitHubRemote.ssh_url(remote: GitHubRemote) -> str { "git@${remote.host}:${remote.owner}/${remote.repo}.git" }
+
+/// Whether `text` starts with `prefix` in any case.
+priv fn starts_with_ignore_case(text: str, prefix: str) -> bool {
+    text.len >= prefix.len && text.is_char_boundary(prefix.len) && std.text.lower(text[0..prefix.len].clone()) == prefix
+}
+
+priv fn has_control_byte(text: str) -> bool {
+    std.text.find_byte_from(text, 0, { b => b < 0x20 || b == 0x7f }) is .Some(_)
+}
+
+/// Whether `text` holds whitespace, a control character or a backslash. A URL parser drops or
+/// rewrites those while git keeps them, so the two could read different hosts.
+priv fn has_ambiguous_url_char(text: str) -> bool {
+    for c in text.chars() {
+        if c <= 0x20 || c == 0x5c || c == 0x7f || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) { return true }
+        if c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000 || c == 0xfeff { return true }
+    }
+    false
+}
+
+/// `owner` cannot start with `-`, and `repo` cannot be `.` or `..`.
+priv fn github_remote(host: str, owner: str, repo: str) -> Option<GitHubRemote> {
+    if owner.starts_with("-") || !is_github_full_name("$owner/$repo") { return .None }
+    .Some(GitHubRemote { host: host.clone(), owner: owner.clone(), repo: repo.clone() })
+}
+
+/// The GitHub repository that an HTTPS or `git@host:owner/repo` URL names.
+pub fn parse_github_repo_url(url: str) -> Option<GitHubRemote> needs { std.sys.Env } {
+    if starts_with_ignore_case(url, "git@") {
+        let colon: u64 = find_any(url, 4, ":")
+        let host: str = url[4..colon].clone()
+        if colon < url.len && is_github_host(host) {
+            let slash: u64 = find_any(url, colon + 1, "/")
+            if slash == url.len { return .None }
+            let repo: str = url[slash + 1..url.len].clone()
+            if repo.len > 4 && std.text.lower(repo).ends_with(".git") { repo = repo[0..repo.len - 4].clone() }
+            return github_remote(host, url[colon + 1..slash].clone(), repo)
+        }
+    }
+    let .Ok(parsed) = (try std.url.parse(url)) else { return .None }
+    let host: str = url_authority(parsed)
+    if !is_github_host(host) || !parsed.path.starts_with("/") { return .None }
+    let path: str = parsed.path[1..parsed.path.len].clone()
+    if path.ends_with("/") { path = path[0..path.len - 1].clone() }
+    let slash: u64 = find_any(path, 0, "/")
+    if slash == path.len { return .None }
+    let owner: str = path[0..slash].clone()
+    let repo: str = repo_name(path[slash + 1..path.len].clone())
+    github_remote(host, owner, repo)
+}
+
+pub fn is_github_https_clone_url(url: str) -> bool needs { std.sys.Env } {
+    match (try std.url.parse(url)) {
+        .Ok(parsed) => parsed.scheme == "https" && is_github_host(url_authority(parsed)),
+        .Err(_) => false,
+    }
+}
+
+priv fn is_remote_helper_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '+' || b == '-'
+}
+
+/// Where git's `helper::` prefix that starts at `from` ends, or `from` when there is none.
+priv fn remote_helper_end(url: str, from: u64) -> u64 {
+    let end: u64 = std.text.skip_bytes(url, from, { b => is_remote_helper_byte(b) })
+    if end > from && std.text.matches_at(url, end, "::") { end + 2 } else { from }
+}
+
+/// Whether the rest of `url` from `from` is a path: `/x`, `.`, `..`, `./x`, `../x` or `C:\x`.
+priv fn is_path_remote(url: str, from: u64) -> bool {
+    if from >= url.len { return false }
+    let first: u8 = url.byte(from)
+    if first == '/' { return true }
+    if first == '.' {
+        let end: u64 = if from + 1 < url.len && url.byte(from + 1) == '.' { from + 2 } else { from + 1 }
+        return end == url.len || url.byte(end) == '/' || url.byte(end) == '\\'
+    }
+    url.len - from >= 3 && std.text.is_ascii_alpha(first) && url.byte(from + 1) == ':'
+        && (url.byte(from + 2) == '/' || url.byte(from + 2) == '\\')
+}
+
+/// Where `needle` last occurs in `text` from `from` up to `to`.
+priv fn last_byte_between(text: str, needle: u8, from: u64, to: u64) -> Option<u64> {
+    let i: u64 = to
+    while i > from {
+        i -= 1
+        if text.byte(i) == needle { return .Some(i) }
+    }
+    .None
+}
+
+/// Where the credentials in `url` start and end, the `@` included. It works on URLs that a URL
+/// parser refuses, in linear time.
+priv fn userinfo_span(url: str) -> Option<(u64, u64)> {
+    let start: u64 = 0
+    loop {
+        let next: u64 = remote_helper_end(url, start)
+        if next == start { break }
+        start = next
+    }
+    let scheme_end: u64 = std.text.find_from(url, "://", start) ?? start
+    if scheme_end > start && find_any(url, start, "/?#:@") >= scheme_end {
+        let authority: u64 = scheme_end + 3
+        let .Some(at) = last_byte_between(url, '@', authority, find_any(url, authority, "/?#")) else { return .None }
+        return .Some((authority, at + 1))
+    }
+    if is_path_remote(url, start) { return .None }
+    let .Some(colon) = last_byte_between(url, ':', start, find_any(url, start, "/")) else { return .None }
+    let .Some(at) = last_byte_between(url, '@', start, colon) else { return .None }
+    .Some((start, at + 1))
+}
+
+/// `url` without `user:password@`.
+priv fn without_userinfo(url: str) -> str {
+    match userinfo_span(url) {
+        .Some((from, to)) => "${url[0..from]}${url[to..url.len]}",
+        .None => url.clone(),
+    }
+}
+
+/// How many bytes of `text` fit in `max` UTF-16 units.
+priv fn utf16_prefix_len(text: str, max: u64) -> u64 {
+    let units: u64 = 0
+    let bytes: u64 = 0
+    for c in text.chars() {
+        units += if c >= 0x10000 { 2 } else { 1 }
+        if units > max { return bytes }
+        bytes += if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+    }
+    bytes
+}
+
+/// An untrusted remote URL as one short printable line without credentials.
+pub fn format_submodule_warning_url(url: str) -> str {
+    let redacted: str = without_userinfo(url)
+    let end: u64 = utf16_prefix_len(redacted, MAX_SUBMODULE_WARNING_URL_LENGTH)
+    // Dropping escape sequences can uncover credentials that were not recognized before.
+    let printable: str = without_userinfo(bskills.skills.sanitize_metadata(redacted[0..end]))
+    if end < redacted.len { "$printable..." } else { printable }
+}
+
+/// The lowercase host of a git remote URL without its port. It is `""` for a local path, and `None`
+/// when git could read another host than this function does.
+pub fn git_remote_host(url: str) -> Option<str> {
+    if std.text.trim(url) == "" { return .None }
+    let scheme_end: u64 = std.text.skip_bytes(url, 0, { b => std.text.is_ascii_alnum(b) || b == '+' || b == '.' || b == '-' })
+    if std.text.is_ascii_alpha(url.byte(0)) && std.text.matches_at(url, scheme_end, "://") {
+        if has_ambiguous_url_char(url) { return .None }
+        let .Ok(parsed) = (try std.url.parse(url)) else { return .None }
+        if parsed.scheme == "file" { return if parsed.host == "" { .Some("") } else { .None } }
+        return non_empty(without_trailing_dot(std.text.lower(parsed.host)))
+    }
+    if is_path_remote(url, 0) { return .Some("") }
+    // A remote helper hides the host that it talks to.
+    if remote_helper_end(url, 0) > 0 { return .None }
+    let at: u64 = find_any(url, 0, "@/")
+    let host_start: u64 = 0
+    let host_end: Option<u64> = .None
+    if at > 0 && at < url.len && url.byte(at) == '@' {
+        host_start = at + 1
+        host_end = scp_host_end(url, host_start)
+    }
+    if host_end is .None {
+        host_start = 0
+        host_end = scp_host_end(url, 0)
+    }
+    let .Some(end) = host_end else { return .Some("") }
+    let host: str = url[host_start..end].clone()
+    if url.starts_with("-") || has_ambiguous_url_char(url[0..end]) || host.contains("@") || has_control_byte(url) { return .None }
+    if host.starts_with("[") {
+        return match (try std.url.parse("http://$host")) {
+            .Ok(parsed) => .Some(parsed.host.clone()),
+            .Err(_) => .None,
+        }
+    }
+    .Some(without_trailing_dot(std.text.lower(host)))
+}
+
+/// Where the host at `from` ends when `:` follows it, as in `host:path` or `[::1]:path`.
+priv fn scp_host_end(url: str, from: u64) -> Option<u64> {
+    if from < url.len && url.byte(from) == '[' {
+        let close: u64 = find_any(url, from + 1, "]/")
+        if close > from + 1 && std.text.matches_at(url, close, "]:") { return .Some(close + 1) }
+    }
+    let end: u64 = find_any(url, from, ":/")
+    if end > from && end < url.len && url.byte(end) == ':' { .Some(end) } else { .None }
+}
+
+pub fn is_same_host_submodule_url(submodule_url: str, repo_host: Option<str>) -> bool {
+    repo_host is .Some(_) && git_remote_host(submodule_url) == repo_host
+}

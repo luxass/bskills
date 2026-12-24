@@ -1,0 +1,230 @@
+/// Runs git, with the environment and config that keep an untrusted repository from choosing
+/// programs or transports. Holds the process part of upstream's `src/sources/git.ts`.
+namespace bskills.sources
+
+priv const DEFAULT_CLONE_TIMEOUT_MS: u64 = 300_000
+/// The largest whole number that JavaScript holds exactly. A larger timeout setting is ignored.
+priv const MAX_CLONE_TIMEOUT_MS: u64 = 9_007_199_254_740_991
+/// A year. A longer timeout would not fit in nanoseconds.
+priv const LONGEST_WAIT_MS: u64 = 31_536_000_000
+
+priv const NETWORK_GIT_PROTOCOLS: str = "https:http:ssh:git"
+/// `file` serves local sources and `url.*.insteadOf` mirrors. It must not reach `.gitmodules`,
+/// unless the caller opted in, nor `gh`.
+priv const TOP_LEVEL_GIT_PROTOCOLS: str = "https:http:ssh:git:file"
+
+/// A program that could not run, ran out of time or reported a failure.
+@derive(Eq, Show)
+priv struct GitFailure {
+    priv message: str,
+    priv timed_out: bool = false,
+}
+
+/// The variables for one git child, and whether it gets the config that disarms repository programs.
+priv struct GitClient {
+    priv env: Map<str, str>,
+    priv config: Vec<str>,
+}
+
+/// How long one git command may take, from `SKILLS_CLONE_TIMEOUT_MS`.
+priv fn clone_timeout_ms() -> u64 needs { std.sys.Env } {
+    let raw: str = std.sys.Env.var("SKILLS_CLONE_TIMEOUT_MS") ?? ""
+    if raw == "" || digits_end(raw, 0) != raw.len { return DEFAULT_CLONE_TIMEOUT_MS }
+    let ms: u64 = std.text.parse_u64(raw) ?? 0
+    if ms == 0 || ms > MAX_CLONE_TIMEOUT_MS { DEFAULT_CLONE_TIMEOUT_MS } else { ms }
+}
+
+/// The `-c` arguments of every git command that touches a clone.
+priv fn safe_git_config() -> Vec<str> {
+    let args: Vec<str> = []
+    for entry in [
+        // Without git-lfs its filters would fail the checkout.
+        "filter.lfs.required=false", "filter.lfs.smudge=", "filter.lfs.clean=", "filter.lfs.process=",
+        "core.longpaths=true", "submodule.recurse=false",
+    ] {
+        args.push("-c")
+        args.push(entry.clone())
+    }
+    for entry in no_repo_executables() {
+        args.push("-c")
+        args.push(entry.clone())
+    }
+    args
+}
+
+priv fn env_with(env: Map<str, str>, pairs: [(str, str)]) -> Map<str, str> {
+    let out: Map<str, str> = env.clone()
+    for (name, value) in pairs { out.insert(name.clone(), value.clone()) }
+    out
+}
+
+/// Runs `program` and returns what it printed. A child gets no input, so it cannot ask for any.
+priv fn run_program(program: str, args: Vec<str>, env: Map<str, str>, timeout_ms: u64) -> std.sys.Output needs { std.sys.Process } fails { GitFailure } {
+    let cmd: std.sys.Command = std.sys.command(program)
+    cmd.args = args.clone()
+    let entries: Vec<str> = []
+    for name in env.keys() { entries.push("$name=${env.lookup(name) ?? ""}") }
+    cmd.env = .Some(entries)
+    std.sys.timeout(mut cmd, (if timeout_ms > LONGEST_WAIT_MS { LONGEST_WAIT_MS } else { timeout_ms }) * 1_000_000)
+    let output: std.sys.Output = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind, .. } => fail match kind {
+            .TimedOut => GitFailure { message: "$program timed out", timed_out: true },
+            .NotFound => GitFailure { message: "spawn $program ENOENT" },
+            _ => GitFailure { message: "could not run $program: $kind" },
+        },
+    }
+    if output.status != (std.sys.Exit.Code { code: 0 }) {
+        let printed: str = std.text.trim(output.stderr)
+        if printed == "" { printed = std.text.trim(output.stdout) }
+        fail GitFailure { message: if printed == "" { "$program failed" } else { printed } }
+    }
+    output
+}
+
+/// A client for commands that may reach the network over the transports in `protocols`.
+priv fn git_client(protocols: str, extra_env: [(str, str)]) -> GitClient needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let env: Map<str, str> = env_with(git_env_for_other_repo(), [
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("GIT_ALLOW_PROTOCOL", protocols.clone()),
+        // With git-lfs installed, a checkout would download large files.
+        ("GIT_LFS_SKIP_SMUDGE", "1"),
+        // Failures are told apart by their English text.
+        ("LC_ALL", "C"),
+    ])
+    GitClient { env: env_with(env, extra_env), config: safe_git_config() }
+}
+
+/// A client that only reads the objects of a clone.
+priv fn git_reader() -> GitClient needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    GitClient {
+        env: env_with(git_env_for_other_repo(), [("GIT_OPTIONAL_LOCKS", "0"), ("GIT_TERMINAL_PROMPT", "0")]),
+        config: [],
+    }
+}
+
+/// Runs git in `dir`, or in the current folder when `dir` is empty, and returns its stdout.
+priv fn run_git(client: GitClient, dir: str, args: Vec<str>) -> str needs { std.sys.Env, std.sys.Process } fails { GitFailure } {
+    let all: Vec<str> = client.config.clone()
+    if dir != "" {
+        all.push("-C")
+        all.push(dir.clone())
+    }
+    for arg in args { all.push(arg.clone()) }
+    run_program("git", all, client.env, clone_timeout_ms())?.stdout
+}
+
+/// An authorization header for one origin, passed to git through its environment.
+priv struct TokenAuth {
+    priv token: str,
+    priv encoded: str,
+    priv env: Vec<(str, str)>,
+}
+
+priv fn trimmed_var(name: str) -> str needs { std.sys.Env } { std.text.trim(std.sys.Env.var(name) ?? "").clone() }
+
+/// The only origin that may get a GitLab token, or `None` when `CI_SERVER_URL` is not a plain HTTPS
+/// URL.
+priv fn gitlab_origin() -> Option<str> needs { std.sys.Env } {
+    let raw: str = trimmed_var("CI_SERVER_URL")
+    if raw == "" { return .Some("https://gitlab.com") }
+    if has_ambiguous_url_char(raw) { return .None }
+    let .Ok(parsed) = (try std.url.parse(raw)) else { return .None }
+    if parsed.scheme != "https" || parsed.userinfo != "" || (parsed.query ?? "") != "" || (parsed.fragment ?? "") != "" { return .None }
+    .Some(url_base(parsed, false))
+}
+
+priv fn is_extra_header_for_origin(key: str, origin: str) -> bool {
+    let lower: str = std.text.lower(key)
+    lower == "http.extraheader" || lower == "http.$origin/.extraheader" || lower == "http.$origin.extraheader"
+}
+
+/// The number of `GIT_CONFIG_KEY_n` entries that the caller set, or `None` when the count is not a
+/// number.
+priv fn caller_config_count() -> Option<u64> needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var("GIT_CONFIG_COUNT") else { return .Some(0) }
+    if raw == "" || digits_end(raw, 0) != raw.len { return .None }
+    let count: u64 = std.text.parse_u64(raw) ?? MAX_CLONE_TIMEOUT_MS
+    if count < MAX_CLONE_TIMEOUT_MS { .Some(count) } else { .None }
+}
+
+/// The caller's git config entries from the environment, `GIT_CONFIG_COUNT` first.
+priv fn caller_git_config(count: u64) -> Vec<GitConfigParameter> needs { std.sys.Env } {
+    let entries: Vec<GitConfigParameter> = []
+    for i in 0..(if count < 1000 { count } else { 1000 }) {
+        if std.sys.Env.var("GIT_CONFIG_KEY_$i") is .Some(key) {
+            entries.push(GitConfigParameter { key, value: std.sys.Env.var("GIT_CONFIG_VALUE_$i") })
+        }
+    }
+    if parse_git_config_parameters(std.sys.Env.var("GIT_CONFIG_PARAMETERS") ?? "") is .Some(parameters) {
+        for entry in parameters { entries.push(entry.clone()) }
+    }
+    entries
+}
+
+/// The caller's token for `url`, when it is an HTTPS URL on GitHub or GitLab without credentials.
+/// The token goes only to that origin, and never into the URL that git stores.
+priv fn resolve_token_auth(url: str) -> Option<TokenAuth> needs { std.sys.Env } {
+    if has_ambiguous_url_char(url) { return .None }
+    let .Ok(parsed) = (try std.url.parse(url)) else { return .None }
+    if parsed.scheme != "https" || parsed.userinfo != "" { return .None }
+
+    let origin: str = url_base(parsed, false)
+    let username: str = "x-access-token"
+    let token: str = ""
+    if origin == "https://${std.text.lower(github_host())}" {
+        token = trimmed_var("GITHUB_TOKEN")
+        if token == "" { token = trimmed_var("GH_TOKEN") }
+    } else {
+        if gitlab_origin() != .Some(origin.clone()) { return .None }
+        username = "oauth2"
+        token = trimmed_var("GITLAB_TOKEN")
+        if token == "" {
+            username = "gitlab-ci-token"
+            token = trimmed_var("CI_JOB_TOKEN")
+        }
+    }
+    if token == "" { return .None }
+
+    let .Some(count) = caller_config_count() else { return .None }
+    for entry in caller_git_config(count) {
+        if is_extra_header_for_origin(entry.key, origin) { return .None }
+    }
+    let encoded: str = std.enc.base64_str("$username:$token", .Standard)
+    .Some(TokenAuth {
+        token,
+        encoded: encoded.clone(),
+        env: [
+            ("GIT_CONFIG_COUNT", "${count + 1}"),
+            ("GIT_CONFIG_KEY_$count", "http.$origin/.extraheader"),
+            ("GIT_CONFIG_VALUE_$count", "AUTHORIZATION: basic $encoded"),
+        ],
+    })
+}
+
+priv fn token_env(auth: Option<TokenAuth>) -> Vec<(str, str)> {
+    match auth {
+        .Some(found) => found.env.clone(),
+        .None => [],
+    }
+}
+
+/// `text` from git without terminal escapes, the token, or the credentials in `url`.
+priv fn redact_git_output(text: str, url: str, auth: Option<TokenAuth>) -> str {
+    let out: str = bskills.skills.strip_terminal_escapes(text)
+    if auth is .Some(found) {
+        out = std.text.replace(std.text.replace(out, found.encoded, "[REDACTED]"), found.token, "[REDACTED]")
+    }
+    if userinfo_span(url) is .Some((from, to)) {
+        // `git@` is how every SSH remote starts, and no secret.
+        if to - from > 1 && url[from..to] != "git@" { out = std.text.replace(out, url[from..to], "") }
+    }
+    out
+}
+
+/// Whether the caller set `protocol.file.allow=always`, which lets submodules use local repositories.
+priv fn has_file_protocol_opt_in() -> bool needs { std.sys.Env } {
+    for entry in caller_git_config(leading_count(std.sys.Env.var("GIT_CONFIG_COUNT") ?? "")) {
+        if std.text.lower(entry.key) == "protocol.file.allow" && std.text.lower(entry.value ?? "") == "always" { return true }
+    }
+    false
+}
