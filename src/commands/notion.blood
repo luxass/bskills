@@ -401,7 +401,7 @@ pub fn Context.prepare_notion_packs(mut ctx: Context, request: NotionPackRequest
         spinner.stop(palette.red("Failed to load Notion packs"))
         fail bskills.core.Diag { code, why, fix }
     } }
-    spinner.stop("Found ${palette.green("${packs.len()}")} Notion ${bskills.ui.pluralize(packs.len(), "pack")}${workspace_suffix(palette, fetch_notion_workspace_name())}")
+    spinner.stop("Found ${palette.green("${packs.len()}")} Notion ${bskills.ui.noun_for(packs.len(), "pack")}${workspace_suffix(palette, fetch_notion_workspace_name())}")
     if packs.len() == 0 { fail bskills.core.diag("SKILLS_NOTION_NO_PACKS", "Notion returned no packs for the authenticated workspace") }
 
     let sorted = packs.clone()
@@ -422,7 +422,7 @@ pub fn Context.prepare_notion_packs(mut ctx: Context, request: NotionPackRequest
         return .None
     }
     let names: Vec<str> = [palette.cyan(pack.name) for pack in chosen]
-    ctx.console.note(std.text.join(names, "\n"), "Selected ${chosen.len()} Notion ${bskills.ui.pluralize(chosen.len(), "pack")}")
+    ctx.console.note(std.text.join(names, "\n"), "Selected ${chosen.len()} Notion ${bskills.ui.noun_for(chosen.len(), "pack")}")
 
     let staging = bskills.sources.make_temp_dir("skills-notion-")?
     spinner.start("Preparing selected Notion packs…")
@@ -431,6 +431,6 @@ pub fn Context.prepare_notion_packs(mut ctx: Context, request: NotionPackRequest
         remove_notion_dir(staging)
         fail bskills.core.Diag { code, why, fix }
     } }
-    spinner.stop("Prepared ${palette.green("${chosen.len()}")} Notion ${bskills.ui.pluralize(chosen.len(), "pack")} with ${palette.green("${prepared.skill_count}")} ${bskills.ui.pluralize(prepared.skill_count, "skill")}")
+    spinner.stop("Prepared ${palette.green("${chosen.len()}")} Notion ${bskills.ui.noun_for(chosen.len(), "pack")} with ${palette.green("${prepared.skill_count}")} ${bskills.ui.noun_for(prepared.skill_count, "skill")}")
     .Some(prepared)
 }

@@ -1,0 +1,179 @@
+/// The questions of `add`, and the choice of the agents.
+namespace bskills.commands
+
+priv const DOWN: str = "\x1b[B"
+
+/// Types `keys` at a terminal, for the prompts that come next.
+priv fn type_keys(keys: str) needs { std.sys.Stdio.CaptureControl } {
+    std.sys.Stdio.Capture.set_tty(true)
+    std.sys.Stdio.Capture.feed_text(keys)
+}
+
+/// Writes the global lock with `extra` as its last members.
+priv fn write_lock_members(extra: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_file("/home/u/.agents/.skill-lock.json", "{\"version\":3,\"skills\":{},${extra}}")?
+}
+
+/// Where `text` first shows.
+priv fn position(shown: str, text: str) -> u64 fails { std.NotFound } { std.text.find(shown, text) ?? fail std.NotFound {} }
+
+test "should use default agents if all history agents are invalid" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        write_lock_members("\"lastSelectedAgents\":[\"invalid-agent\"]")?
+        type_keys("\r")
+        let ctx = new_context([], "/project", "1.0.0")?
+        assert ctx.prompt_for_agents("Select agents", ["opencode", "cursor", "claude-code", "grok"]) == .Some(["claude-code", "opencode", "grok"])
+    }
+}
+
+test "offers Antigravity as a selectable agent in global mode" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        type_keys("antigravity \r")
+        let ctx = new_context([], "/project", "1.0.0")?
+        let chosen = ctx.select_agents_interactive(true, []) ?? fail std.NotFound {}
+        assert chosen.contains("antigravity")
+        assert chosen.contains("codex")
+        let shown = std.sys.Stdio.Capture.stdout_text()?
+        let shown_plain = bskills.skills.strip_terminal_escapes(shown)
+        assert shown_plain.contains("Antigravity     /home/u/.gemini/config/skills")
+        assert !shown.contains("Antigravity CLI ")
+        assert shown.contains("Universal (.agents/skills)")
+    }
+}
+
+test "keeps prior history over detected agents even when history has only universal agents" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        write_lock_members("\"lastSelectedAgents\":[\"cursor\"]")?
+        type_keys("\r")
+        let ctx = new_context([], "/project", "1.0.0")?
+        let chosen = ctx.select_agents_interactive(true, ["claude-code"]) ?? fail std.NotFound {}
+        assert !chosen.contains("claude-code")
+    }
+}
+
+test "sorts detected non-universal agents to the top of the selectable list" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        type_keys("\r")
+        let ctx = new_context([], "/project", "1.0.0")?
+        let chosen = ctx.select_agents_interactive(false, ["continue", "trae"]) ?? fail std.NotFound {}
+        assert chosen.contains("continue")
+        assert chosen.contains("trae")
+        let shown = std.sys.Stdio.Capture.stdout_text()?
+        for other in ["Claude Code", "AiderDesk"] {
+            for detected in ["Continue", "Trae"] { assert position(shown, detected)? < position(shown, other)? }
+        }
+    }
+}
+
+test "preselects the remembered scope and persists the newly chosen scope" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        write_lock_members("\"lastSelectedScope\":\"global\"")?
+        type_keys("\r")
+        let ctx = new_context([], "/project", "1.0.0")?
+        assert ctx.prompt_for_install_scope()?
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Installation scope")
+        assert bskills.lock.last_selected_scope()? == .Some("global")
+        type_keys("\x1b[A\r")
+        assert !ctx.prompt_for_install_scope()?
+        assert bskills.lock.last_selected_scope()? == .Some("project")
+    }
+}
+
+test "omits initialValue when nothing is remembered and skips saving on cancel" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        // Without a remembered scope the first choice, Project, is active.
+        type_keys("\r")
+        let ctx = new_context([], "/project", "1.0.0")?
+        assert !ctx.prompt_for_install_scope()?
+        type_keys("${DOWN}\r")
+        assert ctx.prompt_for_install_scope()?
+        type_keys("\x03")
+        assert (try ctx.prompt_for_install_scope()) is .Err(_)
+        assert bskills.lock.last_selected_scope()? == .Some("global")
+    }
+}
+
+/// A repository with skills in two plugins, one of them in both.
+priv fn make_plugin_repo() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/project")?
+    for name in ["docx", "xlsx", "standalone"] { add_test_skill("/repo/skills", name)? }
+    write_file("/repo/.claude-plugin/marketplace.json", r#"{"plugins":[{"name":"document-skills","source":"./","skills":["./skills/xlsx","./skills/docx"]},{"name":"office-tools","source":"./","skills":["./skills/xlsx"]}]}"#)?
+}
+
+test "shows the skill under every group in the prompt, installs it once, and summarizes it once" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        make_plugin_repo()?
+        type_keys("${DOWN}${DOWN}${DOWN} \r\r")
+        let r = run_cli(["add", "/repo", "-a", "codex", "-p", "--copy"])?
+        assert r.status == 0
+        let prompt = r.out[0..position(r.out, "Installation Summary")?].clone()
+        // The group names, and each skill below its groups.
+        for name in ["Document Skills", "Office Tools", "Other", "docx", "xlsx", "standalone"] { assert prompt.contains(name) }
+        assert position(prompt, "Document Skills")? < position(prompt, "docx")?
+        assert position(prompt, "docx")? < position(prompt, "Office Tools")?
+        assert position(prompt, "Office Tools")? < position(prompt, "Other")?
+        assert has_file("/project/.agents/skills/xlsx/SKILL.md")
+        assert !has_file("/project/.agents/skills/docx")
+        assert locked_names()? == ["xlsx"]
+        let summary = r.out[position(r.out, "Installation Summary")?..r.out.len].clone()
+        assert summary.contains("Document Skills")
+        assert !summary.contains("Office Tools")
+    }
+}
+
+test "lists the skill under every group with --list" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        make_plugin_repo()?
+        let r = run_cli(["add", "/repo", "--list"])?
+        assert r.status == 0
+        let known: Vec<str> = ["Available Skills", "Document Skills", "docx", "xlsx", "Office Tools", "General", "standalone"]
+        let lines: Vec<str> = [line.replace("│", "").replace("◇", "").trim().clone() for line in std.text.split(r.out, "\n")]
+        assert [line.clone() for line in lines if known.contains(line)] == ["Available Skills", "Document Skills", "docx", "xlsx", "Office Tools", "xlsx", "General", "standalone"]
+    }
+}
+
+/// A well-known site with the skill `name`, whose text is `text`.
+priv fn skill_site(name: str, text: str) -> Vec<(str, str)> {
+    [
+        ("https://registry.example.com/.well-known/agent-skills/index.json", "{\"skills\":[{\"name\":\"${name}\",\"description\":\"Test\",\"files\":[\"SKILL.md\"]}]}"),
+        ("https://registry.example.com/.well-known/agent-skills/${name}/SKILL.md", text.clone()),
+    ]
+}
+
+test "reports final Well-Known targets after choosing Global with $selection" {
+    let text = skill_text("global-scope-skill")
+    for wildcard in [false, true] {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(skill_site("global-scope-skill", text))?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+            for dir in ["/project", "/project/.promptscript"] { std.sys.Fs.make_dir_all(dir)? }
+            type_keys("${DOWN}\r\r")
+            let args: Vec<str> = ["add", "https://registry.example.com", "--copy"]
+            if wildcard { for arg in ["-a", "*"] { args.push(arg.clone()) } }
+            let r = run_cli(args)?
+            assert r.out.contains("Installation scope")
+            let lines: Vec<str> = [line.clone() for line in std.text.split(r.out, "\n") if line.contains("Installing to")]
+            assert lines.len() == 1
+            assert !lines[0].contains("PromptScript")
+            let global_agents: Vec<str> = [id.clone() for id in bskills.agents.get_agent_ids() if supports_global(id)]
+            assert lines[0].contains(if wildcard { "Installing to all ${global_agents.len()} agents" } else { "Codex" })
+            let skipped: Vec<str> = [line.clone() for line in std.text.split(r.out, "\n") if line.ends_with(": no global skills directory")]
+            assert skipped.len() == 1
+            assert skipped[0].contains("PromptScript")
+            assert std.sys.Fs.read_text("/home/u/.agents/skills/global-scope-skill/SKILL.md")? == text
+        }
+    }
+}
+
+test "offers only globally supported agents when none are detected" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        make_skills(["sample"])?
+        type_keys("promptscript\x03")
+        let r = run_cli(["add", "/source", "-g", "--copy"])?
+        assert r.out.contains("No matches found")
+        assert !has_file("/home/u/.agents/skills/sample")
+    }
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        make_skills(["sample"])?
+        type_keys("codex\r\r")
+        assert run_cli(["add", "/source", "-g", "--copy"])?.out.contains("Codex")
+    }
+}

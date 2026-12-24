@@ -1,0 +1,227 @@
+/// `add` with the snapshots of GitHub repositories, and with a clone when a snapshot does not do.
+namespace bskills.commands
+
+priv const SNAPSHOTS: str = "https://skills.sh/api/download/"
+priv const COLLECTION: str = "vercel-labs/snapshot-test"
+
+priv fn blob_sha(contents: str) -> str {
+    let hasher = std.crypto.Sha1.new()
+    hasher.update("blob ${contents.len}\0")
+    hasher.update(contents)
+    std.text.to_hex(hasher.finish().to_vec())
+}
+
+priv fn json_quote(text: str) -> str { std.json.encode(std.json.Value.Str { value: text.clone() }) }
+
+/// One skill of a repository: its folder, its `SKILL.md`, and the text of `reference.md`.
+priv struct SnapshotSkill {
+    priv folder: str,
+    priv text: str,
+    priv reference: str,
+}
+
+priv fn snapshot_skill(folder: str, name: str, internal: bool = false) -> SnapshotSkill {
+    SnapshotSkill {
+        folder: folder.clone(),
+        text: "---\nname: ${name}\ndescription: Snapshot fixture\n${if internal { "metadata:\n  internal: true\n" } else { "" }}---\n# Current\n",
+        reference: "# Snapshot reference for ${folder}\n",
+    }
+}
+
+/// GitHub and skills.sh for the repository `repo` with `skills`. The URLs in `but` answer with the
+/// given text, and with 404 when that is empty.
+priv fn snapshot_web(repo: str, skills: Vec<SnapshotSkill>, but: Vec<(str, str)>) -> Vec<(str, str)> {
+    let entries: Vec<str> = []
+    let routes: Vec<(str, str)> = []
+    for skill in skills {
+        for (name, text) in [("SKILL.md", skill.text.clone()), ("reference.md", skill.reference.clone())] {
+            entries.push("{\"path\":\"skills/${skill.folder}/${name}\",\"type\":\"blob\",\"sha\":\"${blob_sha(text)}\"}")
+        }
+        routes.push(("https://raw.githubusercontent.com/${repo}/HEAD/skills/${skill.folder}/SKILL.md", skill.text.clone()))
+        routes.push(("${SNAPSHOTS}${repo}/${skill.folder}", "{\"hash\":\"snapshot-content-hash\",\"files\":[{\"path\":\"SKILL.md\",\"contents\":${json_quote(skill.text)}},{\"path\":\"reference.md\",\"contents\":${json_quote(skill.reference)}}]}"))
+    }
+    let sha = "a".repeat(40)
+    routes.push(("https://api.github.com/repos/${repo}/git/trees/HEAD", "{\"sha\":\"${sha}\",\"tree\":[${std.text.join(entries, ",")}]}"))
+    routes.push(("https://api.github.com/repos/${repo}", "{\"private\":false,\"full_name\":\"${repo}\"}"))
+    let kept: Vec<(str, str)> = [(route.0.clone(), route.1.clone()) for route in routes if !(but.any({ other => other.0 == route.0 }))]
+    for (url, text) in but { if text != "" { kept.push((url.clone(), text.clone())) } }
+    kept
+}
+
+/// The repository with five skills. One has a name that is also a pattern.
+priv fn collection(but: Vec<(str, str)>) -> Vec<(str, str)> {
+    snapshot_web(COLLECTION, [snapshot_skill("alpha", "alpha"), snapshot_skill("beta", "beta"), snapshot_skill("gamma", "gamma"), snapshot_skill("corea", "corea"), snapshot_skill("coreapi", "'core[api]'")], but)
+}
+
+/// What a clone of the repository holds.
+priv fn cloned(names: Vec<str>) -> Vec<(str, str)> {
+    let files: Vec<(str, str)> = []
+    for name in names {
+        files.push(("snapshot-test/skills/${name}/SKILL.md", snapshot_skill(name, "'${name}'").text))
+        files.push(("snapshot-test/skills/${name}/reference.md", "# Clone reference\n"))
+    }
+    files
+}
+
+/// The snapshots that were asked for, sorted.
+priv fn downloaded() -> Vec<str> needs { http.ClientStubCtrl } {
+    let names: Vec<str> = [std.path.file_name(url) ?? "" for url in urls_from(SNAPSHOTS)]
+    names.sort()
+    names
+}
+
+test "downloads the selected snapshots for $source --skill $skill --exclude $exclude" {
+    let cases: Vec<(Vec<str>, Vec<str>)> = [
+        (["${COLLECTION}@alpha", "--exclude", "beta"], ["alpha"]),
+        ([COLLECTION, "--skill", "alpha", "--exclude", "beta"], ["alpha"]),
+        (["${COLLECTION}@a*", "--exclude", "beta"], ["alpha"]),
+        (["${COLLECTION}@corea", "--exclude", "core[api]"], ["corea"]),
+        ([COLLECTION, "--exclude", "{beta,core*}"], ["alpha", "gamma"]),
+    ]
+    for (args, installed) in cases {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone([]), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(collection([("${SNAPSHOTS}${COLLECTION}/beta", "")]))?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        for dir in ["/project", "/tmp"] { std.sys.Fs.make_dir_all(dir)? }
+            let all: Vec<str> = ["add"]
+            for arg in args { all.push(arg.clone()) }
+            for arg in ["-y", "-a", "universal", "--copy"] { all.push(arg.clone()) }
+            assert run_cli(all)?.status == 0
+            assert downloaded() == installed
+            for name in installed { assert std.sys.Fs.read_text("/project/.agents/skills/${name}/reference.md")? == "# Snapshot reference for ${name}\n" }
+        }
+    }
+}
+
+test "uses the clone when %s metadata could change a literal exclusion into a glob" {
+    let raw = "https://raw.githubusercontent.com/${COLLECTION}/HEAD/skills/coreapi/SKILL.md"
+    for text in ["", skill_text("snapshot-test")] {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone(cloned(["alpha", "corea", "core[api]"])), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(collection([(raw.clone(), text.clone())]))?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        for dir in ["/project", "/tmp"] { std.sys.Fs.make_dir_all(dir)? }
+            assert run_cli(["add", COLLECTION, "--skill", "alpha", "corea", "--exclude", "core[api]", "-y", "-a", "universal", "--copy"])?.status == 0
+            assert downloaded().len() == 0
+            assert std.sys.Fs.read_text("/project/.agents/skills/corea/SKILL.md")?.contains("name: 'corea'")
+        }
+    }
+}
+
+test "clones when the selected snapshot is unavailable" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone(cloned(["alpha"])), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(collection([("${SNAPSHOTS}${COLLECTION}/alpha", "")]))?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        for dir in ["/project", "/tmp"] { std.sys.Fs.make_dir_all(dir)? }
+        assert run_cli(["add", "${COLLECTION}@alpha", "--exclude", "beta", "-y", "-a", "universal", "--copy"])?.status == 0
+        assert downloaded() == ["alpha"]
+        assert std.sys.Fs.read_text("/project/.agents/skills/alpha/reference.md")? == "# Clone reference\n"
+    }
+}
+
+test "reports the result for @$selector without downloading snapshots" {
+    for (selector, status, reason) in [("alpha", 0u8, "Excluded by --exclude"), ("absent", 1u8, "No matching skill found in source")] {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone(cloned(["alpha"])), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(collection([]))?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        for dir in ["/project", "/tmp"] { std.sys.Fs.make_dir_all(dir)? }
+            let r = run_cli(["add", "${COLLECTION}@${selector}", "--exclude", selector.clone(), "-y", "-a", "universal", "--json"])?
+            assert r.status == status
+            assert compact(r.out)? == "[{\"name\":\"${selector}\",\"status\":\"skipped\",\"reason\":\"${reason}\"}]"
+            assert downloaded().len() == 0
+            // Only the unknown skill needs a look at the whole repository.
+            assert r.err.contains("Repository cloned") == (status == 1)
+        }
+    }
+}
+
+test "installs snapshot glob matches with internal opt-in set to %s" {
+    let repo = "remotion-dev/skills"
+    for opted_in in [false, true] {
+        let skills: Vec<SnapshotSkill> = [snapshot_skill(name, name, name == "fallback-internal") for name in ["fallback-one", "fallback-two", "unmatched", "fallback-internal"]]
+        provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([("INSTALL_INTERNAL_SKILLS", if opted_in { "1" } else { "0" })])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone([]), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(snapshot_web(repo, skills, []))?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        for dir in ["/project", "/tmp"] { std.sys.Fs.make_dir_all(dir)? }
+            let r = run_cli(["add", "${repo}@fallback-*", "-y", "-a", "universal", "--copy"])?
+            assert r.status == 0
+            assert !r.out.contains("Repository cloned")
+            for name in ["fallback-one", "fallback-two"] { assert std.sys.Fs.read_text("/project/.agents/skills/${name}/SKILL.md")?.contains("name: ${name}") }
+            assert has_file("/project/.agents/skills/fallback-internal/SKILL.md") == opted_in
+            assert !has_file("/project/.agents/skills/unmatched/SKILL.md")
+        }
+    }
+}
+
+priv const FALLBACK: str = "remotion-dev/skills"
+
+/// A public repository whose tree requests get `answer`, so that a clone must do.
+priv fn fallback_web(answer: str) -> Vec<(str, str)> {
+    let routes: Vec<(str, str)> = [("https://api.github.com/repos/${FALLBACK}", "{\"private\":false,\"full_name\":\"${FALLBACK}\"}")]
+    if answer != "" { for branch in ["HEAD", "main", "master"] { routes.push(("https://api.github.com/repos/${FALLBACK}/git/trees/${branch}", answer.clone())) } }
+    routes
+}
+
+priv fn fallback_clone() -> Vec<(str, str)> { [("skills/skill/SKILL.md", skill_text("fallback-skill"))] }
+
+test "tells the user about a GitHub rate limit and still clones" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone(fallback_clone()), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(fallback_web(RATE_LIMIT))?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        for dir in ["/project", "/tmp"] { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.Stdio.Capture.set_tty(true)
+        let r = run_cli(["add", FALLBACK, "-y", "-a", "codex", "--copy"])?
+        assert r.status == 0
+        for text in ["rate limit", "GITHUB_TOKEN", "Cloning repository…", "Repository cloned"] { assert r.out.contains(text) }
+        assert has_file("/project/.agents/skills/fallback-skill/SKILL.md")
+    }
+}
+
+test "stays silent when the tree is unavailable for another reason" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone(fallback_clone()), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(fallback_web(""))?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        for dir in ["/project", "/tmp"] { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.Stdio.Capture.set_tty(true)
+        let r = run_cli(["add", FALLBACK, "-y", "-a", "codex", "--copy"])?
+        assert r.status == 0
+        for text in ["rate limit", "GITHUB_TOKEN"] { assert !r.out.contains(text) }
+        assert r.out.contains("Cloning repository…")
+        assert has_file("/project/.agents/skills/fallback-skill/SKILL.md")
+    }
+}
+
+test "records the fallback on the installed entry" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone(fallback_clone()), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(fallback_web(RATE_LIMIT))?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        for dir in ["/project", "/tmp"] { std.sys.Fs.make_dir_all(dir)? }
+        let row = row_of(run_cli(["add", FALLBACK, "-y", "-a", "codex", "--copy", "--json"])?.out, "fallback-skill")?
+        assert row.contains(r#""status":"installed""#)
+        assert row.contains(r#""fallback":{"reason":"rate-limited"}"#)
+    }
+}
+
+test "leaves fallback out when the fast path gave no reason" {
+    // Without skills in the tree there is nothing to report.
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone(fallback_clone()), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(fallback_web(r#"{"sha":"x","tree":[]}"#))?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        for dir in ["/project", "/tmp"] { std.sys.Fs.make_dir_all(dir)? }
+        let row = row_of(run_cli(["add", FALLBACK, "-y", "-a", "codex", "--copy", "--json"])?.out, "fallback-skill")?
+        assert row.contains(r#""status":"installed""#)
+        assert !row.contains("\"fallback\"")
+    }
+}
+
+test "keeps $label blob installs unchanged on update" {
+    let repo = "vercel-labs/hash-fixture"
+    let text = skill_text("example")
+    let guide = "# Guide\n"
+    for (path, extra, renamed) in [("SKILL.md", "docs/guide.md", ""), ("SKILL.md", "docs/guide.md", "renamed-example"), ("skills/example/SKILL.md", "skills/example/references/guide.md", "")] {
+        let is_root = path == "SKILL.md"
+        let entries = "{\"path\":\"${path}\",\"type\":\"blob\",\"sha\":\"${blob_sha(text)}\"},{\"path\":\"${extra}\",\"type\":\"blob\",\"sha\":\"${blob_sha(guide)}\"}"
+        let routes: Vec<(str, str)> = [
+            ("https://api.github.com/repos/${repo}/git/trees/HEAD", "{\"sha\":\"tree-sha\",\"tree\":[${entries}]}"),
+            ("https://raw.githubusercontent.com/${repo}/HEAD/${path}", text.clone()),
+            ("${SNAPSHOTS}${repo}/example", "{\"hash\":\"server-hash\",\"files\":[{\"path\":\"SKILL.md\",\"contents\":${json_quote(text)}},{\"path\":\"${if is_root { extra } else { "references/guide.md" }}\",\"contents\":${json_quote(guide)}}]}"),
+        ]
+        provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone([]), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(routes)?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        for dir in ["/project", "/tmp"] { std.sys.Fs.make_dir_all(dir)? }
+            let args: Vec<str> = ["add", repo.clone(), "-y", "-a", "codex", "--bypass-audit"]
+            if renamed != "" { for arg in ["--rename", renamed.clone()] { args.push(arg.clone()) } }
+            let r = run_cli(args)?
+            assert r.status == 0
+            assert !r.out.contains("Repository cloned")
+            let name = if renamed == "" { "example" } else { renamed }
+            let entry = bskills.lock.read_local_lock("/project")?.raw_entry(name) ?? fail std.NotFound {}
+            assert bskills.lock.text_member(entry, "skillPath") == .Some(path.clone())
+            assert bskills.lock.text_member(entry, "computedHashScope") == if is_root { .Some("skill-file") } else { .None }
+            // The hash is that of what was installed, not that of the server.
+            let clones = bskills.sources.CloneRoots.new()
+            assert bskills.lock.text_member(entry, "computedHash") == .Some(bskills.skills.compute_skill_folder_hash("/project/.agents/skills/${name}", clones)?)
+            assert has_file("/project/.agents/skills/${name}/docs/guide.md") == false
+        }
+    }
+}

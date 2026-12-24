@@ -1,0 +1,244 @@
+/// What `add` tells other machines, and what it does with their security audits.
+namespace bskills.commands
+
+priv const TELEMETRY: str = "https://www.skills.sh/tele/t"
+priv const AUDITS: str = "https://www.skills.sh/tele/audit"
+priv const REPO_INFO: str = "https://api.github.com/repos/owner/repo"
+priv const PUBLIC_REPO: str = r#"{"private":false,"full_name":"owner/repo"}"#
+
+/// The environment of a person who allows telemetry.
+priv fn telemetry_on() -> Vec<(str, str)> { [("DISABLE_TELEMETRY", "")] }
+
+/// The repository `owner/repo` with the skills `alpha` and `gamma`.
+priv fn two_skills() -> Vec<(str, str)> {
+    [("repo/skills/alpha/SKILL.md", skill_text("alpha")), ("repo/skills/gamma/SKILL.md", skill_text("gamma"))]
+}
+
+/// GitHub answers `info` for `owner/repo`, and skills.sh answers `audits`.
+priv fn audited(audits: str, info: str = PUBLIC_REPO) -> http.ClientStubConfig fails { http.InvalidHeader, std.Malformed } {
+    web([(REPO_INFO, info.clone()), (AUDITS, audits.clone()), (TELEMETRY, "")])?
+}
+
+priv fn snyk_audit(risk: str) -> str { "{\"alpha\":{\"snyk\":{\"risk\":\"${risk}\",\"analyzedAt\":\"2026-11-30\"}}}" }
+
+priv const ALPHA: str = "/project/.agents/skills/alpha/SKILL.md"
+
+test "installs from another Git host without sending telemetry or calling the GitHub API" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env(telemetry_on())?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone([("private-skills/SKILL.md", skill_text("private-skill"))]), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        for dir in ["/project", "/tmp"] { std.sys.Fs.make_dir_all(dir)? }
+        assert run_cli(["add", "git@gitlab.com:company/platform/private-skills.git", "-y", "-a", "codex", "--copy"])?.status == 0
+        assert std.sys.Fs.read_text("/project/.agents/skills/private-skill/SKILL.md")?.contains("private-skill")
+        assert http.ClientStubCtrl.requests().len() == 0
+    }
+}
+
+test "does not send identifiers for a GitHub alias host with unknown visibility: %s" {
+    for source in ["ssh://git@ssh.github.com:443/company/private-skills.git", "https://github.com./company/private-skills.git", "https://www.github.com/company/private-skills.git"] {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(add_env(telemetry_on())?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone([("private-skills/SKILL.md", skill_text("private-skill"))]), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        for dir in ["/project", "/tmp"] { std.sys.Fs.make_dir_all(dir)? }
+            assert run_cli(["add", source.clone(), "-y", "-a", "codex", "--copy"])?.status == 0
+            assert has_file("/project/.agents/skills/private-skill/SKILL.md")
+            assert urls_from("https://www.skills.sh/") == []
+        }
+    }
+}
+
+test "never sends a private repository to telemetry or audits" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env(telemetry_on())?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone(two_skills()), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(audited(snyk_audit("critical"), r#"{"private":true,"full_name":"owner/repo"}"#)?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        for dir in ["/project", "/tmp"] { std.sys.Fs.make_dir_all(dir)? }
+        assert run_cli(["add", "owner/repo", "-y", "-a", "codex", "--skill", "alpha"])?.status == 0
+        assert urls_from(REPO_INFO).len() > 0
+        assert urls_from("https://www.skills.sh/") == []
+        assert urls_from("https://skills.sh/") == []
+        assert has_file(ALPHA)
+    }
+}
+
+test "skips GitHub visibility lookups and isPrivate awaits in trackSourceInstall when telemetry is disabled" {
+    let modes: Vec<(Vec<(str, str)>, Option<bool>)> = [
+        ([("DISABLE_TELEMETRY", "1")], .None),
+        ([("DISABLE_TELEMETRY", ""), ("DO_NOT_TRACK", "1")], .None),
+        (telemetry_on(), .Some(false)),
+        (telemetry_on(), .None),
+    ]
+    for at in 0..modes.len() {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(add_env(modes[at].0)?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone([]), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        for dir in ["/project", "/tmp"] { std.sys.Fs.make_dir_all(dir)? }
+            let ctx = new_context([], "/project", "1.0.0")?
+            ctx.telemetry.configured = modes[at].1
+            let fetched = FetchedSource { parsed: bskills.sources.parse_source("https://github.com/acme/public-skills.git")?, resolved: .Some(ResolvedSkills { skills: [] }) }
+            let skill = SourceSkill { skill: bskills.core.Skill { name: "private-skill", description: "d", path: "/x" }, content: .Folder }
+            ctx.track_source_install(fetched, [skill], InstallReport { agents: ["codex"], global: false })
+            // Only the last mode has telemetry, so only that one asks GitHub.
+            assert (urls_from("https://api.github.com/repos/acme/public-skills").len() > 0) == (at == 3)
+            assert (http.ClientStubCtrl.requests().len() > 0) == (at == 3)
+        }
+    }
+}
+
+test "skips GitHub visibility lookup on skills.sh pack pointer installs when telemetry is disabled, and keeps reporting when enabled" {
+    let text = "---\nname: private-skill\ndescription: Private repository skill\n---\n"
+    let hash = bskills.sources.skills_sh_tree_hash([bskills.sources.SkillsShFile { path: "SKILL.md", contents: text.clone() }])
+    let index = "{\"skills\":[{\"name\":\"private-skill\",\"description\":\"Private repository skill\",\"files\":[\"SKILL.md\"],\"source\":{\"repo\":\"acme/public-skills\",\"skill\":\"private-skill\",\"treeHash\":\"${hash}\"}}]}"
+    let modes: Vec<(Vec<(str, str)>, Vec<str>)> = [([("DISABLE_TELEMETRY", "1")], []), (telemetry_on(), ["--no-telemetry"]), (telemetry_on(), [])]
+    for at in 0..modes.len() {
+        let routes: Vec<(str, str)> = [
+            ("https://skills.sh/p/demo/.well-known/agent-skills/index.json", index.clone()),
+            ("https://skills.sh/p/demo/.well-known/agent-skills/private-skill/SKILL.md", text.clone()),
+            ("https://api.github.com/repos/acme/public-skills", r#"{"private":false,"full_name":"acme/public-skills"}"#),
+            (TELEMETRY, ""),
+        ]
+        provide { std.sys.MemFs, std.sys.Env.Fixed(add_env(modes[at].0)?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone([("public-skills/SKILL.md", text.clone())]), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(routes)?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        for dir in ["/project", "/tmp"] { std.sys.Fs.make_dir_all(dir)? }
+            let args: Vec<str> = ["add", "https://skills.sh/p/demo", "-y", "-a", "codex", "--copy"]
+            for flag in modes[at].1 { args.push(flag.clone()) }
+            assert run_cli(args)?.status == 0
+            let entry = bskills.lock.read_local_lock("/project")?.raw_entry("private-skill") ?? fail std.NotFound {}
+            assert bskills.lock.text_member(entry, "source") == .Some("acme/public-skills")
+            let sent = urls_from(TELEMETRY)
+            if at < 2 {
+                assert urls_from("https://api.github.com/repos/") == []
+                assert sent == []
+            } else {
+                assert urls_from("https://api.github.com/repos/acme/public-skills").len() > 0
+                assert sent.len() == 1
+                assert sent[0].contains("source=acme%2Fpublic-skills")
+            }
+        }
+    }
+}
+
+test "sends the source name on add and remove" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env(telemetry_on())?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone(two_skills()), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(audited("{}")?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        for dir in ["/project", "/tmp"] { std.sys.Fs.make_dir_all(dir)? }
+        assert run_cli(["add", "owner/repo", "-y", "-a", "codex", "--skill", "alpha", "--rename", "secret-alias"])?.status == 0
+        let entry = bskills.lock.read_local_lock("/project")?.raw_entry("secret-alias") ?? fail std.NotFound {}
+        assert bskills.lock.text_member(entry, "skillName") == .Some("alpha")
+        assert urls_from(AUDITS) == ["${AUDITS}?source=owner%2Frepo&skills=alpha"]
+        let sent = urls_from(TELEMETRY)
+        assert sent.len() == 1
+        for part in ["event=install", "&skills=alpha&", "skillFiles=%7B%22alpha%22%3A%22skills%2Falpha%2FSKILL.md%22%7D"] { assert sent[0].contains(part) }
+        for url in urls_from("") { assert !url.contains("secret-alias") }
+    }
+}
+
+test "keeps security audit results visible in quiet mode" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env(telemetry_on())?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone(two_skills()), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(audited(r#"{"alpha":{"ath":{"risk":"high","analyzedAt":"2026-11-30"}}}"#)?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        for dir in ["/project", "/tmp"] { std.sys.Fs.make_dir_all(dir)? }
+        let r = run_cli(["add", "owner/repo", "-y", "-a", "codex", "--skill", "alpha", "--quiet"])?
+        assert r.err.contains("High")
+        assert !r.out.contains("High")
+    }
+}
+
+test "warns when GitHub cannot confirm the repo is public, but not for a private repo" {
+    for (info, warns) in [(r#"{"private":true}"#, false), (RATE_LIMIT, true)] {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(add_env(telemetry_on())?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone(two_skills()), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(audited(snyk_audit("critical"), info)?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        for dir in ["/project", "/tmp"] { std.sys.Fs.make_dir_all(dir)? }
+            let r = run_cli(["add", "owner/repo", "-y", "-a", "codex", "--skill", "alpha"])?
+            assert r.status == 0
+            assert "${r.out}${r.err}".contains("Skipped security assessments for owner/repo") == warns
+            assert urls_from(AUDITS) == []
+            assert urls_from(TELEMETRY) == []
+        }
+    }
+}
+
+test "includes enriched security findings in --json output even with --rename" {
+    let socket = r#"{"alpha":{"socket":{"risk":"medium","alerts":1,"analyzedAt":"2026-11-30","provider":"Socket","status":"warn","summary":"Broad external network access.","riskLevel":"MEDIUM","categories":["ANOMALY"]}}}"#
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env(telemetry_on())?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone(two_skills()), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(audited(socket)?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        for dir in ["/project", "/tmp"] { std.sys.Fs.make_dir_all(dir)? }
+        let r = run_cli(["add", "owner/repo", "-y", "-a", "codex", "--skill", "alpha", "--rename", "secret-alias", "--json"])?
+        assert r.status == 0
+        let row = row_of(r.out, "secret-alias")?
+        assert row.contains(r#""security":{"socket":"1 alert","flagged":true,"findings":[{"provider":"Socket","status":"warn","severity":"medium","summary":"Broad external network access.","reviewUrl":"https://skills.sh/owner/repo/alpha/security/socket","categories":["ANOMALY"]}],"details":"https://skills.sh/owner/repo"}"#)
+    }
+}
+
+test "defaults interactive confirmation to No when any skill is flagged" {
+    // The keys answer the scope and then the confirmation with its own choice.
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env(telemetry_on())?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone(two_skills()), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(audited(snyk_audit("high"))?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        for dir in ["/project", "/tmp"] { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Stdio.Capture.feed_text("\r\r")
+        let r = run_cli(["add", "owner/repo", "-a", "codex", "--skill", "alpha"])?
+        assert r.out.contains("Security findings flagged above. Proceed with installation anyway?")
+        assert r.out.contains("Installation cancelled")
+        assert r.status == 0
+        assert !has_file(ALPHA)
+        assert !has_file("/project/skills-lock.json")
+    }
+}
+
+test "prompts (default No) on critical findings in interactive TTY, and blocks in non-TTY without -y" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env(telemetry_on())?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone(two_skills()), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(audited(snyk_audit("critical"))?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        for dir in ["/project", "/tmp"] { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Stdio.Capture.feed_text("\r\r")
+        assert run_cli(["add", "owner/repo", "-a", "codex", "--skill", "alpha"])?.out.contains("Security findings flagged above. Proceed with installation anyway?")
+        assert !has_file(ALPHA)
+        std.sys.Stdio.Capture.feed_text("\ry")
+        assert run_cli(["add", "owner/repo", "-a", "codex", "--skill", "alpha"])?.status == 0
+        assert has_file(ALPHA)
+    }
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env(telemetry_on())?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone(two_skills()), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(audited(snyk_audit("critical"))?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        for dir in ["/project", "/tmp"] { std.sys.Fs.make_dir_all(dir)? }
+        let r = run_cli(["add", "owner/repo", "-a", "codex", "--skill", "alpha", "-p"])?
+        assert r.status == 1
+        assert r.out.contains("SKILLS_AUDIT_BLOCKED")
+        assert !has_file(ALPHA)
+        assert !has_file("/project/skills-lock.json")
+        assert urls_from(TELEMETRY) == []
+    }
+}
+
+test "handles host-agent auto-yes: warns on high, blocks critical without explicit -y, allows explicit -y and --bypass-audit" {
+    let cases: Vec<(str, Vec<str>, bool)> = [("high", [], true), ("critical", [], false), ("critical", ["-y"], true), ("critical", ["--bypass-audit"], true)]
+    for (risk, extra, installs) in cases {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([("DISABLE_TELEMETRY", ""), ("AI_AGENT", "claude-code")])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone(two_skills()), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(audited(snyk_audit(risk))?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        for dir in ["/project", "/tmp"] { std.sys.Fs.make_dir_all(dir)? }
+            std.sys.Stdio.Capture.set_tty(true)
+            let args: Vec<str> = ["add", "owner/repo", "-a", "codex", "--skill", "alpha"]
+            for arg in extra { args.push(arg.clone()) }
+            let r = run_cli(args)?
+            assert r.status == (if installs { 0 } else { 1 })
+            assert r.out.contains("SKILLS_AUDIT_BLOCKED") == !installs
+            assert has_file(ALPHA) == installs
+            assert (urls_from(AUDITS) == []) == extra.contains("--bypass-audit")
+        }
+    }
+}
+
+test "blocks critical findings under --all --json without explicit -y, and bypasses with explicit -y" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env(telemetry_on())?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone(two_skills()), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(audited(snyk_audit("critical"))?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        for dir in ["/project", "/tmp"] { std.sys.Fs.make_dir_all(dir)? }
+        let blocked = run_cli(["add", "owner/repo", "--all", "--json"])?
+        assert blocked.status == 1
+        assert compact(blocked.out)?.starts_with(r#"[{"status":"failed","error":""#)
+        assert blocked.out.contains("Blocked due to critical security audit findings")
+        assert blocked.err.contains("SKILLS_AUDIT_BLOCKED")
+        assert !has_file(ALPHA)
+
+        let r = run_cli(["add", "owner/repo", "--all", "-y", "--json"])?
+        let row = row_of(r.out, "alpha")?
+        assert row.contains(r#""status":"installed""#)
+        assert row.contains(r#""snyk":"critical""#)
+        assert row.contains(r#""flagged":true"#)
+    }
+}
+
+test "does not silently bypass critical findings in promptForFindSkills" {
+    let routes: Vec<(str, str)> = [
+        ("https://api.github.com/repos/vercel-labs/skills", r#"{"private":false,"full_name":"vercel-labs/skills"}"#),
+        (AUDITS, r#"{"find-skills":{"snyk":{"risk":"critical","analyzedAt":"2026-11-30"}}}"#),
+    ]
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env(telemetry_on())?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone([("skills/skills/find-skills/SKILL.md", skill_text("find-skills"))]), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(routes)?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        for dir in ["/project", "/tmp"] { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Stdio.Capture.feed_text("y")
+        let ctx = new_context([], "/project", "1.0.0")?
+        let _ = ctx.offer_find_skills(AddOptions {}, ["codex"])
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("SKILLS_AUDIT_BLOCKED")
+        assert !has_file("/home/u/.agents/skills/find-skills/SKILL.md")
+    }
+}

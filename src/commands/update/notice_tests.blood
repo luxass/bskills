@@ -1,0 +1,77 @@
+namespace bskills.commands
+
+priv fn sha(digit: str) -> str { digit.repeat(40) }
+
+/// The tree of a repository whose skills have the given folder hashes.
+priv fn tree_json(skills: Vec<(str, str)>, is_truncated: bool = false) -> str {
+    let rows: Vec<str> = ["{\"path\":\"skills/${skill.0}\",\"type\":\"tree\",\"sha\":\"${skill.1}\"}" for skill in skills]
+    "{\"sha\":\"${sha("f")}\",\"tree\":[${std.text.join(rows, ",")}]${if is_truncated { ",\"truncated\":true" } else { "" }}}"
+}
+
+/// GitHub, which answers for a tree with `status`, `body` and the number of requests left.
+priv fn trees(answers: Vec<(str, u16, str)>, remaining: str = "50") -> http.ClientStubConfig fails { http.InvalidHeader } {
+    let config = http.ClientStubConfig.with_default_reply(http.ClientStubConfig.empty(), .Ok { status: 404u16 })
+    for (place, status, body) in answers {
+        let headers = http.ClientHeaders.new()
+        headers.set("x-ratelimit-remaining", remaining)?
+        config = http.ClientStubConfig.with_route(move config, http.StubRoute.ok(.Get, .Exact { path: "/repos/${place}" }, status, headers, std.bytes.of_str(body)))
+    }
+    config
+}
+
+/// Writes a global lock with skills from GitHub: the name, the repository and the folder hash.
+priv fn lock_globally(skills: Vec<(str, str, str)>, extra: str = "") needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rows: Vec<str> = ["\"${skill.0}\":{\"source\":\"${skill.1}\",\"sourceType\":\"github\",\"sourceUrl\":\"https://github.com/${skill.1}\",\"skillPath\":\"skills/${skill.0}/SKILL.md\",\"skillFolderHash\":\"${skill.2}\",\"installedAt\":\"\",\"updatedAt\":\"\"}" for skill in skills]
+    write_file("/home/u/.agents/.skill-lock.json", "{\"version\":3,\"skills\":{${std.text.join(rows, ",")}${extra}}}")?
+}
+
+test "counts global GitHub skills whose folder hash changed upstream" {
+    let tree = tree_json([("a", sha("1")), ("b", sha("9")), ("c", sha("8"))])
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(trees([("owner/repo/git/trees/HEAD", 200u16, tree)])?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        std.sys.Stdio.Capture.set_tty(true)
+        // The last skill has no hash of a GitHub tree, so it cannot be compared.
+        lock_globally([("a", "owner/repo", sha("1")), ("b", "owner/repo", sha("2")), ("c", "owner/repo", sha("3"))], r#","d":{"source":"owner/repo","sourceType":"git","skillPath":"skills/d/SKILL.md","skillFolderHash":"abc"}"#)?
+        assert update_notice(true, "/project", []) == .Some("2 global skills have new updates. Run `npx skills update -g` to update them.")
+        // One anonymous request for each repository and branch.
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 1
+        assert requests[0].url == "https://api.github.com/repos/owner/repo/git/trees/HEAD?recursive=1"
+        assert !requests[0].headers.contains("authorization")
+        // Skills that the running install writes do not count.
+        assert update_notice(true, "/project", ["b"]) == .Some("1 global skill has new updates. Run `npx skills update -g` to update them.")
+    }
+}
+
+test "skips partial update counts from truncated GitHub trees" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(trees([("owner/repo/git/trees/HEAD", 200u16, tree_json([("a", sha("9"))], true))])?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        std.sys.Stdio.Capture.set_tty(true)
+        lock_globally([("a", "owner/repo", sha("1")), ("b", "owner/repo", sha("2"))])?
+        assert update_notice(true, "/project", []) is .None
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "compares project skills against the tree at their locked commit" {
+    let pinned = tree_json([("a", sha("1")), ("b", sha("2"))])
+    let current = tree_json([("a", sha("1")), ("b", sha("5"))])
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(trees([("owner/repo/git/trees/${sha("c")}", 200u16, pinned), ("owner/repo/git/trees/HEAD", 200u16, current)])?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        std.sys.Stdio.Capture.set_tty(true)
+        let rows: Vec<str> = ["\"${name}\":{\"source\":\"owner/repo\",\"sourceType\":\"github\",\"skillPath\":\"skills/${name}/SKILL.md\",\"commit\":\"${sha("c")}\",\"computedHash\":\"x\"}" for name in ["a", "b"]]
+        write_file("/project/skills-lock.json", "{\"version\":2,\"skills\":{${std.text.join(rows, ",")}}}")?
+        assert update_notice(false, "/project", []) == .Some("1 project skill has new updates. Run `npx skills update -p` to update them.")
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "stops checking other repos and skips the notice on %s" {
+    let tree = tree_json([("a", sha("9")), ("b", sha("9"))])
+    for (status, left) in [(200u16, "3"), (403u16, "50"), (429u16, "50")] {
+        // One request at a time, so that the limit shows before the second repository.
+        provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([("SKILLS_CLONE_CONCURRENCY", "1")])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(trees([("owner/repo/git/trees/HEAD", status, tree.clone()), ("other/repo/git/trees/HEAD", status, tree.clone())], left)?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+            std.sys.Stdio.Capture.set_tty(true)
+            lock_globally([("a", "owner/repo", sha("1")), ("b", "other/repo", sha("2"))])?
+            assert update_notice(true, "/project", []) is .None
+            assert http.ClientStubCtrl.request_count() == 1
+        }
+    }
+}

@@ -42,7 +42,7 @@ priv fn take_output() -> str needs { std.sys.Stdio.CaptureControl } fails { std.
     text
 }
 
-priv fn installed_text(cwd: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+priv fn restored_text(cwd: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     std.sys.Fs.read_text("${cwd}/.agents/skills/${name}/SKILL.md")?
 }
 
@@ -78,7 +78,7 @@ test "restores an old pin even when the branch tip is too recent to use" {
         assert take_output()?.contains("SKILLS_COMMIT_AGE_BLOCKED")
         std.sys.Fs.remove_tree("$project/.agents")?
         assert install_in(project, ["--frozen-lockfile"])? == 0
-        assert installed_text(project, "alpha")?.contains("old pin")
+        assert restored_text(project, "alpha")?.contains("old pin")
     }
 }
 
@@ -122,12 +122,12 @@ test "install records missing commits only for matching skills and is idempotent
         let stable = publish(root, "stable changed", ["outdated"])?
         drop_commits(project)?
         let edited_copy = "$project/.claude/skills/edited/SKILL.md"
-        let edit = std.text.replace(installed_text(project, "edited")?, "name: edited", "name: locally-renamed")
+        let edit = std.text.replace(restored_text(project, "edited")?, "name: edited", "name: locally-renamed")
         write_file(edited_copy, edit)?
         std.sys.Fs.remove_tree("$project/.agents/skills/missing")?
         std.sys.Fs.remove_tree("$project/.claude/skills/missing")?
         std.sys.Fs.remove_tree("$project/.claude/skills/partial/SKILL.md")?
-        let before: Vec<str> = [installed_text(project, name)? for name in ["alpha", "outdated", "edited"]]
+        let before: Vec<str> = [restored_text(project, name)? for name in ["alpha", "outdated", "edited"]]
         let entries: Vec<str> = [locked_json(project, name)? for name in ["alpha", "edited", "missing", "outdated", "partial"]]
 
         take_output()?
@@ -137,7 +137,7 @@ test "install records missing commits only for matching skills and is idempotent
             let is_pinned = name == "alpha" || name == "missing"
             assert locked_json(project, name)? == (if is_pinned { "\"commit\":\"${stable}\",${entries[i]}" } else { entries[i].clone() })
         }
-        let after: Vec<str> = [installed_text(project, name)? for name in ["alpha", "outdated", "edited"]]
+        let after: Vec<str> = [restored_text(project, name)? for name in ["alpha", "outdated", "edited"]]
         assert after == before
         assert std.sys.Fs.read_text(edited_copy)? == edit
         assert is_installed_in(project, "missing")
@@ -163,7 +163,7 @@ test "experimental_sync: restores the locked commit under --frozen-lockfile afte
         publish(root, "v2")?
         std.sys.Fs.remove_tree("$project/.agents")?
         assert sync_in(project, ["-y", "-a", "universal", "--frozen-lockfile"])?.status == 0
-        assert installed_text(project, "alpha")?.contains("v1")
+        assert restored_text(project, "alpha")?.contains("v1")
         assert std.sys.Fs.read_text("$project/skills-lock.json")? == before
     }
 }
@@ -236,7 +236,7 @@ test "skills install fetches sources in parallel: overlaps clones and still inst
         assert status == 0
         let marks: Vec<str> = [line.clone() for line in std.text.split(std.sys.Fs.read_text("$root/clones.log")?, "\n") if line == "start" || line == "end"]
         assert marks == ["start", "start", "end", "end"]
-        for name in ["alpha", "beta", "gamma"] { assert installed_text(project, name)?.contains("name: $name") }
+        for name in ["alpha", "beta", "gamma"] { assert restored_text(project, name)?.contains("name: $name") }
     }
 }
 
@@ -272,7 +272,7 @@ test "skills install fetches sources in parallel: restores a named nested skill 
         write_three_sources_lock(project)?
         log_git_calls(root)
         provide { http.Client.Stub(gamma_site()) } { install_in(project, [])? }
-        assert installed_text(project, "alpha")?.contains("name: alpha")
+        assert restored_text(project, "alpha")?.contains("name: alpha")
         assert [line.clone() for line in git_calls(root, " clone ")? if line.contains("acme/alpha.git")].len() == 1
     }
 }
@@ -289,7 +289,7 @@ test "skills install fetches sources in parallel: installs the sources that succ
         write_three_sources_lock(project)?
         let status = provide { http.Client.Stub(gamma_site()) } { install_in(project, [])? }
         assert status == 1
-        assert installed_text(project, "beta")?.contains("name: beta")
+        assert restored_text(project, "beta")?.contains("name: beta")
     }
 }
 

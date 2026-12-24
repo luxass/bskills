@@ -1,0 +1,139 @@
+namespace bskills.commands
+
+/// Notion's `ntn`, which answers a call with the text of the first of `replies` whose name is in the
+/// arguments, and fails without one. It writes its calls to `/ntn.log`.
+priv layer FakeNtn(replies: Vec<(str, str)>): std.sys.Process needs { std.sys.Process, std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let call = std.text.join(cmd.args, " ")
+        let before: Option<str> = try std.sys.Fs.read_text("/ntn.log")
+        std.sys.Fs.write("/ntn.log", std.bytes.of_str("${before ?? ""}${call}\n"))?
+        for (name, text) in replies {
+            if call.contains(name) { return std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: text.clone(), stderr: "" } }
+        }
+        std.sys.Output { status: std.sys.Exit.Code { code: 1 }, stdout: "", stderr: "not found" }
+    }
+
+    ..
+}
+
+priv fn ntn_calls() -> Vec<str> needs { std.sys.Fs } {
+    let log: Option<str> = try std.sys.Fs.read_text("/ntn.log")
+    [line.clone() for line in std.text.split(log ?? "", "\n") if line != ""]
+}
+
+priv fn pack_json(id: str, name: str, digit: str) -> str { "{\"id\":\"${id}\",\"name\":\"${name}\",\"description\":\"\",\"version_id\":\"${digit.repeat(64)}\"}" }
+
+/// One page of a list. `cursor` leads to the next.
+priv fn list_page(packs: Vec<str>, cursor: str = "") -> str {
+    "{\"object\":\"list\",\"results\":[${std.text.join(packs, ",")}],\"next_cursor\":${if cursor == "" { "null" } else { "\"${cursor}\"" }},\"has_more\":${cursor != ""},\"type\":\"plugin\"}"
+}
+
+priv fn me_json(name: str) -> str { "{\"object\":\"user\",\"type\":\"bot\",\"bot\":{\"workspace_name\":${name}}}" }
+
+test "uses only paginated ntn list calls and returns packs without fetching details" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeNtn([("start_cursor==next123", list_page([pack_json("6be44900-5769-4e54-ba7e-a6411285f214", "Draft Skills", "b")])), ("/v1/ai/plugins", list_page([pack_json(">tO?", "Company-wide", "a")], "next123"))]), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        assert [pack.name.clone() for pack in fetch_notion_packs()?] == ["Company-wide", "Draft Skills"]
+        assert ntn_calls() == [
+            "api /v1/ai/plugins page_size==100 --notion-version 2026-03-11",
+            "api /v1/ai/plugins page_size==100 start_cursor==next123 --notion-version 2026-03-11",
+        ]
+    }
+}
+
+priv fn company_pack() -> NotionPack { NotionPack { id: "pack", name: "Company-wide", description: "", version_id: "a".repeat(64) } }
+
+priv fn directory_json(id: str, url: str) -> str { "{\"id\":\"${id}\",\"version_id\":\"${"a".repeat(64)}\",\"url\":\"${url}\"}" }
+
+/// The `why` of the failure of `work`.
+priv fn reason_of<T>(result: Result<T, bskills.core.Diag>) -> str { if result is .Err(d) { d.why.clone() } else { "" } }
+
+test "rejects the directory URL %s" {
+    for url in ["data:text/plain,hello", "file:///etc/hosts", "http://downloads.example/company-wide.tgz"] {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeNtn([("/v1/", directory_json("pack", url))]), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+            assert reason_of(try fetch_notion_pack_directory(company_pack())).contains("directory response is invalid")
+        }
+    }
+}
+
+test "allows loopback http directory URLs" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeNtn([("/v1/", directory_json("pack", "http://127.0.0.1:1/x.tgz"))]), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        assert fetch_notion_pack_directory(company_pack())?.url == "http://127.0.0.1:1/x.tgz"
+    }
+}
+
+test "stages selected packs as one grouped local install source" {
+    let text = skill_text("write-update")
+    let writer = tar.Writer.with_options(tar.Options.raw())
+    let packed: Vec<u8> = []
+    writer.write_entry(tar.Header.file("company-wide/skills/write-update/SKILL.md", text.len), std.bytes.of_str(text).view_of(), mut packed)?
+    tar.Writer.finish(move writer, mut packed)?
+    let archive = std.compress.gzip.compress(packed.view_of())
+    let config = http.ClientStubConfig.with_route(http.ClientStubConfig.empty(), http.StubRoute.ok(.Get, .Exact { path: "/company-wide.tgz" }, 200, http.ClientHeaders.new(), archive.clone()))
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeNtn([("/v1/users/me", me_json("\"Acme HQ\"")), ("/v1/ai/plugins ", list_page([pack_json(">tO?", "Company-wide", "a")])), ("/v1/ai/plugins/", directory_json(">tO?", "https://downloads.example/company-wide.tgz"))]), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(move config), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        for dir in ["/project", "/tmp"] { std.sys.Fs.make_dir_all(dir)? }
+        let ctx = new_context([], "/project", "1.0.0")?
+        let prepared = ctx.prepare_notion_packs(NotionPackRequest { yes: true, list: false, names: [] })? ?? fail std.NotFound {}
+        assert prepared.pack_count == .Some(1)
+        assert prepared.skill_count == 1
+        assert prepared.downloads.len() == 1
+        assert prepared.downloads[0].url == "notion://packs/%3EtO%3F"
+        assert prepared.downloads[0].root_dir == "${prepared.root_dir}/packs/pack-1-company-wide"
+        // The list, the workspace, and the directory of the pack.
+        assert ntn_calls().len() == 3
+        let fetched = ctx.fetch_source(SourceRequest { parsed: bskills.sources.parse_source(prepared.root_dir)?, full_depth: true })
+        let skills = fetched.select_skills([])?
+        assert [found.skill.name.clone() for found in skills] == ["write-update"]
+        assert skills[0].skill.plugin_names == ["Company-wide"]
+    }
+}
+
+test "rejects invalid repeated pagination cursors" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeNtn([("/v1/ai/plugins", list_page([], "same123"))]), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        assert reason_of(try fetch_notion_packs()).contains("Notion Agent Plugins pagination returned an invalid cursor")
+        assert ntn_calls().len() == 2
+    }
+}
+
+test "reports invalid JSON returned by ntn" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeNtn([("/v1/", "not json")]), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        assert reason_of(try fetch_notion_packs()).contains("ntn returned invalid JSON for the Notion packs list")
+    }
+}
+
+test "extracts the page ID from %s" {
+    for source in [
+        "https://app.notion.com/p/notiondevs/Capture-meeting-decisions-c169bd0a546a45d48344ffacad25d763?source=copy_link",
+        "https://www.notion.so/Capture-meeting-decisions-c169bd0a546a45d48344ffacad25d763",
+        "https://notion.so/acme/c169bd0a-546a-45d4-8344-ffacad25d763",
+    ] { assert parse_notion_skill_url(source) == .Some("c169bd0a-546a-45d4-8344-ffacad25d763") }
+}
+
+test "does not treat %s as a Notion skill URL" {
+    for source in [
+        "notion", "vercel-labs/agent-skills", "https://github.com/vercel-labs/agent-skills", "https://notion.so/acme",
+        "https://notion.example.com/p/c169bd0a546a45d48344ffacad25d763", "./local-skill",
+    ] { assert parse_notion_skill_url(source) is .None }
+}
+
+test "reads the workspace name from the authenticated ntn session" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeNtn([("/v1/users/me", me_json("\"Notion Developers\""))]), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        assert fetch_notion_workspace_name() == .Some("Notion Developers")
+        assert ntn_calls() == ["api /v1/users/me --notion-version 2026-03-11"]
+    }
+}
+
+test "returns null rather than throwing on %s" {
+    // Invalid JSON, a missing field, a name that is no text, and a failure.
+    for reply in ["not json", "{\"object\":\"user\"}", me_json("42"), ""] {
+        let given: Vec<(str, str)> = [("/v1/", text.clone()) for text in [reply.clone()] if text != ""]
+        provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeNtn(given.clone()), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+            assert fetch_notion_workspace_name() is .None
+        }
+    }
+}
+
+test "fails when the locked pack is no longer in the workspace" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeNtn([("/v1/ai/plugins", list_page([]))]), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        assert reason_of(try download_notion_url("notion://packs/pack-gone")).contains("No matching Notion packs found for: pack-gone")
+    }
+}
