@@ -1,0 +1,387 @@
+namespace bskills.sources
+
+/// A short text for a parsed source: `type url`, then `ref=`, `path=` and `skill=` when set.
+priv fn source_summary(parsed: bskills.core.ParsedSource) -> str {
+    let out: str = "${parsed.kind.id()} ${parsed.url}"
+    if parsed.git_ref is .Some(git_ref) { out.push(" ref=$git_ref") }
+    if parsed.subpath is .Some(subpath) { out.push(" path=$subpath") }
+    if parsed.skill_filter is .Some(skill) { out.push(" skill=$skill") }
+    out
+}
+
+/// The summary of `input`, or the code of its refusal.
+priv fn parse_summary(input: str, options: ParseOptions = ParseOptions {}) -> str needs { std.sys.Env, std.sys.Fs } {
+    match (try parse_source(input, options)) {
+        .Ok(parsed) => source_summary(parsed),
+        .Err(refusal) => refusal.code.clone(),
+    }
+}
+
+test "preserves the pinned GitHub host when expanding prefixed shorthand" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("GH_HOST", "github.example.com")])?), std.sys.MemFs() } {
+        let source = "github:acme/agent-skills/skills/review#release%2Fv1"
+        assert parse_source(source)?.url == "https://github.example.com/acme/agent-skills.git"
+        assert parse_summary(source, ParseOptions { github_host: .Some("github.com") })
+            == "github https://github.com/acme/agent-skills.git ref=release/v1 path=skills/review"
+    }
+}
+
+test "parses explicit GitHub Enterprise tree URLs" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("GH_HOST", "github.example.com")])?), std.sys.MemFs() } {
+        assert parse_summary("https://github.example.com/acme/agent-skills/tree/main/skills/review")
+            == "git https://github.example.com/acme/agent-skills.git ref=main path=skills/review"
+    }
+}
+
+test "GH_HOST accepts only a plain hostname" {
+    for (value, host) in [
+        ("", "github.com"), ("  git.corp.com  ", "git.corp.com"), ("git.corp.com.", "git.corp.com"),
+        ("git.corp.com:8443", "github.com"), ("user@git.corp.com", "github.com"), ("git.corp.com/path", "github.com"),
+        ("git.corp.com?x=1", "github.com"), ("git.corp.com#x", "github.com"), ("-oProxyCommand=x", "github.com"),
+        ("a..b", "github.com"), ("bad-.com", "github.com"),
+    ] {
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("GH_HOST", value.clone())])?) } {
+            assert github_host() == host
+            assert is_github_host("GitHub.com.")
+            assert is_github_host(std.text.upper(host))
+            assert !is_github_host("github.com.evil.example")
+        }
+    }
+}
+
+priv struct CountedAnswers {
+    priv calls: u64 = 0,
+}
+
+test "deduplicates concurrent lookups across fetchGitHubRepoInfo, isRepoPrivate, and lookupGitHubRepo regardless of case" {
+    provide { std.sys.Env.Empty, std.sys.MemFs() } {
+        let cache = GitHubRepoInfoCache.new()
+        let counted = CountedAnswers {}
+        let expected = GitHubRepoInfo { private: .Some(false), full_name: .Some("Owner/Repo") }
+        let parsed = parse_source("OWNER/REPO")?
+        let first = cache.lookup("Owner", "Repo", { _slug => counted.calls += 1; .Some(expected.clone()) })
+        assert first == Option.Some(expected.clone())
+        assert cache.is_private("owner", "repo", { _slug => counted.calls += 1; .None }) == Option.Some(false)
+        assert cache.lookup_source(parsed, { _slug => counted.calls += 1; .None }) == Option.Some(expected.clone())
+        assert counted.calls == 1
+    }
+}
+
+test "memoizes sequential lookups within a single operation scope" {
+    let cache = GitHubRepoInfoCache.new()
+    let counted = CountedAnswers {}
+    let expected = GitHubRepoInfo { private: .Some(false), full_name: .Some("acme/public") }
+    assert cache.is_private("acme", "public", { _slug => counted.calls += 1; .Some(expected.clone()) }) == Option.Some(false)
+    assert cache.lookup("ACME", "PUBLIC", { _slug => counted.calls += 1; .None }) == Option.Some(expected.clone())
+    assert counted.calls == 1
+}
+
+test "evicts transient HTTP and network errors so subsequent calls can retry" {
+    let cache = GitHubRepoInfoCache.new()
+    let counted = CountedAnswers {}
+    assert cache.is_private("acme", "public", { _slug => counted.calls += 1; .None }) is .None
+    assert cache.is_private("acme", "public", { _slug => counted.calls += 1; .Some(GitHubRepoInfo {}) }) is .None
+    assert cache.is_private("acme", "public", { _slug => counted.calls += 1; .Some(GitHubRepoInfo { private: .Some(false) }) })
+        == Option.Some(false)
+    assert counted.calls == 3
+}
+
+test "a lookup refuses names that are not a GitHub owner/repo" {
+    let cache = GitHubRepoInfoCache.new()
+    let counted = CountedAnswers {}
+    for (owner, repo) in [("a", ".."), ("a", "."), ("a/b", "c"), ("", "b"), ("a", ""), ("a_b", "c"), ("a", "b?x")] {
+        assert cache.lookup(owner, repo, { _slug => counted.calls += 1; .None }) is .None
+    }
+    assert counted.calls == 0
+}
+
+test "routes bare domain %s to well-known over https" {
+    provide { std.sys.Env.Empty, std.sys.MemFs() } {
+        for domain in ["openagreements.org", "skills.example.com", "skills.example.com:8443", "my-skills.example-host.com"] {
+            assert parse_summary(domain) == "well-known https://$domain"
+        }
+    }
+}
+
+test "leaves %s to the git fallback" {
+    provide { std.sys.Env.Empty, std.sys.MemFs() } {
+        for input in [
+            "repo.git", "repo.GIT", "intranet", "github.com", "gitlab.com", "raw.githubusercontent.com",
+            "example.com:99999", "127.0.0.1", "1.2.3",
+        ] {
+            assert parse_summary(input) == "git $input"
+        }
+    }
+}
+
+test "a bare domain that exists as a local folder goes to git" {
+    provide { std.sys.Env.Empty, std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/work/skills.example.com")?
+        std.sys.Fs.make_dir_all("/work/other.example.com.git")?
+        let options = ParseOptions { cwd: .Some("/work") }
+        assert parse_summary("skills.example.com", options) == "git skills.example.com"
+        assert parse_summary("other.example.com", options) == "git other.example.com"
+        assert parse_summary("third.example.com", options) == "well-known https://third.example.com"
+    }
+}
+
+test "GitHub and GitLab web URL edge cases: %s" {
+    provide { std.sys.Env.Empty, std.sys.MemFs() } {
+        for (url, expected) in [
+            ("https://github.com/owner/repo/tree/main/skills/foo?plain=1",
+                "github https://github.com/owner/repo.git ref=main path=skills/foo"),
+            ("https://github.com/owner/repo/tree/main/", "github https://github.com/owner/repo.git ref=main"),
+            ("https://github.com/owner/repo.git/tree/main/skills//foo/",
+                "github https://github.com/owner/repo.git ref=main path=skills/foo"),
+            ("https://github.com/owner/repo/tree/feature%2Fx/my%20skill",
+                "github https://github.com/owner/repo.git ref=feature/x path=my skill"),
+            ("https://github.com/owner/repo/tree/main/skills#@review",
+                "github https://github.com/owner/repo.git ref=main path=skills skill=review"),
+            ("https://gitlab.com/group/sub/repo/-/blob/main/skills/foo/SKILL.md", "gitlab https://gitlab.com/group/sub/repo.git"),
+            ("https://gitlab.com/group/repo/-/merge_requests?scope=all", "gitlab https://gitlab.com/group/repo.git"),
+            ("https://gitlab.com/group/repo/-/tree/main/my%20skill?ref_type=heads#@review",
+                "gitlab https://gitlab.com/group/repo.git ref=main path=my skill skill=review"),
+            ("https://x-access-token:SECRET@github.com/owner/repo/tree/main/skills",
+                "github https://github.com/owner/repo.git ref=main path=skills"),
+            ("https://oauth2:SECRET@gitlab.com/group/repo", "gitlab https://gitlab.com/group/repo.git"),
+            ("https://user:token@git.corp.com:8443/group/repo.git/-/tree/main/skills/",
+                "gitlab https://user:token@git.corp.com:8443/group/repo.git ref=main path=skills"),
+        ] {
+            assert parse_summary(url) == expected
+        }
+    }
+}
+
+test "Azure DevOps Services web URL with path and branch query" {
+    provide { std.sys.Env.Empty, std.sys.MemFs() } {
+        assert parse_summary("https://dev.azure.com/fabrikam/FabrikamFiber/_git/skills?path=/skills/web-design&version=GBmain")
+            == "git https://dev.azure.com/fabrikam/FabrikamFiber/_git/skills ref=main path=skills/web-design"
+        assert parse_summary("https://user:pw@dev.azure.com/org/My%20Project/_git/it's?version=GTv1%2F2&path=%2Fa+b")
+            == "git https://dev.azure.com/org/My%20Project/_git/it's ref=v1/2 path=a b"
+        assert parse_summary("https://dev.azure.com/org/project/_git/repo?version=GC0123") == "git https://dev.azure.com/org/project/_git/repo"
+        assert parse_summary("https://dev.azure.com/org/project/_git/repo?path=/../x") == "SKILLS_UNSAFE_SUBPATH"
+    }
+}
+
+test "#fragment is a git ref on Azure Repos URLs" {
+    provide { std.sys.Env.Empty, std.sys.MemFs() } {
+        assert parse_summary("https://dev.azure.com/fabrikam/FabrikamFiber/_git/skills#release-2026")
+            == "git https://dev.azure.com/fabrikam/FabrikamFiber/_git/skills ref=release-2026"
+    }
+}
+
+test "parses hosted artifact URL as a direct download: %s" {
+    provide { std.sys.Env.Empty, std.sys.MemFs() } {
+        for url in [
+            "https://raw.githubusercontent.com/acme/skills/main/SKILL.md",
+            "https://github.com/acme/skills/releases/download/v1/skills.tgz",
+            "https://github.com/acme/skills/archive/refs/heads/main.zip",
+            "https://gitlab.com/acme/skills/-/archive/main/skills-main.tar.gz",
+        ] {
+            assert parse_summary(url) == "download $url"
+        }
+    }
+}
+
+test "keeps the proxy host for mirrored repo URL %s" {
+    provide { std.sys.Env.Empty, std.sys.MemFs() } {
+        for (url, expected) in [
+            ("https://gh-proxy.org/github.com/giikin/skills", "git https://gh-proxy.org/github.com/giikin/skills.git"),
+            ("https://gh-proxy.org/github.com/giikin/skills.git", "git https://gh-proxy.org/github.com/giikin/skills.git"),
+            ("https://gh-proxy.org/https://github.com/giikin/skills/", "git https://gh-proxy.org/https://github.com/giikin/skills.git"),
+            ("https://gh-proxy.org/github.com/owner/repo/tree/main/skills/my-skill",
+                "git https://gh-proxy.org/github.com/owner/repo.git ref=main path=skills/my-skill"),
+            ("https://gh-proxy.org/github.com/owner/repo#v1.0.0@my-skill",
+                "git https://gh-proxy.org/github.com/owner/repo.git ref=v1.0.0 skill=my-skill"),
+            ("https://mirror.example.com:8443/gitlab.com/group/sub/repo.git",
+                "git https://mirror.example.com:8443/gitlab.com/group/sub/repo.git"),
+        ] {
+            assert parse_summary(url) == expected
+        }
+    }
+}
+
+test "accepts an existing .git suffix in %s" {
+    provide { std.sys.Env.Empty, std.sys.MemFs() } {
+        for (source, expected) in [
+            ("owner/repo", "github https://github.com/owner/repo.git"),
+            ("github:owner/repo", "github https://github.com/owner/repo.git"),
+            ("owner/repo/skills/foo", "github https://github.com/owner/repo.git path=skills/foo"),
+            ("owner/repo@my-skill", "github https://github.com/owner/repo.git skill=my-skill"),
+        ] {
+            assert parse_summary(source) == expected
+            assert parse_summary(std.text.replace(source, "repo", "repo.git")) == expected
+        }
+    }
+}
+
+test "GitHub shorthand - owner/repo#branch@skill" {
+    provide { std.sys.Env.Empty, std.sys.MemFs() } {
+        assert parse_summary("owner/repo#my-branch@my-skill") == "github https://github.com/owner/repo.git ref=my-branch skill=my-skill"
+    }
+}
+
+test "a version or a full SHA after @ is a ref, and v2 is a skill" {
+    let sha = "0123456789abcdef0123456789abcdef01234567"
+    provide { std.sys.Env.Empty, std.sys.MemFs() } {
+        for pin in ["v1.2", "1.2.3", "v1.2.3-rc.1+build.5", sha] {
+            assert parse_summary("owner/repo@$pin") == "github https://github.com/owner/repo.git ref=$pin"
+        }
+        for skill in ["v2", "1", "v1.", "v1.2-", "1.2+", "1.2x", "1.2-a_b"] {
+            assert parse_summary("owner/repo@$skill") == "github https://github.com/owner/repo.git skill=$skill"
+        }
+        assert parse_summary("owner/repo@v1.2#main") == "github https://github.com/owner/repo.git ref=main skill=v1.2"
+    }
+}
+
+test "preserves the selected skill for %s" {
+    provide { std.sys.Env.Empty, std.sys.MemFs() } {
+        for (source, subpath) in [
+            ("https://www.github.com/owner/repo", ""),
+            ("https://www.gitlab.com/group/subgroup/repo", ""),
+            ("https://github.com/owner/repo", ""),
+            ("https://gitlab.com/group/subgroup/repo", ""),
+            ("https://gitlab.example.com/group/repo/-/tree/main", ""),
+            ("https://gitlab.example.com/group/repo/-/tree/main/skills", "skills"),
+            ("https://git.example.com/owner/repo.git", ""),
+            ("ssh://git@example.com:2222/owner/repo", ""),
+            ("ssh://git@example.com/owner/repo.git", ""),
+            ("git@example.com:owner/repo.git", ""),
+            ("git@github.com:owner/repo/tree/main", ""),
+            ("git@github.com:owner/repo/tree/main/skills", "skills"),
+        ] {
+            let parsed = parse_source("$source#main@my%20skill")?
+            assert parsed.git_ref == Option.Some("main")
+            assert parsed.skill_filter == Option.Some("my skill")
+            assert (parsed.subpath ?? "") == subpath
+            assert !parsed.url.contains("#")
+        }
+    }
+}
+
+test "resolves local paths against the supplied cwd" {
+    provide { std.sys.Env.Empty, std.sys.MemFs() } {
+        let options = ParseOptions { cwd: .Some("/work/project") }
+        for (input, path) in [
+            (".", "/work/project"), ("..", "/work"), ("./my skills/", "/work/project/my skills"), ("../x#y", "/work/x#y"),
+            ("/abs/./x", "/abs/x"),
+        ] {
+            let parsed = parse_source(input, options)?
+            assert parsed == bskills.core.ParsedSource { kind: .Local, url: path.clone(), local_path: .Some(path.clone()) }
+        }
+    }
+}
+
+test "decodes the SSH tree ref and subpath after splitting them" {
+    provide { std.sys.Env.Empty, std.sys.MemFs() } {
+        assert parse_summary("git@github.com:owner/repo.git/tree/feature%2Fx/my%20skill#@review")
+            == "git git@github.com:owner/repo.git ref=feature/x path=my skill skill=review"
+    }
+}
+
+test "Git URL - SSH format with /tree/ rejects path traversal" {
+    provide { std.sys.Env.Empty, std.sys.MemFs() } {
+        for source in [
+            "git@github.com:owner/repo/tree/main/../../etc", "https://github.com/owner/repo/tree/main/../../etc",
+            "https://github.com/owner/repo/tree/main/a%2F..%2Fb", "https://gitlab.com/group/repo/-/tree/main/..%5Cx",
+            "owner/repo/../../etc",
+        ] {
+            let refusal = try { parse_source(source)?.url } catch { bskills.core.Diag { why, .. } => why }
+            assert refusal.starts_with("Unsafe subpath")
+        }
+    }
+}
+
+test "github:owner/repo#branch" {
+    provide { std.sys.Env.Empty, std.sys.MemFs() } {
+        assert parse_summary("github:owner/repo#feature/install") == "github https://github.com/owner/repo.git ref=feature/install"
+    }
+}
+
+test "matches GitHub repository-root web URLs with a fragment ref and excludes clone or non-root URLs" {
+    provide { std.sys.Env.Empty } {
+        for url in [
+            "https://github.com/owner/repo#readme", "https://github.com/owner/repo/#readme",
+            "https://github.com/owner/repo?tab=readme-ov-file#agent-skills", "github.com/owner/repo#readme",
+        ] {
+            assert has_github_root_fragment_ref(url)
+        }
+        for url in [
+            "https://github.com/owner/repo.git#foo", "github.com/owner/repo.git#foo",
+            "https://github.com/owner/repo/tree/main/skills#readme", "https://github.com/owner/repo#@skill",
+            "https://github.com/owner/repo#", "https://gitlab.com/owner/repo#readme", "owner/repo#readme",
+            "git@github.com:owner/repo#readme",
+        ] {
+            assert !has_github_root_fragment_ref(url)
+        }
+    }
+}
+
+test "matches web tree URLs with path segments after a ref without slashes" {
+    provide { std.sys.Env.Empty, std.sys.MemFs() } {
+        for url in [
+            "https://github.com/owner/repo/tree/feature/foo", "https://github.com/owner/repo/tree/feature/foo/skills/x#@review",
+            "github.com/owner/repo/tree/feature/foo",
+            "https://gitlab.com/group/subgroup/repo/-/tree/feature/foo/skills?ref_type=heads",
+            "https://gitlab.example.com/group/repo/-/tree/feature/foo", "gitlab:group/repo/-/tree/feature/foo",
+            "https://proxy.example.com/https://github.com/owner/repo/tree/feature/foo",
+        ] {
+            assert may_have_unencoded_ref_slash(url)?
+        }
+    }
+}
+
+test "excludes encoded refs, refs without a path, commits, and refs from outside the tree path" {
+    provide { std.sys.Env.Empty, std.sys.MemFs() } {
+        for url in [
+            "https://github.com/owner/repo/tree/feature%2Ffoo/skills", "https://github.com/owner/repo/tree/feature",
+            "https://github.com/owner/repo/tree/feature/", "https://github.com/owner/repo/tree/${std.text.repeat("a", 40)}/skills",
+            "https://github.com/owner/repo#feature", "owner/repo/tree/feature/foo#feature",
+            "https://dev.azure.com/org/project/_git/repo?path=/tree/feature&version=GBfeature",
+            "git@github.com:owner/repo/tree/feature/foo", "./tree/feature/foo",
+        ] {
+            assert !may_have_unencoded_ref_slash(url)?
+        }
+    }
+}
+
+test "matches tree URLs on the configured GitHub Enterprise host" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("GH_HOST", "github.example.com")])?), std.sys.MemFs() } {
+        assert may_have_unencoded_ref_slash("https://github.example.com/owner/repo/tree/feature/foo")?
+    }
+}
+
+test "owner_repo_of reads HTTPS, SSH and scp-like URLs" {
+    for (kind, url, expected) in [
+        (bskills.core.SourceType.Github, "https://github.com/a/b.git", "a/b"),
+        (bskills.core.SourceType.Gitlab, "https://gitlab.com/g/s/r.git", "g/s/r"),
+        (bskills.core.SourceType.Git, "ssh://git@host:22/a/b.git", "a/b"),
+        (bskills.core.SourceType.Git, "git@host:a/b.git", "a/b"),
+        (bskills.core.SourceType.Git, "git@host:b.git", ""),
+        (bskills.core.SourceType.Git, "file:///a/b", ""),
+        (bskills.core.SourceType.Download, "https://github.com/a/b", ""),
+        (bskills.core.SourceType.Local, "https://github.com/a/b", ""),
+    ] {
+        assert (owner_repo_of(bskills.core.ParsedSource { kind, url: url.clone() }) ?? "") == expected
+    }
+}
+
+test "a canonical name moves only GitHub sources, and keeps the rest" {
+    let parsed = bskills.core.ParsedSource { kind: .Github, url: "https://github.com/a/b.git", git_ref: .Some("v1") }
+    assert source_summary(with_canonical_github_repo(parsed, .Some("c/d"))) == "github https://github.com/c/d.git ref=v1"
+    assert with_canonical_github_repo(parsed, .Some("a/b")) == parsed
+    assert with_canonical_github_repo(parsed, .None) == parsed
+    parsed.kind = .Git
+    assert with_canonical_github_repo(parsed, .Some("c/d")) == parsed
+}
+
+test "parse_add_source takes a skill after #@ on a well-known host" {
+    provide { std.sys.Env.Empty, std.sys.MemFs() } {
+        assert source_summary(parse_add_source("https://example.com/x#@my%20skill")?) == "well-known https://example.com/x skill=my skill"
+        assert source_summary(parse_add_source("https://github.com/a/b#@s")?) == "github https://github.com/a/b.git skill=s"
+        for bad in ["https://example.com/x#@", "https://example.com/x#@%20", "https://example.com/x#@a%0Ab", "https://example.com/x#@a%E2%80%A8b"] {
+            let code = try { parse_add_source(bad)?.url } catch { bskills.core.Diag { code, .. } => code }
+            assert code == "SKILLS_INVALID_OPTION_VALUE"
+        }
+    }
+}

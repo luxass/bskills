@@ -1,15 +1,6 @@
 /// Stand-ins for items that other areas still port. Delete each one when its area is merged.
 namespace bskills.sources
 
-// TODO(merge): use the pack path of skills_sh from port/git-sources.
-/// The `/p/<id>` part of a pack page on skills.sh, or `None` for any other page.
-priv fn skills_sh_pack_path(url: std.url.Url) -> Option<str> {
-    if url.host != "skills.sh" && url.host != "www.skills.sh" { return .None }
-    let parts: Vec<str> = url.path.split("/")
-    if parts.len() < 3 || parts[1] != "p" || parts[2] == "" { return .None }
-    .Some("/p/${parts[2]}")
-}
-
 // TODO(merge): use is_internal_skill of skill discovery from port/skills.
 /// Whether frontmatter `metadata` marks the skill as internal.
 priv fn is_internal_metadata(metadata: std.json.Value) -> bool {

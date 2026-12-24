@@ -1,0 +1,502 @@
+/// Clones repositories into temp folders and fetches their submodules. Mirrors upstream's
+/// `src/sources/git.ts`; reading a clone is in `git_objects.blood`.
+namespace bskills.sources
+
+priv const MAX_SUBMODULE_DEPTH: u64 = 8
+/// Keeps one command below the argument length limit of the system.
+priv const SUBMODULE_PATH_BATCH: u64 = 100
+priv const MAX_SPARSE_SUBPATH_LENGTH: u64 = 4096
+priv const GH_STATUS_TIMEOUT_MS: u64 = 5000
+
+/// The line to print when [[fetch_submodules]] returns `false`.
+pub const SUBMODULES_FAILED_WARNING: str = "Warning: failed to initialize Git submodules; installed skills may be incomplete."
+
+/// Which submodules may be fetched. One on another host would get the user's git credentials.
+@derive(Eq, Show, Copy)
+pub enum SubmodulesPolicy { SameHost, All }
+
+/// How a clone was made, so that its submodules are fetched the same way.
+priv struct CloneContext {
+    priv repo_url: str,
+    priv submodules: Option<SubmodulesPolicy>,
+    priv env: Vec<(str, str)>,
+}
+
+/// The clones of this process.
+pub struct GitClones {
+    /// The folders whose links may point anywhere in the clone.
+    pub roots: CloneRoots,
+    /// The policy from the user's config, for clones that name none.
+    pub submodules: SubmodulesPolicy = .SameHost,
+    priv contexts: Map<str, CloneContext>,
+}
+
+pub fn GitClones.new() -> GitClones { GitClones { roots: CloneRoots.new(), contexts: Map.new() } }
+
+@derive(Eq, Show)
+pub struct CloneOptions {
+    /// A branch, a tag or a full commit SHA.
+    pub git_ref: Option<str> = .None,
+    /// The only folder that is needed. The clone may hold more.
+    pub subpath: Option<str> = .None,
+    pub submodules: Option<SubmodulesPolicy> = .None,
+}
+
+/// Whether `git_ref` is a full 40-character commit SHA.
+pub fn is_commit_sha(git_ref: str) -> bool {
+    git_ref.len == 40 && std.text.skip_bytes(git_ref, 0, { b => std.text.is_ascii_hexdigit(b) }) == 40
+}
+
+/// Whether git says that the remote does not have the requested ref.
+pub fn is_missing_ref_error(message: str) -> bool {
+    let lower: str = std.text.lower(message)
+    if lower.contains("couldn't find remote ref") || lower.contains("upload-pack: not our ref") { return true }
+    for line in std.text.split(lower, "\n") {
+        let .Ok(at) = (try std.text.find(line, "remote branch ")) else { continue }
+        if line[at + "remote branch ".len..line.len].contains(" not found in upstream origin") { return true }
+    }
+    false
+}
+
+pub fn is_github_sso_auth_error(message: str) -> bool {
+    let lower: str = std.text.lower(message)
+    for part in ["saml sso", "enforced sso", "enabled or enforced saml", "re-authorize the oauth application"] {
+        if lower.contains(part) { return true }
+    }
+    false
+}
+
+priv fn is_auth_failure(message: str) -> bool {
+    for part in [
+        "Authentication failed", "could not read Username", "Permission denied", "Repository not found",
+        "requested URL returned error: 403",
+    ] {
+        if message.contains(part) { return true }
+    }
+    is_github_sso_auth_error(message)
+}
+
+priv fn clone_failed(url: str, detail: str) -> bskills.core.Diag {
+    let shown: str = format_submodule_warning_url(url)
+    if detail.starts_with("spawn git ENOENT") {
+        return bskills.core.Diag {
+            code: "SKILLS_GIT_CLONE_FAILED",
+            why: "Failed to clone $shown: Git was not found.",
+            fix: "Install Git or add it to your PATH, then run `git --version` to verify.",
+        }
+    }
+    bskills.core.diag("SKILLS_GIT_CLONE_FAILED", "Failed to clone $shown: $detail")
+}
+
+/// Refuses a URL or ref that git could read as an option, or that holds control characters.
+priv fn check_git_arg(value: str, label: str, url: str) fails { bskills.core.Diag } {
+    if value == "" || value.starts_with("-") || has_control_byte(value) {
+        fail clone_failed(url, "Refusing unsafe git $label")
+    }
+}
+
+priv fn clone_timed_out() -> bskills.core.Diag needs { std.sys.Env } {
+    bskills.core.Diag {
+        code: "SKILLS_GIT_CLONE_TIMEOUT",
+        why: "Clone timed out after ${(clone_timeout_ms() + 500) / 1000}s. Common causes:\n  - Large repository: raise the timeout with SKILLS_CLONE_TIMEOUT_MS=600000 (10m)\n  - Slow network: retry, or clone manually and pass the local path to 'skills add'\n  - Private repo without credentials: ensure auth is configured\n      - For SSH: ssh-add -l (to check loaded keys)\n      - For HTTPS: gh auth status (if using GitHub CLI)",
+    }
+}
+
+priv fn auth_failed(url: str, remote: Option<GitHubRemote>, message: str) -> bskills.core.Diag {
+    let shown: str = format_submodule_warning_url(url)
+    let .Some(repo) = remote else {
+        return bskills.core.diag("SKILLS_GIT_AUTH_FAILED", "Could not access $shown.\n  - Check the repository URL. The repository may have been renamed or deleted.\n  - For private repos, ensure you have access\n  - For SSH: Check your keys with 'ssh -T git@github.com'\n  - For HTTPS: Run 'gh auth login' or configure git credentials")
+    }
+    let ssh_url: str = repo.ssh_url()
+    let checks: str = "gh auth status -h ${repo.host} or ssh -T git@${repo.host}"
+    if is_github_sso_auth_error(message) {
+        return bskills.core.diag("SKILLS_GIT_SAML_SSO_BLOCKED", "GitHub blocked HTTPS access to $shown because the organization enforces SAML SSO.\n  skills tried your existing git credentials and available fallbacks, but none succeeded.\n  - Re-authorize your GitHub credentials/app for that org's SSO policy\n  - Or rerun with SSH: skills add $ssh_url\n  - Verify access with: $checks")
+    }
+    bskills.core.diag("SKILLS_GIT_AUTH_FAILED", "Could not access $shown.\n  - Check the repository URL. The repository may have been renamed or deleted.\n  - For private repos, ensure you have access\n  - Retry with SSH: skills add $ssh_url\n  - Check access with: $checks")
+}
+
+/// `subpath` for `git sparse-checkout`, or `None` when it needs a full clone.
+pub fn normalize_sparse_subpath(subpath: Option<str>) -> Option<str> {
+    let .Some(raw) = subpath else { return .None }
+    if raw.len > MAX_SPARSE_SUBPATH_LENGTH { return .None }
+    let start: u64 = std.text.skip_bytes(raw, 0, { b => b == '/' })
+    let end: u64 = raw.len
+    while end > start && raw.byte(end - 1) == '/' { end -= 1 }
+    let trimmed: str = raw[start..end].clone()
+    if trimmed == "" || trimmed.starts_with("-") || trimmed.contains("\\") || has_control_byte(trimmed) { return .None }
+    for segment in std.text.split(trimmed, "/") {
+        if segment == "" || segment == "." || segment == ".." { return .None }
+    }
+    .Some(trimmed)
+}
+
+/// Whether `path` exists once links are followed.
+priv fn target_exists(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat(path)) is .Ok(_) }
+
+/// Makes a new folder that only this user can open.
+priv fn make_clone_dir() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { GitFailure } {
+    let suffix: str = match (try std.sys.Random.bytes(8)) {
+        .Ok(random) => std.enc.hex_str(random.view_of()),
+        .Err(_) => fail GitFailure { message: "no random name for the temp folder" },
+    }
+    let dir: str = std.path.join_in(std.path.host_flavor(), std.sys.temp_dir(), "skills-$suffix")
+    new_private_dir(dir)?
+    dir
+}
+
+priv fn new_private_dir(dir: str) needs { std.sys.Fs } fails { GitFailure } {
+    try { std.sys.Fs.create_dir_mode(dir, 0o700)? } catch {
+        std.sys.IoError { kind, .. } => fail GitFailure { message: "could not create the temp folder $dir: $kind" },
+    }
+}
+
+/// A leftover temp folder is not worth hiding the failure that led here.
+priv fn remove_dir_quietly(dir: str) needs { std.sys.Fs } { std.sys.Fs.remove_tree(dir) ?? () }
+
+priv fn reset_clone_dir(dir: str) needs { std.sys.Fs } fails { GitFailure } {
+    remove_dir_quietly(dir)
+    new_private_dir(dir)?
+}
+
+/// Fetches one commit. `git clone --branch` cannot name a commit.
+priv fn clone_at_sha(url: str, sha: str, dir: str, extra_env: Vec<(str, str)>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { GitFailure } {
+    let git: GitClient = git_client(TOP_LEVEL_GIT_PROTOCOLS, extra_env)
+    run_git(git, dir, ["init"])?
+    run_git(git, dir, ["remote", "add", "--", "origin", url.clone()])?
+    run_git(git, dir, ["fetch", "--depth", "1", "origin", sha.clone()])?
+    let _ = run_git(git, dir, ["checkout", "FETCH_HEAD"])?
+}
+
+priv fn clone_shallow(url: str, git_ref: Option<str>, dir: str, protocols: str, extra_env: Vec<(str, str)>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { GitFailure } {
+    let args: Vec<str> = ["clone", "--depth", "1"]
+    if git_ref is .Some(name) {
+        args.push("--branch")
+        args.push(name.clone())
+    }
+    for arg in ["--", url.clone(), dir.clone()] { args.push(arg.clone()) }
+    let _ = run_git(git_client(protocols, extra_env), "", args)?
+}
+
+/// A shallow clone that falls back to fetching `git_ref` as a commit. `protocols` limits the
+/// shallow clone.
+priv fn clone_or_fetch_sha(url: str, git_ref: Option<str>, dir: str, protocols: str, extra_env: Vec<(str, str)>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { GitFailure } {
+    let failure: GitFailure = match (try clone_shallow(url, git_ref, dir, protocols, extra_env)) {
+        .Ok(_) => return,
+        .Err(e) => e,
+    }
+    let .Some(sha) = git_ref else { fail failure }
+    if !is_commit_sha(sha) || !is_missing_ref_error(failure.message) { fail failure }
+    reset_clone_dir(dir)?
+    clone_at_sha(url, sha, dir, extra_env)?
+}
+
+/// Whether `subpath` or a folder above it is a link in the cloned commit.
+priv fn sparse_subpath_has_symlink(git: GitClient, dir: str, subpath: str) -> bool needs { std.sys.Env, std.sys.Process } fails { GitFailure } {
+    let segments: Vec<str> = std.text.split(subpath, "/")
+    let ancestors: Vec<str> = []
+    for i in 1..segments.len() { ancestors.push(join_segments(segments, 0, i)) }
+    if ancestors.len() > 0 {
+        // Without `-r`, large folders beside the subpath are not walked.
+        let args: Vec<str> = ["--literal-pathspecs", "ls-tree", "-z", "HEAD", "--"]
+        for ancestor in ancestors { args.push(ancestor.clone()) }
+        for entry in parse_tree_entries(run_git(git, dir, args)?) {
+            if entry.mode == SYMLINK_MODE && ancestors.contains(entry.path) { return true }
+        }
+    }
+    let below: str = run_git(git, dir, ["--literal-pathspecs", "ls-tree", "-r", "-z", "HEAD", "--", subpath.clone()])?
+    parse_tree_entries(below).any({ entry => entry.mode == SYMLINK_MODE })
+}
+
+priv fn sparse_clone(url: str, dir: str, subpath: str, git_ref: Option<str>, extra_env: Vec<(str, str)>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { GitFailure } {
+    let git: GitClient = git_client(TOP_LEVEL_GIT_PROTOCOLS, extra_env)
+    let args: Vec<str> = ["clone", "--depth", "1", "--filter=blob:none", "--sparse", "--no-checkout"]
+    if git_ref is .Some(name) {
+        args.push("--branch")
+        args.push(name.clone())
+    }
+    for arg in ["--", url.clone(), dir.clone()] { args.push(arg.clone()) }
+    run_git(git, "", args)?
+
+    let reader: GitClient = GitClient { env: env_with(git.env, [("GIT_OPTIONAL_LOCKS", "0")]), config: [] }
+    // A link could point outside the sparse folders, so it needs every file.
+    if sparse_subpath_has_symlink(reader, dir, subpath)? {
+        run_git(git, dir, ["sparse-checkout", "disable"])?
+    } else {
+        run_git(git, dir, ["sparse-checkout", "set", "--cone", "--", subpath.clone()])?
+    }
+    let _ = run_git(git, dir, ["checkout"])?
+}
+
+/// Clones only `subpath`. It returns `false` and leaves `dir` empty when a full clone is needed.
+priv fn try_sparse_clone(url: str, dir: str, subpath: str, git_ref: Option<str>, extra_env: Vec<(str, str)>) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { GitFailure } {
+    let is_remote: bool = false
+    for prefix in ["https://", "http://", "ssh://", "git@"] {
+        if starts_with_ignore_case(url, prefix) { is_remote = true }
+    }
+    if !is_remote { return false }
+    if (try sparse_clone(url, dir, subpath, git_ref, extra_env)) is .Ok(_) { return true }
+    reset_clone_dir(dir)?
+    false
+}
+
+/// Clones with the GitHub CLI and its login. It returns `false` when the CLI is not logged in.
+priv fn try_gh_clone(remote: GitHubRemote, dir: str, git_ref: Option<str>) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { GitFailure } {
+    let env: Map<str, str> = env_with(git_env_for_other_repo(), [("GIT_TERMINAL_PROMPT", "0")])
+    let status: std.sys.Output = match (try run_program("gh", ["auth", "status", "-h", remote.host.clone()], env, GH_STATUS_TIMEOUT_MS)) {
+        .Ok(output) => output,
+        .Err(_) => return false,
+    }
+    let target: str = if gh_uses_ssh("${status.stdout}${status.stderr}") { remote.ssh_url() } else { remote.slug() }
+    let args: Vec<str> = ["repo", "clone", target, dir.clone(), "--", "--depth=1"]
+    if git_ref is .Some(name) {
+        args.push("--branch")
+        args.push(name.clone())
+    }
+    // `gh` starts git itself, so the config that disarms the repository goes through the environment.
+    let parameters: str = env.lookup("GIT_CONFIG_PARAMETERS") ?? ""
+    for entry in no_repo_executables() {
+        if parameters != "" { parameters.push(" ") }
+        parameters.push("'$entry'")
+    }
+    let clone_env: Map<str, str> = env_with(env, [("GIT_ALLOW_PROTOCOL", NETWORK_GIT_PROTOCOLS), ("GIT_CONFIG_PARAMETERS", parameters)])
+    run_program("gh", args, clone_env, clone_timeout_ms())?
+    true
+}
+
+/// Whether `gh auth status` says that git operations use SSH.
+priv fn gh_uses_ssh(status: str) -> bool {
+    let label: str = "git operations protocol:"
+    let lower: str = std.text.lower(status)
+    let at: u64 = 0
+    while (try std.text.find_from(lower, label, at)) is .Ok(found) {
+        at = found + label.len
+        let value: u64 = std.text.skip_bytes(lower, at, { b => is_git_space(b) })
+        if value > at && std.text.matches_at(lower, value, "ssh") { return true }
+    }
+    false
+}
+
+/// The key of a clone in [[GitClones]].
+priv fn clone_key(dir: str) -> str needs { std.sys.Fs } {
+    match (try absolute_path(dir, .None)) {
+        .Ok(path) => path,
+        .Err(_) => dir.clone(),
+    }
+}
+
+/// How the clone that was made can fetch more: from `url`, with `env`.
+priv fn clone_into(url: str, options: CloneOptions, dir: str) -> CloneContext needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { bskills.core.Diag, GitFailure } {
+    let git_ref: Option<str> = options.git_ref.clone()
+    let auth: Option<TokenAuth> = resolve_token_auth(url)
+    let auth_env: Vec<(str, str)> = token_env(auth)
+    let context: CloneContext = CloneContext { repo_url: url.clone(), submodules: options.submodules, env: auth_env.clone() }
+    if normalize_sparse_subpath(options.subpath) is .Some(subpath) {
+        if try_sparse_clone(url, dir, subpath, git_ref, auth_env)? { return context }
+    }
+
+    let failure: GitFailure = match (try clone_or_fetch_sha(url, git_ref, dir, TOP_LEVEL_GIT_PROTOCOLS, auth_env)) {
+        .Ok(_) => return context,
+        .Err(e) => e,
+    }
+    let message: str = redact_git_output(failure.message, url, auth)
+    if failure.timed_out || message.contains("timed out") { fail clone_timed_out() }
+    if !is_auth_failure(message) { fail clone_failed(url, message) }
+
+    context.env = []
+    if auth is .Some(_) {
+        // A stale token must not break a public clone, nor one that the user's own login can make.
+        reset_clone_dir(dir)?
+        if (try clone_or_fetch_sha(url, git_ref, dir, TOP_LEVEL_GIT_PROTOCOLS, [])) is .Ok(_) { return context }
+    }
+    let remote: Option<GitHubRemote> = parse_github_repo_url(url)
+    if remote is .Some(repo) && is_github_https_clone_url(url) {
+        reset_clone_dir(dir)?
+        if (try try_gh_clone(repo, dir, git_ref)) is .Ok(true) { return context }
+        reset_clone_dir(dir)?
+        context.repo_url = repo.ssh_url()
+        context.env = [("GIT_SSH_COMMAND", std.sys.Env.var("GIT_SSH_COMMAND") ?? "ssh -o BatchMode=yes")]
+        if (try clone_or_fetch_sha(context.repo_url, git_ref, dir, NETWORK_GIT_PROTOCOLS, context.env)) is .Ok(_) { return context }
+    }
+    fail auth_failed(url, remote, message)
+}
+
+/// Clones `url` into a new temp folder and returns that folder. Remove it with [[cleanup_temp_dir]].
+/// Submodules are left out; see [[fetch_submodules]].
+pub fn clone_repo(mut clones: GitClones, url: str, options: CloneOptions = CloneOptions {}) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { bskills.core.Diag } {
+    if starts_with_ignore_case(url, "ext::") {
+        fail bskills.core.diag("SKILLS_UNSUPPORTED_GIT_TRANSPORT", "Unsupported Git transport: ext")
+    }
+    check_git_arg(url, "URL", url)?
+    if options.git_ref is .Some(git_ref) { check_git_arg(git_ref, "ref", url)? }
+
+    let dir: str = try { make_clone_dir()? } catch { GitFailure { message, .. } => fail clone_failed(url, message) }
+    let context: CloneContext = try { clone_into(url, options, dir)? } catch {
+        bskills.core.Diag { code, why, fix } => {
+            remove_dir_quietly(dir)
+            fail bskills.core.Diag { code, why, fix }
+        },
+        GitFailure { message, .. } => {
+            remove_dir_quietly(dir)
+            fail clone_failed(url, message)
+        },
+    }
+    clones.contexts.insert(clone_key(dir), context)
+    clones.roots.mark(dir)
+    dir
+}
+
+/// The `submodule.<name>.<field>` values in the config that `source` selects, by name.
+priv fn read_submodule_config(git: GitClient, dir: str, source: Vec<str>, field: str) -> Map<str, str> needs { std.sys.Env, std.sys.Process } {
+    let values: Map<str, str> = Map.new()
+    let args: Vec<str> = ["config"]
+    for arg in source { args.push(arg.clone()) }
+    for arg in ["-z", "--get-regexp", "^submodule\\..*\\.$field$"] { args.push(arg.clone()) }
+    // Git exits with 1 when nothing matches.
+    let .Ok(output) = (try run_git(git, dir, args)) else { return values }
+    let prefix: str = "submodule."
+    for entry in std.text.split(output, "\u{0}") {
+        let newline: u64 = find_any(entry, 0, "\n")
+        if newline == entry.len { continue }
+        let key: str = entry[0..newline].clone()
+        if !key.starts_with(prefix) || !key.ends_with(".$field") || key.len < prefix.len + field.len + 1 { continue }
+        values.insert(key[prefix.len..key.len - field.len - 1].clone(), entry[newline + 1..entry.len].clone())
+    }
+    values
+}
+
+/// Runs `git <args> -- <paths>` for a part of `paths` at a time.
+priv fn run_in_path_batches(git: GitClient, dir: str, args: Vec<str>, paths: Vec<str>) needs { std.sys.Env, std.sys.Process } fails { GitFailure } {
+    let start: u64 = 0
+    while start < paths.len() {
+        let end: u64 = if paths.len() - start > SUBMODULE_PATH_BATCH { start + SUBMODULE_PATH_BATCH } else { paths.len() }
+        let batch: Vec<str> = args.clone()
+        batch.push("--")
+        for i in start..end { batch.push(paths[i].clone()) }
+        run_git(git, dir, batch)?
+        start = end
+    }
+}
+
+/// Fetches the submodules on `repo_host`, and theirs. Those on another host are switched off, so
+/// that no later git command contacts them.
+priv fn update_same_host_submodules(
+    git: GitClient,
+    dir: str,
+    repo_host: Option<str>,
+    depth: u64,
+    requested: Option<Vec<str>>,
+    mut warnings: Vec<bskills.core.Diag>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { GitFailure } {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    if depth > MAX_SUBMODULE_DEPTH || !target_exists(std.path.join_in(flavor, dir, ".gitmodules")) { return }
+
+    // `init` writes the URLs with relative ones resolved, without using the network.
+    match requested {
+        .Some(paths) => run_in_path_batches(git, dir, ["submodule", "init"], paths)?,
+        .None => { run_git(git, dir, ["submodule", "init"])? },
+    }
+    let urls: Map<str, str> = read_submodule_config(git, dir, ["--local"], "url")
+    if urls.is_empty() { return }
+    let paths: Map<str, str> = read_submodule_config(git, dir, ["-f", ".gitmodules"], "path")
+    let wanted: Map<str, bool> = Map.new()
+    for path in requested ?? [] { wanted.insert(path.clone(), true) }
+
+    let declared: Option<Map<str, str>> = .None
+    let allowed: Vec<str> = []
+    for name in urls.keys() {
+        let url: str = urls.lookup(name) ?? ""
+        let path: str = paths.lookup(name) ?? ""
+        if requested is .Some(_) && !wanted.contains(path) { continue }
+        if path != "" && is_same_host_submodule_url(url, repo_host) {
+            allowed.push(path)
+            continue
+        }
+        run_git(git, dir, ["config", "--local", "--remove-section", "submodule.$name"])?
+        run_git(git, dir, ["config", "--local", "submodule.$name.active", "false"])?
+        if path == "" { continue }
+        if declared is .None { declared = .Some(read_submodule_config(git, dir, ["-f", ".gitmodules"], "url")) }
+        // The declared URL is what the repository's author wrote. The resolved one can hold the
+        // user's credentials.
+        let shown: str = match declared {
+            .Some(found) => found.lookup(name) ?? url,
+            .None => url,
+        }
+        warnings.push(bskills.core.Diag {
+            code: "SKILLS_SUBMODULE_OTHER_HOST",
+            why: "Skipping Git submodule on a different host than the repository: ${format_submodule_warning_url(shown)}",
+            fix: "Run `skills config set -g git.submodules all` if you trust this repository",
+        })
+    }
+    run_in_path_batches(git, dir, ["submodule", "update", "--depth", "1"], allowed)?
+
+    let root: str = clone_key(dir)
+    for path in allowed {
+        let submodule: str = match (try absolute_path(path, .Some(root.clone()))) {
+            .Ok(found) => found,
+            .Err(_) => continue,
+        }
+        if submodule == root || !std.path.is_under_in(flavor, submodule, root) { continue }
+        update_same_host_submodules(git, submodule, repo_host, depth + 1, .None, mut warnings)?
+    }
+}
+
+@derive(Eq, Show)
+pub struct SubmoduleOptions {
+    /// Only the submodules at these paths. `None` fetches every submodule.
+    pub paths: Option<Vec<str>> = .None,
+    /// Where the clone came from, when this process did not make it.
+    pub repo_url: Option<str> = .None,
+    pub submodules: Option<SubmodulesPolicy> = .None,
+}
+
+priv fn update_submodules(clones: GitClones, dir: str, options: SubmoduleOptions, mut warnings: Vec<bskills.core.Diag>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { GitFailure } {
+    let context: CloneContext = CloneContext { repo_url: "", submodules: .None, env: [] }
+    if clones.contexts.get_view(clone_key(dir)) is .Some(found) {
+        context.repo_url = found.repo_url.clone()
+        context.submodules = found.submodules
+        context.env = found.env.clone()
+    }
+    let policy: SubmodulesPolicy = options.submodules ?? context.submodules ?? clones.submodules
+    let git: GitClient = git_client(if has_file_protocol_opt_in() { TOP_LEVEL_GIT_PROTOCOLS } else { NETWORK_GIT_PROTOCOLS }, context.env)
+    git.env.insert("GIT_LITERAL_PATHSPECS", "1")
+
+    if policy == SubmodulesPolicy.All {
+        let args: Vec<str> = ["submodule", "update", "--init", "--recursive", "--depth", "1"]
+        match options.paths {
+            .Some(paths) => run_in_path_batches(git, dir, args, paths)?,
+            .None => { run_git(git, dir, args)? },
+        }
+        return
+    }
+    let url: str = options.repo_url ?? context.repo_url
+    if url == "" && options.repo_url is .None {
+        url = match (try run_git(git, dir, ["config", "--local", "--get", "remote.origin.url"])) {
+            .Ok(output) => std.text.trim(output).clone(),
+            .Err(_) => "",
+        }
+    }
+    update_same_host_submodules(git, dir, git_remote_host(url), 0, options.paths, mut warnings)?
+}
+
+/// Fetches the submodules of the clone in `dir`. It returns `false` when git failed; the caller
+/// then prints [[SUBMODULES_FAILED_WARNING]] unless it tries again.
+pub fn fetch_submodules(clones: GitClones, dir: str, options: SubmoduleOptions, mut warnings: Vec<bskills.core.Diag>) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if options.paths is .Some(paths) {
+        if paths.is_empty() { return true }
+    }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    if target_exists(std.path.join_in(flavor, dir, ".git")) && !target_exists(std.path.join_in(flavor, dir, ".gitmodules")) { return true }
+    (try update_submodules(clones, dir, options, mut warnings)) is .Ok(_)
+}
+
+/// Removes a clone. It refuses a folder outside the temp folder.
+pub fn cleanup_temp_dir(mut clones: GitClones, dir: str) needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag, std.sys.IoError } {
+    let path: str = absolute_path(dir, .None)?
+    let temp: str = absolute_path(std.sys.temp_dir(), .None)?
+    if path != temp && !std.path.is_under_in(std.path.host_flavor(), path, temp) {
+        fail bskills.core.diag("SKILLS_CLEANUP_OUTSIDE_TEMP_DIR", "Attempted to clean up directory outside of temp directory")
+    }
+    let _ = clones.contexts.remove(path)
+    clones.roots.unmark(path)
+    if std.sys.Fs.exists(path)? { std.sys.Fs.remove_tree(path)? }
+}
