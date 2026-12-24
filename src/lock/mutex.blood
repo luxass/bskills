@@ -106,8 +106,10 @@ priv fn break_stale_lock(mutex: str, seen: std.sys.Stat) -> bool needs { std.sys
 
 /// Removes the mutex when it still holds `token`.
 priv fn release_owned_mutex(mutex: str, token: str) needs { std.sys.Fs } {
-    let current = try { std.sys.Fs.read_text(mutex)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
-    if current == token { let _ = removed(mutex) }
+    let current: Option<str> = try { .Some(std.sys.Fs.read_text(mutex)?) } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+    if current == .Some(token.clone()) { let _ = removed(mutex) }
 }
 
 priv fn release_mutex(mutex: str, token: str) needs { std.sys.Fs, std.sys.Clock } {

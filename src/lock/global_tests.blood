@@ -108,7 +108,7 @@ priv fn adds_to_lock_below(state: str, name: str) -> bool needs { std.sys.Fs, st
             add_to_global_lock([NamedGlobalEntry { name: name.clone(), entry: gamma() }])?
         }
         true
-    } catch { _ => false }
+    } catch { bskills.core.Diag { .. } | std.sys.IoError { .. } | std.Malformed { .. } => false }
 }
 
 test "keeps every entry when skills are added concurrently" {

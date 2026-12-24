@@ -109,20 +109,25 @@ pub fn write_lock_file(path: str, lock: LockDocument) needs { std.sys.Fs } fails
 /// symbolic link stays a link and its target is replaced, so linked dotfiles keep working. A
 /// file that is not writable fails, although a rename alone would succeed.
 pub fn write_file_atomic(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let target: str = path.clone()
-    try {
-        let fd = std.sys.Fs.open(path, .WriteOnly)?
-        std.sys.Fs.close_quiet(move fd)
-        target = std.sys.Fs.resolve(path)?
-    } catch {
-        std.sys.IoError { kind: .NotFound, .. } => (),
-        _ => ?,
-    }
+    let target = writable_target(path)?
     let (pid, nonce) = std.sys.Fs.temp_seed(target)
     let temp = "${target}.${pid}.${nonce}.tmp"
     write_new_file(temp, content, 0o666)?
-    errdefer { let _ = try std.sys.Fs.remove(temp) }
+    errdefer { let _ = removed(temp) }
     std.sys.Fs.rename(temp, target)?
+}
+
+/// The file that a write to `path` replaces: where its links lead, or `path` itself when there is
+/// no file yet. Fails when the file exists and may not be written.
+priv fn writable_target(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let fd = std.sys.Fs.open(path, .WriteOnly)?
+        std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.resolve(path)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => path.clone(),
+        _ => ?,
+    }
 }
 
 /// Creates the file `path` with `content`, and `mode` narrowed by the umask. Fails `Exists` when
@@ -132,7 +137,7 @@ pub fn write_new_file(path: str, content: str, mode: u32) needs { std.sys.Fs } f
     let written = try std.sys.Fs.write_all(fd, content)
     std.sys.Fs.close_quiet(move fd)
     if written is .Err(problem) {
-        let _ = try std.sys.Fs.remove(path)
+        let _ = removed(path)
         fail problem.clone()
     }
 }
