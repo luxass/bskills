@@ -1,0 +1,117 @@
+namespace bskills.commands
+
+/// Runs `skills init` in `cwd` and answers what it has printed so far.
+priv fn init_in(cwd: str, args: Vec<str>) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { bskills.core.Diag, std.sys.IoError, std.Malformed } {
+    let ctx = new_context(args, cwd, "1.0.0")?
+    init_skill(ctx, if args.len() > 0 { args[0].clone() } else { "" })?
+    std.sys.Stdio.Capture.stdout_text()?
+}
+
+priv fn init_env() -> std.sys.EnvMap fails { std.Malformed } { std.sys.EnvMap.from([("HOME", "/home/u")])? }
+
+test "uses the last directory as the skill name but keeps the full relative path in instructions" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(init_env()?), std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/work")?
+        let out = init_in("/work", [".agents/skills/my-skill"])?
+        let content = std.sys.Fs.read_text("/work/.agents/skills/my-skill/SKILL.md")?
+        assert content.contains("name: my-skill\n")
+        assert content.contains("# my-skill\n")
+        assert out.contains("https://example.com/.agents/skills/my-skill/SKILL.md")
+    }
+}
+
+test "resolves absolute paths inside and outside the working directory" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(init_env()?), std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/work/project")?
+        let inside = init_in("/work/project", ["/work/project/my-skill"])?
+        assert std.sys.Fs.read_text("/work/project/my-skill/SKILL.md")?.contains("name: my-skill\n")
+        assert inside.contains("Edit my-skill/SKILL.md")
+        assert inside.contains("https://example.com/my-skill/SKILL.md")
+
+        let outside = init_in("/work/project", ["/work/outside"])?
+        assert std.sys.Fs.read_text("/work/outside/SKILL.md")?.contains("name: outside\n")
+        assert outside.contains("Edit /work/outside/SKILL.md")
+        assert outside.contains("https://example.com/outside/SKILL.md")
+        assert init_in("/work/project", ["/work/outside"])?.contains("Skill already exists at /work/outside/SKILL.md")
+    }
+}
+
+test "rejects root paths that have no skill directory name" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(init_env()?), std.sys.Stdio.Capture } {
+        let cases: Vec<(str, Vec<str>)> = [("/work", ["/"]), ("/", [])]
+        for (cwd, args) in cases {
+            let code = try {
+                init_in(cwd, args)?
+                ""
+            } catch {
+                bskills.core.Diag { code, .. } => code,
+                _ => ?,
+            }
+            assert code == "SKILLS_INVALID_OPTION_VALUE"
+        }
+        assert !bskills.agents.path_exists("/SKILL.md")
+    }
+}
+
+test "uses the current directory name for an explicit dot" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(init_env()?), std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/work/here")?
+        init_in("/work/here", ["."])?
+        assert std.sys.Fs.read_text("/work/here/SKILL.md")?.contains("name: here\n")
+    }
+}
+
+test "should initialize a skill and create SKILL.md" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(init_env()?), std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/work")?
+        assert init_in("/work", ["my-test-skill"])? == """
+            Initialized skill: my-test-skill
+
+            Created:
+              my-test-skill/SKILL.md
+
+            Next steps:
+              1. Edit my-test-skill/SKILL.md to define your skill instructions
+              2. Update the name and description in the frontmatter
+
+            Publishing:
+              GitHub:  Push to a repo, then npx skills add <owner>/<repo>
+              URL:     Host the file, then npx skills add https://example.com/my-test-skill/SKILL.md
+
+            Browse existing skills for inspiration at https://skills.sh/
+
+
+            """
+        assert std.sys.Fs.read_text("/work/my-test-skill/SKILL.md")? == """
+            ---
+            name: my-test-skill
+            description: A brief description of what this skill does
+            ---
+
+            # my-test-skill
+
+            Instructions for the agent to follow when this skill is activated.
+
+            ## When to use
+
+            Describe when this skill should be used.
+
+            ## Instructions
+
+            1. First step
+            2. Second step
+            3. Additional steps as needed
+
+            """
+    }
+}
+
+test "quotes a name that YAML would read as something else" {
+    assert starter_skill_md("true").contains("name: \"true\"\n")
+}
+
+test "takes a name that starts with a dash after --" {
+    assert verify_args(["--", "-my-skill"], [])?.positionals == ["-my-skill"]
+    assert verify_args([], [])?.positionals == []
+}

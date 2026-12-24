@@ -1,6 +1,76 @@
-/// Creates a skill: `skills init`.
+/// Creates a skill: `skills init`. Mirrors upstream's `src/commands/init.ts`.
 namespace bskills.commands
 
-pub fn run_init(mut _ctx: Context, _args: Vec<str>) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
-    fail not_ported("init")
+pub fn run_init(mut ctx: Context, args: Vec<str>) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    let parsed = verify_args(args, [])?
+    ctx.print_logo()
+    ctx.console.print_line()
+    init_skill(ctx, if parsed.positionals.len() > 0 { parsed.positionals[0].clone() } else { "" })?
+    0
+}
+
+/// Writes a starter `SKILL.md` to the folder `name`, or to the working folder when it is empty.
+priv fn init_skill(ctx: Context, name: str)
+    needs { std.sys.Fs, std.sys.Stdio } fails { bskills.core.Diag, std.sys.IoError } {
+    let cwd = ctx.host.cwd.clone()
+    let dir = ctx.host.resolve(name)
+    let skill_name = std.path.file_name(dir) catch {
+        std.NotFound { .. } => fail bskills.config.invalid_option("name", "a directory path with a skill name"),
+    }
+    let file = bskills.agents.join_path(dir, "SKILL.md")
+    let is_inside = bskills.utils.is_path_within(file, cwd)
+    let shown = if is_inside { std.path.relative(cwd, file) } else { file.clone() }
+    let palette = ctx.console.palette
+    let dim = palette.start_dim()
+    let text = palette.start_text()
+    let reset = palette.reset()
+    if bskills.agents.path_exists(file) {
+        ctx.console.print_result("${text}Skill already exists at ${dim}${shown}${reset}")?
+        return
+    }
+    if name != "" { std.sys.Fs.make_dir_all(dir)? }
+    bskills.lock.write_file_atomic(file, starter_skill_md(skill_name))?
+
+    let url_path = if is_inside { shown.clone() } else { "${skill_name}/SKILL.md" }
+    ctx.console.print_result("""
+        ${text}Initialized skill: ${dim}${skill_name}${reset}
+
+        ${dim}Created:${reset}
+          ${shown}
+
+        ${dim}Next steps:${reset}
+          1. Edit ${text}${shown}${reset} to define your skill instructions
+          2. Update the ${text}name${reset} and ${text}description${reset} in the frontmatter
+
+        ${dim}Publishing:${reset}
+          ${dim}GitHub:${reset}  Push to a repo, then ${text}npx skills add <owner>/<repo>${reset}
+          ${dim}URL:${reset}     Host the file, then ${text}npx skills add https://example.com/${url_path}${reset}
+
+        Browse existing skills for inspiration at ${text}https://skills.sh/${reset}
+
+        """)?
+}
+
+priv fn starter_skill_md(name: str) -> str {
+    """
+    ---
+    name: ${bskills.config.yaml_text(name, false)}
+    description: A brief description of what this skill does
+    ---
+
+    # ${name}
+
+    Instructions for the agent to follow when this skill is activated.
+
+    ## When to use
+
+    Describe when this skill should be used.
+
+    ## Instructions
+
+    1. First step
+    2. Second step
+    3. Additional steps as needed
+
+    """
 }

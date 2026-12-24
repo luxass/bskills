@@ -37,7 +37,8 @@ priv fn invalid_config_agents(path: str, key: str, invalid: Vec<str>, valid: Vec
     }
 }
 
-priv fn invalid_agents(invalid: Vec<str>, valid: Vec<str>) -> bskills.core.Diag {
+/// For agent ids that no agent has. `valid` lists the known ones.
+pub fn invalid_agents(invalid: Vec<str>, valid: Vec<str>) -> bskills.core.Diag {
     bskills.core.Diag {
         code: "SKILLS_INVALID_AGENTS",
         why: "Invalid agents: ${std.text.join(invalid, ", ")}",
@@ -87,6 +88,7 @@ priv fn config_lock_busy(mutex: str) -> bskills.core.Diag {
     bskills.core.diag("SKILLS_CONFIG_LOCK_BUSY", "Timed out waiting for ${mutex}: another skills process is updating the config file. If none is running, delete the file, then retry.")
 }
 
-priv fn invalid_option(option: str, expected: str) -> bskills.core.Diag {
+/// For an option or setting whose value is wrong.
+pub fn invalid_option(option: str, expected: str) -> bskills.core.Diag {
     bskills.core.diag("SKILLS_INVALID_OPTION_VALUE", "${option} must be ${expected}")
 }
