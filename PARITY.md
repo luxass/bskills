@@ -54,7 +54,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `tests/blob-root-skill.test.ts` | 2 | 0 | pending |  |
 | `tests/blob-snapshot-consistency.test.ts` | 5 | 0 | pending |  |
 | `tests/clone-submodules.test.ts` | 15 | 0 | pending |  |
-| `tests/concurrency.test.ts` | 5 | 0 | pending |  |
+| `tests/concurrency.test.ts` | 5 | 5 | ported |  |
 | `tests/direct-download-add.test.ts` | 13 | 0 | pending |  |
 | `tests/dist.test.ts` | 1 | 0 | n/a | npm build output |
 | `tests/download-lock.test.ts` | 6 | 0 | pending |  |

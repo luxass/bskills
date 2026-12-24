@@ -1,0 +1,86 @@
+/// How many downloads run at once, and the helper that keeps to that limit.
+namespace bskills.utils
+
+/// The number of clones and downloads that run at once by default.
+pub const DEFAULT_FETCH_CONCURRENCY: u64 = 4
+
+/// The number of small HTTP requests that run at once by default.
+pub const DEFAULT_HTTP_CONCURRENCY: u64 = 10
+
+/// JavaScript's largest exact integer. Upstream ignores environment limits above it.
+priv const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991
+
+/// `text` as a positive whole number written in ASCII digits only, or `None`.
+pub fn parse_positive_integer(text: str) -> Option<u64> {
+    if text.len == 0 { return .None }
+    let total: u64 = 0
+    for i in 0..text.len {
+        let b: u8 = text.byte(i)
+        if b < '0' || b > '9' { return .None }
+        total = total * 10 + (b - '0').to_u64()
+        if total > MAX_SAFE_INTEGER { return .None }
+    }
+    if total == 0 { .None } else { .Some(total) }
+}
+
+/// The positive whole number in environment variable `name`, or `None` when unset or invalid.
+pub fn positive_integer_env(name: str) -> Option<u64> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(text) => parse_positive_integer(text),
+        .None => .None,
+    }
+}
+
+/// How many clones or downloads may run at once. `SKILLS_CLONE_CONCURRENCY` overrides it.
+pub fn fetch_concurrency() -> u64 needs { std.sys.Env } {
+    positive_integer_env("SKILLS_CLONE_CONCURRENCY") ?? DEFAULT_FETCH_CONCURRENCY
+}
+
+/// How many small HTTP requests may run at once. `SKILLS_CLONE_CONCURRENCY` overrides it.
+pub fn http_concurrency() -> u64 needs { std.sys.Env } {
+    positive_integer_env("SKILLS_CLONE_CONCURRENCY") ?? DEFAULT_HTTP_CONCURRENCY
+}
+
+/// One finished item and its place in the input.
+priv struct IndexedResult<U> {
+    at: u64,
+    value: U,
+}
+
+/// Takes items from `next` until none is left.
+priv fn run_worker<T: std.Shareable, U: std.Portable>(items: [T], next: std.sync.Atomic<u64>, f: |T| -> U from {}) -> Vec<IndexedResult<U>> {
+    let done: Vec<IndexedResult<U>> = []
+    while true {
+        let at: u64 = next.fetch_add(1u64, .SeqCst)
+        if at >= items.len() { break }
+        done.push(IndexedResult { at, value: f(items[at]) })
+    }
+    done
+}
+
+/// `f` over every item with at most `limit` running at once, results in the order of `items`.
+/// `f` runs on worker tasks, so it reaches only `shareable` services.
+///
+/// `scope(max_concurrency = N)` takes only a literal, and `limit` comes from the environment, so
+/// this starts `limit` workers that share a counter.
+pub fn map_concurrent<T: std.Shareable, U: std.Portable>(items: [T], limit: u64, f: |T| -> U from {}) -> Vec<U> needs { std.tasks.Tasks } {
+    let count: u64 = items.len()
+    let places: u64 = if limit == 0 { 1 } else { limit }
+    let workers: u64 = if count < places { count } else { places }
+    let next = std.sync.Atomic.new(0u64)
+    let results: Vec<IndexedResult<U>> = Vec.with_capacity(count)
+    scope {
+        let running: Vec<std.tasks.Task<Vec<IndexedResult<U>>, std.tasks.NoError>> = Vec.with_capacity(workers)
+        for _ in 0..workers {
+            let task: std.tasks.Task<Vec<IndexedResult<U>>, std.tasks.NoError> = fork { run_worker(items, next, f) }
+            running.push_linear(move task)
+        }
+        for task in move running {
+            for result in move task.join_ok() { results.push(result) }
+        }
+    }
+    results.sort_by({ a, b => a.at.cmp(b.at) })
+    let values: Vec<U> = Vec.with_capacity(count)
+    for result in move results { values.push(result.value) }
+    values
+}
