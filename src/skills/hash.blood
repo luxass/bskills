@@ -1,0 +1,118 @@
+/// The `computedHash` of a skill in `skills-lock.json` (v2). A change here must bump the lock version.
+namespace bskills.skills
+
+/// A file that counts towards a skill's hash. `path` is relative to the skill's folder.
+@derive(Eq)
+pub struct HashedFile {
+    pub path: str,
+    pub content: Vec<u8>,
+}
+
+/// Whether installs and hashes leave out an entry called `name`.
+pub fn is_excluded(name: str, is_directory: bool) -> bool {
+    name == "metadata.json" || (is_directory && (name == ".git" || name == "__pycache__" || name == "__pypackages__"))
+}
+
+/// Whether any part of the relative path of a file is left out.
+pub fn is_excluded_path(relative_path: str) -> bool {
+    let parts: Vec<str> = [part.clone() for part in relative_path.replace("\\", "/").split("/") if part != ""]
+    for i in 0..parts.len() {
+        if is_excluded(parts[i], i + 1 < parts.len()) { return true }
+    }
+    false
+}
+
+/// `content` with CRLF as LF, unless a NUL byte marks it as binary.
+priv fn normalize_line_endings(content: [u8]) -> Vec<u8> {
+    let len = content.len()
+    let out: Vec<u8> = []
+    if std.bytes.find_byte(content, 0, len, 0) < len {
+        out.push_bytes(content)
+        return out
+    }
+    let from: u64 = 0
+    while from < len {
+        let at = std.bytes.find(content, from, len, "\r\n")
+        out.push_bytes(content[from..at])
+        if at == len { break }
+        out.push('\n')
+        from = at + 2
+    }
+    out
+}
+
+/// The SHA-256 of `files`, sorted by the bytes of their paths, each as `path NUL length NUL content`.
+pub fn hash_skill_files(files: [HashedFile]) -> str {
+    let entries: Vec<HashedFile> = [
+        HashedFile { path: file.path.replace("\\", "/"), content: normalize_line_endings(file.content) } for file in files
+    ]
+    entries.sort_by_key({ entry => entry.path.clone() })
+    let hasher = std.crypto.Sha256.new()
+    for entry in entries {
+        hasher.update(entry.path)
+        hasher.update("\0${entry.content.len()}\0")
+        hasher.update(entry.content)
+    }
+    std.text.to_hex(hasher.finish().to_vec())
+}
+
+/// The hash of the files that an install of `skill_dir` would copy.
+pub fn compute_skill_folder_hash(skill_dir: str, clones: bskills.sources.CloneRoots) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    hash_skill_files(collect_skill_folder_files(skill_dir, clones)?)
+}
+
+/// The hash of a skill that is only its entry file.
+pub fn compute_skill_file_hash(skill_dir: str, skill_file_name: str = "SKILL.md") -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let content = std.sys.Fs.read(std.path.join(skill_dir, skill_file_name))?
+    hash_skill_files([HashedFile { path: skill_file_name.clone(), content }])
+}
+
+/// The installable files of `skill_dir`. A symlink counts as what it points to; links that are
+/// broken, cyclic, or that leave the skill (or the clone that holds it) are left out.
+pub fn collect_skill_folder_files(skill_dir: str, clones: bskills.sources.CloneRoots) -> Vec<HashedFile> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = link_root(skill_dir, clones)?
+    let files: Vec<HashedFile> = []
+    let ancestors: Vec<str> = []
+    collect_files(bskills.utils.real_path(skill_dir)?, "", root, mut ancestors, mut files)?
+    files
+}
+
+/// Adds the files below `real_dir`, reading each through the real path that was checked.
+priv fn collect_files(real_dir: str, prefix: str, root: str, mut ancestors: Vec<str>, mut files: Vec<HashedFile>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if ancestors.contains(real_dir) { return }
+    ancestors.push(real_dir.clone())
+    for entry in std.sys.Fs.list(real_dir)? {
+        let real_path = std.path.join(real_dir, entry.name)
+        let kind = entry.kind
+        if kind is .Symlink {
+            let target = bskills.utils.real_path(real_path) catch { std.sys.IoError { .. } => continue }
+            if !is_allowed_link_target(root, target) { continue }
+            kind = std.sys.Fs.lstat(target)?.kind
+            real_path = target
+        }
+        if is_excluded(entry.name, kind is .Dir) { continue }
+        if kind is .Dir {
+            collect_files(real_path, "${prefix}${entry.name}/", root, mut ancestors, mut files)?
+        } else if kind is .File {
+            files.push(HashedFile { path: "${prefix}${entry.name}", content: std.sys.Fs.read(real_path)? })
+        }
+    }
+    let _ = ancestors.pop() ?? ""
+}
+
+/// The folder that symlinks in `skill_dir` may not leave: its clone, or the skill itself.
+pub fn link_root(skill_dir: str, clones: bskills.sources.CloneRoots) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if clones.find(skill_dir)? is .Some(root) { return root.clone() }
+    bskills.utils.real_path(skill_dir)?
+}
+
+/// Whether the real path `target` is inside `root` and not in a `.git` folder.
+pub fn is_allowed_link_target(root: str, target: str) -> bool {
+    if target == root { return true }
+    if !target.starts_with("${root}/") { return false }
+    let inside: str = target[root.len() + 1..target.len()].clone()
+    for part in inside.split("/") {
+        if std.text.ascii_lower_str(part) == ".git" { return false }
+    }
+    true
+}
