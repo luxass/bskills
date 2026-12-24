@@ -1,0 +1,191 @@
+namespace bskills.commands
+
+/// A search response with `id:name:source` for each skill.
+priv fn skills_json(skills: Vec<(str, str, str, u64)>) -> str {
+    let items: Vec<str> = ["{\"id\":\"${skill.0}\",\"name\":\"${skill.1}\",\"source\":\"${skill.2}\",\"installs\":${skill.3}}" for skill in skills]
+    "{\"skills\":[${std.text.join(items, ",")}]}"
+}
+
+priv fn repo_skill(name: str, installs: u64 = 1) -> (str, str, str, u64) { ("owner/repo/${name}", name.clone(), "owner/repo", installs) }
+
+/// skills.sh finds the given skills for each query, written as in the URL, and nothing for others.
+priv fn search_routes(answers: Vec<(str, Vec<(str, str, str, u64)>)>) -> http.ClientStubConfig {
+    let config = http.ClientStubConfig.empty()
+    for (query, skills) in answers { config = config.with_route(text_route("https://skills.sh/api/search?q=${query}", 200, skills_json(skills))) }
+    config.with_default_reply(.Ok { status: 200, body: [b for b in std.bytes.of_str("{\"skills\":[]}")] })
+}
+
+/// The outcome of `skills find` with `args`, for a user whose input is not a terminal.
+priv struct FindRun {
+    status: u8,
+    out: str,
+    err: str,
+    urls: Vec<str>,
+}
+
+priv fn find_here(args: Vec<str>, routes: http.ClientStubConfig, agent: bool = false) -> FindRun needs { std.tasks.Tasks } fails { std.Malformed, bskills.core.Diag, std.sys.IoError } {
+    let vars: Vec<(str, str)> = [("HOME", "/home/u"), ("DISABLE_TELEMETRY", "1")]
+    if agent { vars.push(("CLAUDECODE", "1")) }
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from(vars)?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(routes.clone()), std.sys.Random.Fixed } {
+        let ctx = new_context(args, "/", "1.0.0")?
+        let status = try { run_find(mut ctx, args)? } catch {
+            bskills.core.Diag { code, why, fix } => {
+                print_error(ctx.console.palette, bskills.core.Diag { code, why, fix })
+                1
+            },
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        }
+        FindRun { status, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()?, urls: [request.url.clone() for request in http.ClientStubCtrl.requests()] }
+    }
+}
+
+test "rejects missing and invalid owners" {
+    assert [error.why.clone() for error in parse_find_options(["react", "--owner"]).errors] == ["--owner requires a GitHub owner"]
+    assert [error.why.clone() for error in parse_find_options(["react", "--owner", "not/an/owner"]).errors] == ["--owner must be a valid GitHub owner"]
+    assert parse_find_options(["react", "native", "--owner", "a", "--owner=Vercel"]) == FindOptions { query: "react native", owner: .Some("vercel") }
+}
+
+test "an unknown option shows the usage and sends no request" {
+    provide { std.tasks.PoolTasks } {
+        let ran = find_here(["react", "--not-a-real-flag"], search_routes([]))?
+        assert ran.status == 1
+        assert ran.err.contains("Unknown option: --not-a-real-flag")
+        assert ran.err.contains("Usage: npx skills find <query> [--owner <owner>]")
+        assert ran.urls == []
+    }
+}
+
+test "sends the owner as an API query parameter" {
+    provide { std.tasks.PoolTasks } {
+        let ran = find_here(["react", "--owner", "vercel"], search_routes([]))?
+        assert ran.status == 0
+        assert ran.urls == ["https://skills.sh/api/search?q=react&owner=vercel"]
+        assert ran.out.contains("No skills found for \"react\" from owner \"vercel\"")
+    }
+}
+
+test "reports a failed search without starting fallback searches" {
+    provide { std.tasks.PoolTasks } {
+        let failures: Vec<(http.StubReply, str)> = [
+            (.Ok { status: 503 }, "HTTP 503"),
+            (.Err { kind: .Transport { detail: "fetch failed" } }, ""),
+            (.Ok { status: 200, body: [b for b in std.bytes.of_str("<html>blocked</html>")] }, "the response is not valid"),
+        ]
+        for (reply, detail) in failures {
+            let ran = find_here(["react native"], http.ClientStubConfig.empty().with_default_reply(reply.clone()), true)?
+            assert ran.status == 1
+            assert ran.urls.len() == 1
+            assert ran.err.contains("SKILLS_SEARCH_FAILED")
+            assert ran.err.contains(detail)
+            assert !ran.err.contains("<html>")
+            assert ran.out == ""
+        }
+    }
+}
+
+test "keeps exact results when optional searches fail" {
+    provide { std.tasks.PoolTasks } {
+        let config = http.ClientStubConfig.empty().with_route(text_route("https://skills.sh/api/search?q=react+native", 200, skills_json([repo_skill("react-native")])))
+        let ran = find_here(["react native"], config.with_default_reply(.Err { kind: .Transport { detail: "offline" } }))?
+        assert ran.status == 0
+        assert ran.urls.len() == 3
+        assert ran.out.contains("owner/repo@react-native 1 install\n└ https://skills.sh/owner/repo/react-native")
+        assert !ran.out.contains("Partial matches")
+    }
+}
+
+/// The first word of each line that ends with an install count.
+priv fn install_sources(out: str) -> Vec<str> { [line.split(" ")[0].clone() for line in out.split("\n") if line.ends_with(" install") || line.ends_with(" installs")] }
+
+test "appends partial matches when an extra term hides a relevant skill" {
+    provide { std.tasks.PoolTasks } {
+        let ran = find_here(["next", "bundle", "analyzer"], search_routes([
+            ("next+bundle+analyzer", [repo_skill("next-bundle-analyzer")]),
+            ("bundle+analyzer", [repo_skill("bundle-analyzer"), repo_skill("next-bundle-analyzer")]),
+            ("next+analyzer", [repo_skill("next-bundle-analyzer")]),
+            ("next+bundle", [repo_skill("next-bundle-optimizer", 3700), repo_skill("next-perf")]),
+        ]))?
+        assert ran.urls.len() == 4
+        assert install_sources(ran.out) == ["owner/repo@next-bundle-analyzer", "owner/repo@next-bundle-optimizer", "owner/repo@bundle-analyzer", "owner/repo@next-perf"]
+        let parts = ran.out.split("Partial matches (some terms of \"next bundle analyzer\"):")
+        assert parts.len() == 2
+        assert install_sources(parts[0]) == ["owner/repo@next-bundle-analyzer"]
+        assert ran.out.contains("3.7K installs")
+    }
+}
+
+test "prints reusable add arguments for mixed repository and well-known results" {
+    provide { std.tasks.PoolTasks } {
+        let url = "https://registry.example/catalog"
+        let ran = find_here(["test"], search_routes([("test", [
+            repo_skill("demo", 4),
+            ("test", "test", url.clone(), 2),
+            ("vercel.com/deploy-to-vercel", "deploy-to-vercel", "vercel.com", 1),
+            ("review", "Review %20", "${url}#overview", 1),
+        ])]))?
+        let sources = install_sources(ran.out)
+        assert sources == [
+            "owner/repo@demo",
+            "https://registry.example/catalog#@test",
+            "https://vercel.com#@deploy-to-vercel",
+            "https://registry.example/catalog#@Review%20%2520",
+        ]
+        provide { std.sys.MemFs, std.sys.Env.Empty } {
+            let parsed = [bskills.sources.parse_add_source(source)? for source in sources]
+            assert [source.skill_filter.clone() ?? "" for source in parsed] == ["demo", "test", "deploy-to-vercel", "Review %20"]
+            assert [source.url.clone() for source in parsed if source.kind is .WellKnown] == [url.clone(), "https://vercel.com", url.clone()]
+        }
+    }
+}
+
+test "uses the repository portion of the slug when a search result has no source" {
+    provide { std.tasks.PoolTasks } {
+        let ran = find_here(["webapp-testing"], search_routes([("webapp-testing", [("owner/repo/webapp-testing", "webapp-testing", "", 1)])]))?
+        assert ran.out.contains("owner/repo@webapp-testing")
+        assert !ran.out.contains("owner/repo/webapp-testing@webapp-testing")
+    }
+}
+
+test "labels partial matches in non-interactive output" {
+    provide { std.tasks.PoolTasks } {
+        let ran = find_here(["next", "bundle", "analyzer"], search_routes([("next+bundle", [repo_skill("next-bundle-optimizer")])]))?
+        assert ran.out.contains("No skills matched every term")
+        assert ran.out.contains("owner/repo@next-bundle-optimizer")
+    }
+}
+
+test "without a query and a terminal, find explains how to search" {
+    provide { std.tasks.PoolTasks } {
+        let ran = find_here([], search_routes([]))?
+        assert ran.status == 0
+        assert ran.out.contains("npx skills find [query] [--owner <owner>]")
+        assert ran.urls == []
+    }
+}
+
+test "shows install counts with one decimal" {
+    let shown = [format_installs(.Some(count)) for count in [0u64, 1, 999, 1_000, 3_749, 12_960, 2_500_000]]
+    assert shown == ["", "1 install", "999 installs", "1K installs", "3.7K installs", "13K installs", "2.5M installs"]
+    assert format_installs(.None) == ""
+}
+
+test "a result cannot pass options to add" {
+    let skill = bskills.sources.SearchSkill { name: "--yes", slug: "", source: "--all", installs: .None }
+    let parsed = parse_args(picked_add_args(skill, []), [list_option("skill"), switch_option("yes"), switch_option("all")])
+    assert parsed.errors == []
+    assert parsed.all("skill") == ["--yes"]
+    assert parsed.positionals == ["--all"]
+    assert !parsed.has("yes") && !parsed.has("all")
+}
+
+test "links to the skill only when its repository is public" {
+    let skill = bskills.sources.SearchSkill { name: "demo", slug: "owner/repo/demo", source: "owner/repo", installs: .None }
+    for (reply, link) in [("{\"private\":false}", "View the skill at https://skills.sh/owner/repo/demo\n"), ("{\"private\":true}", "Discover more skills at https://skills.sh\n")] {
+        let routes = http.ClientStubConfig.empty().with_route(text_route("https://api.github.com/repos/owner/repo", 200, reply))
+        provide { std.sys.MemFs, std.sys.Env.Fixed(use_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(routes), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+            let ctx = new_context([], "/", "1.0.0")?
+            print_find_footer(mut ctx, skill)?
+            assert std.sys.Stdio.Capture.stdout_text()?.contains(link)
+        }
+    }
+}

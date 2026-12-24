@@ -1,0 +1,318 @@
+namespace bskills.commands
+
+/// A search that answers after some milliseconds.
+priv struct Reply {
+    after: u64,
+    outcome: Result<bskills.sources.RankedSearchResult, bskills.core.Diag>,
+}
+
+priv struct Arrival {
+    at: u64,
+    version: u64,
+    outcome: Result<bskills.sources.RankedSearchResult, bskills.core.Diag>,
+}
+
+/// A prompt on a clock that only `wait` moves, in milliseconds.
+priv struct TimedPrompt {
+    prompt: FindPrompt = FindPrompt { },
+    console: bskills.ui.Console,
+    now: u64 = 0,
+    /// What the next searches get. Later ones get `one`, `two` and `three` at once.
+    replies: Vec<Reply> = [],
+    arrivals: Vec<Arrival> = [],
+    /// The searches that started.
+    queries: Vec<str> = [],
+    /// Every frame since the last `clear`.
+    frames: Vec<str> = [],
+}
+
+priv fn found(names: Vec<str>) -> Result<bskills.sources.RankedSearchResult, bskills.core.Diag> {
+    let skills: Vec<bskills.sources.SearchSkill> = []
+    for i in 0..names.len() {
+        skills.push(bskills.sources.SearchSkill { name: names[i].clone(), slug: "owner/repo/${names[i]}", source: "owner/repo", installs: .Some(names.len() - i) })
+    }
+    .Ok(bskills.sources.RankedSearchResult { exact_count: skills.len(), skills })
+}
+
+priv fn timed_prompt(replies: Vec<Reply> = []) -> TimedPrompt needs { std.sys.Env, std.sys.Stdio } {
+    TimedPrompt { console: bskills.ui.new_console(["--no-color"]), replies: replies.clone() }
+}
+
+priv fn TimedPrompt.draw(mut run: TimedPrompt) {
+    run.frames.push(std.text.join(find_frame(run.prompt, bskills.ui.Palette { enabled: false }), "\n"))
+}
+
+/// The user types `keys`.
+priv fn TimedPrompt.type_keys(mut run: TimedPrompt, keys: str) {
+    run.console.add_input([keys.byte(i) for i in 0..keys.len()])
+    while run.prompt.status is .Active {
+        let .Some(key) = run.console.take_key() else { break }
+        if press_find_key(mut run.prompt, key, run.now * NS_PER_MS) { run.draw() }
+    }
+}
+
+priv fn TimedPrompt.wait(mut run: TimedPrompt, ms: u64) {
+    let end = run.now + ms
+    while true {
+        if take_due_search(mut run.prompt, run.now * NS_PER_MS) is .Some(due) {
+            let reply = if run.queries.len() < run.replies.len() { run.replies[run.queries.len()].clone() } else { Reply { after: 0, outcome: found(["one", "two", "three"]) } }
+            run.queries.push(due.query.clone())
+            run.arrivals.push(Arrival { at: run.now + reply.after, version: due.version, outcome: reply.outcome.clone() })
+        }
+        let waiting: Vec<Arrival> = []
+        for arrival in run.arrivals.clone() {
+            if arrival.at > run.now { waiting.push(arrival.clone()) } else if finish_search(mut run.prompt, arrival.version, arrival.outcome) { run.draw() }
+        }
+        run.arrivals = waiting
+        if run.now == end { return }
+        run.now += 1
+    }
+}
+
+priv fn TimedPrompt.clear(mut run: TimedPrompt) { run.frames = [] }
+
+/// The latest frame; "" when nothing was drawn since `clear`.
+priv fn TimedPrompt.frame(run: TimedPrompt) -> str { if run.frames.len() == 0 { "" } else { run.frames[run.frames.len() - 1].clone() } }
+
+/// The name of the skill that the prompt ended with.
+priv fn TimedPrompt.chosen(run: TimedPrompt) -> Option<str> { if picked_skill(run.prompt) is .Some(skill) { .Some(skill.name.clone()) } else { .None } }
+
+test "accepts printable Unicode input and counts supplementary chars as one code point" {
+    provide { std.sys.Env.Empty, std.sys.Stdio.Capture } {
+        let run = timed_prompt()
+        run.type_keys("𠮷")
+        run.wait(300)
+        assert run.frame().contains("Search skills: 𠮷_")
+        assert run.queries == []
+        run.type_keys("中")
+        run.wait(300)
+        assert run.frame().contains("Search skills: 𠮷中_")
+        assert run.queries == ["𠮷中"]
+        run.type_keys("\x7f\x7f\x1b[200~café\x1b[201~")
+        run.wait(300)
+        assert run.frame().contains("Search skills: café_")
+        assert run.queries == ["𠮷中", "café"]
+    }
+}
+
+test "removes one Unicode code point and ignores control, separator, and surrogate input" {
+    provide { std.sys.Env.Empty, std.sys.Stdio.Capture } {
+        let run = timed_prompt()
+        run.type_keys("ab😀")
+        run.type_keys("\x7f\x1b[A\x1b[B\x1b[3~\x0e\x10\t\n\u{9b}\u{2028}\u{2029}")
+        run.wait(300)
+        assert run.frame().contains("Search skills: ab_")
+        assert run.queries == ["ab"]
+    }
+}
+
+test "navigates search results with Ctrl+P/Ctrl+N while plain p/n still search" {
+    provide { std.sys.Env.Empty, std.sys.Stdio.Capture } {
+        let run = timed_prompt()
+        run.type_keys("pn")
+        run.wait(300)
+        assert run.queries == ["pn"]
+        for (key, name) in [(bskills.ui.KEY_CTRL_P, "one"), (bskills.ui.KEY_CTRL_N, "two"), (bskills.ui.KEY_CTRL_N, "three"), (bskills.ui.KEY_CTRL_N, "three"), (bskills.ui.KEY_CTRL_P, "two")] {
+            run.clear()
+            run.type_keys(key)
+            assert run.frame().contains("❯ ${name} ")
+        }
+        run.wait(300)
+        assert run.queries == ["pn"]
+    }
+}
+
+test "keeps the selection visible past eight rows and installs the highlighted result on Enter" {
+    provide { std.sys.Env.Empty, std.sys.Stdio.Capture } {
+        let run = timed_prompt([Reply { after: 0, outcome: found(["demo${i}" for i in 1u64..11]) }])
+        run.type_keys("demo")
+        run.wait(300)
+        assert run.frame().contains("↓ 2 more")
+        for _ in 0..9 { run.type_keys(bskills.ui.KEY_DOWN) }
+        assert run.frame().contains("❯ demo10 ")
+        assert run.frame().contains("↑ 2 more")
+        run.type_keys(bskills.ui.KEY_UP)
+        assert run.frame().contains("❯ demo9 ")
+        assert run.frame().split("❯").len() == 2
+        run.type_keys(bskills.ui.KEY_ENTER)
+        assert run.chosen() == .Some("demo9")
+    }
+}
+
+test "cannot select a late result after backspacing below two characters" {
+    provide { std.sys.Env.Empty, std.sys.Stdio.Capture } {
+        for (keys, left) in [("\x7f", "r"), ("\x7f\x7f", "")] {
+            let run = timed_prompt([Reply { after: 50, outcome: found(["stale-re"]) }])
+            run.type_keys("re")
+            run.wait(250)
+            assert run.queries == ["re"]
+            run.type_keys(keys)
+            assert run.frame().starts_with("Search skills: ${left}_\n\nStart typing to search (min 2 chars)")
+            run.clear()
+            run.wait(100)
+            assert run.frames == []
+            run.type_keys(bskills.ui.KEY_ENTER)
+            assert run.prompt.status is .Cancelled
+            assert run.chosen() is .None
+        }
+    }
+}
+
+test "keeps the highlighted react result after a late re success or empty result" {
+    provide { std.sys.Env.Empty, std.sys.Stdio.Capture } {
+        for late in [found(["stale-re"]), found([])] {
+            // `re` answers at 500 ms, after `react`, which starts at 425 ms and answers at 460 ms.
+            let run = timed_prompt([Reply { after: 250, outcome: late.clone() }, Reply { after: 35, outcome: found(["other-react", "fresh-react"]) }])
+            run.type_keys("re")
+            run.wait(275)
+            run.type_keys("act")
+            run.wait(150)
+            assert run.queries == ["re", "react"]
+            run.wait(35)
+            run.type_keys(bskills.ui.KEY_DOWN)
+            let fresh = run.frame()
+            assert fresh.starts_with("Search skills: react_")
+            assert fresh.contains("❯ fresh-react ")
+            run.wait(100)
+            assert run.frame() == fresh
+            run.type_keys(bskills.ui.KEY_ENTER)
+            assert run.chosen() == .Some("fresh-react")
+        }
+    }
+}
+
+test "ignores Enter while a new query is waiting to replace displayed results" {
+    provide { std.sys.Env.Empty, std.sys.Stdio.Capture } {
+        let run = timed_prompt()
+        run.type_keys("re")
+        run.wait(300)
+        run.type_keys("act\r")
+        assert run.frame().contains("❯ one")
+        assert run.frame().contains("…")
+        run.wait(300)
+        assert run.prompt.status is .Active
+        assert run.queries == ["re", "react"]
+        run.type_keys("\r")
+        assert run.chosen() == .Some("one")
+    }
+}
+
+test "invalidates an earlier search even when the same query is retyped" {
+    provide { std.sys.Env.Empty, std.sys.Stdio.Capture } {
+        let run = timed_prompt([Reply { after: 10, outcome: found(["stale-re"]) }])
+        run.type_keys("re")
+        run.wait(250)
+        run.type_keys("\x7fe")
+        run.clear()
+        run.wait(249)
+        assert run.frames == []
+        assert run.queries == ["re"]
+        run.wait(1)
+        assert run.queries == ["re", "re"]
+    }
+}
+
+test "recovers from a failed search when the prompt query changes" {
+    provide { std.sys.Env.Empty, std.sys.Stdio.Capture } {
+        let run = timed_prompt([Reply { after: 0, outcome: .Err(bskills.core.diag("SKILLS_SEARCH_FAILED", "Could not search for skills: HTTP 503")) }])
+        run.type_keys("re")
+        run.wait(300)
+        assert run.frame().contains("HTTP 503")
+        assert !run.frame().contains("No skills found")
+        run.type_keys("a")
+        run.wait(300)
+        assert !run.frame().contains("HTTP 503")
+        assert run.frame().contains("owner/repo")
+    }
+}
+
+/// A user on a terminal. Each step types its second text once the output holds its first.
+priv layer PromptUser(steps: Vec<(str, str)>): std.sys.Stdio needs { std.sys.Stdio, std.tasks.Tasks } {
+    let next: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    let shown: std.sync.Mutex<str> = std.sync.Mutex.new("")
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let at = next.with { mut n => n += 1; n - 1 }
+        if at >= steps.len() { return 0 }
+        for _ in 0u64..5_000 {
+            if (shown.with { mut text => text.contains(steps[at].0) }) {
+                into.push_str(steps[at].1)
+                return steps[at].1.len()
+            }
+            try { std.tasks.sleep(std.time.millis(1))? } catch { std.tasks.Cancelled { .. } => return 0 }
+        }
+        0
+    }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        shown.with { mut text => text.push(std.text.from_utf8_lossy(bytes)) }
+        std.sys.Stdio.write_out(bytes)?
+    }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } { std.sys.Stdio.write_err_bytes(bytes)? }
+    fn eprintln(s: str) { std.sys.Stdio.eprintln(s) }
+    fn is_tty(fd: i32) -> bool { fd < 2 }
+}
+
+/// A search server that answers its first `answered` requests and no others. It prints `<asked>`
+/// for each request, and an unanswered one ends only when its task is cancelled.
+priv layer SilentServer(answered: u64): http.Client needs { http.Client, std.sys.Stdio, std.tasks.Tasks } {
+    let asked: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let before = asked.with { mut n => n += 1; n - 1 }
+        try { std.sys.Stdio.write_out("<asked>")? } catch { std.sys.IoError { .. } => {} }
+        if before >= answered { try { std.tasks.sleep(std.time.millis(20_000))? } catch { std.tasks.Cancelled { .. } => {} } }
+        http.Client.open(req)?
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } { http.Client.read_body(mut handle, max_bytes)? }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { http.Client.close_body(move handle)? }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> { http.Client.execute_all(reqs, max_in_flight) }
+}
+
+test "installs an interactive search result from its repository when source is absent" {
+    let config = http.ClientStubConfig.empty().with_route(text_route("https://skills.sh/api/search?q=testing", 200, r#"{"skills":[{"id":"owner/repo/testing","name":"testing","installs":1}]}"#))
+    provide { std.sys.MemFs, std.sys.Env.Fixed(use_env()?), std.sys.Clock.Live, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(config), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        // The `y` after Enter is for the next prompt.
+        provide { PromptUser([("Start typing", "testing"), ("❯ ", "\ry")]) } {
+            let ctx = new_context(["--no-color"], "/", "1.0.0")?
+            let .Picked { skill } = find_skills(mut ctx, ["--no-config"])? else { fail std.NotFound { } }
+            assert picked_add_args(skill, ["--no-config"]) == ["--skill=testing", "--no-config", "--", "owner/repo"]
+            assert ctx.console.take_key() == .Some(.Text { text: "y" })
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("Installing testing from owner/repo…")
+            assert out.contains("\x1b[?25h")
+        }
+    }
+}
+
+test "cancels the debounce before a search starts" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(use_env()?), std.sys.Clock.Live, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        provide { PromptUser([("Start typing", "re\x03")]) } {
+            let ctx = new_context(["--no-color"], "/", "1.0.0")?
+            assert find_skills(mut ctx, [])? == .Done { status: 0 }
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("Searching…")
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("Search cancelled")
+            assert http.ClientStubCtrl.requests().len() == 0
+        }
+    }
+}
+
+test "closes the prompt before a late answer and starts no more requests" {
+    // With one empty answer, the two searches without one of the words start too.
+    for (answered, count) in [(0u64, 1u64), (1, 3)] {
+        let asked = ""
+        for _ in 0..count { asked.push("<asked>") }
+        provide { std.sys.MemFs, std.sys.Env.Fixed(use_env()?), std.sys.Clock.Live, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(search_routes([])), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+            provide { PromptUser([("Start typing", "re act"), (asked.clone(), "\x1b")]) } {
+                provide { SilentServer(answered) } {
+                    let ctx = new_context(["--no-color"], "/", "1.0.0")?
+                    let started = std.sys.Clock.now()
+                    assert find_skills(mut ctx, [])? == .Done { status: 0 }
+                    assert std.sys.Clock.now() - started < 10_000 * NS_PER_MS
+                    let parts = std.sys.Stdio.Capture.stdout_text()?.split("<asked>")
+                    assert parts.len() == count + 1
+                    assert parts[count].contains("Search cancelled")
+                    assert !parts[count].contains("No skills found")
+                    assert !parts[count].contains("SKILLS_SEARCH_FAILED")
+                }
+            }
+        }
+    }
+}
