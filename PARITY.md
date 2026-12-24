@@ -14,7 +14,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `e2e/package.e2e.ts` | 8 | 0 | n/a | npm tarball |
 | `e2e/rename.e2e.ts` | 6 | 0 | pending |  |
 | `e2e/well-known.e2e.ts` | 3 | 0 | pending | needs the commands |
-| `src/agents/definitions.test.ts` | 14 | 13 | partial | the path table is ported except its `parseUseOptions` checks |
+| `src/agents/definitions.test.ts` | 14 | 14 | ported | the `parseUseOptions` checks are in `src/commands/use_tests.blood` |
 | `src/agents/detect.test.ts` | 4 | 4 | ported |  |
 | `src/api/search.test.ts` | 3 | 2 | partial | tested on `fetch_search_matches`; `searchSkills` and its cancellation belong to `api` |
 | `src/cli.test.ts` | 3 | 1 | partial | `config` rejects unknown options; the same check for `find` and the interactive `find` install wait for `find` and `add` |
@@ -31,7 +31,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `src/commands/remove.test.ts` | 20 | 0 | pending |  |
 | `src/commands/update/relocation.test.ts` | 2 | 0 | pending |  |
 | `src/commands/update/source.test.ts` | 12 | 0 | pending |  |
-| `src/commands/use.test.ts` | 9 | 0 | pending |  |
+| `src/commands/use.test.ts` | 9 | 9 | ported | launch cases use a stand-in for starting the agent program |
 | `src/config/config.test.ts` | 22 | 22 | ported |  |
 | `src/lock/global.test.ts` | 9 | 9 | ported |  |
 | `src/security/audit.test.ts` | 8 | 8 | ported |  |
@@ -97,7 +97,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `tests/update-notice.test.ts` | 4 | 0 | pending |  |
 | `tests/update-placement.test.ts` | 3 | 0 | pending |  |
 | `tests/update.test.ts` | 36 | 0 | pending |  |
-| `tests/use-security-audits.test.ts` | 7 | 0 | pending |  |
+| `tests/use-security-audits.test.ts` | 7 | 6 | partial | `--bypass-audit` is tested for `use`; the same check for `add` and `update` waits for them |
 | `tests/wellknown-eve.test.ts` | 5 | 0 | pending | every case runs the `add` or `update` command |
 | `tests/wellknown-provider.test.ts` | 33 | 30 | partial | the limit is an option, so there is no global setter to test; pack pointers and colliding install names belong to the `add` command |
 | `tests/wellknown-update.test.ts` | 9 | 0 | pending | every case needs the `update` command; the update-check header and the index limit are also tested in `wellknown_tests.blood` |
