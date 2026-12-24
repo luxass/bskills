@@ -17,15 +17,15 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `src/agents/definitions.test.ts` | 14 | 13 | partial | the path table is ported except its `parseUseOptions` checks |
 | `src/agents/detect.test.ts` | 4 | 4 | ported |  |
 | `src/api/search.test.ts` | 3 | 2 | partial | tested on `fetch_search_matches`; `searchSkills` and its cancellation belong to `api` |
-| `src/cli.test.ts` | 3 | 0 | pending |  |
+| `src/cli.test.ts` | 3 | 1 | partial | `config` rejects unknown options; the same check for `find` and the interactive `find` install wait for `find` and `add` |
 | `src/commands/add/add-global-scope.test.ts` | 2 | 0 | pending |  |
 | `src/commands/add/add-prompt.test.ts` | 8 | 0 | pending |  |
 | `src/commands/add/add.test.ts` | 57 | 0 | pending |  |
-| `src/commands/args.test.ts` | 4 | 0 | pending |  |
-| `src/commands/config.test.ts` | 7 | 0 | pending |  |
+| `src/commands/args.test.ts` | 4 | 3 | partial | the fourth case is ported for `init`; its `install` options wait for `install` |
+| `src/commands/config.test.ts` | 7 | 5 | partial | `--no-config` and `scope: global` are tested for `list`; their `add` halves wait for `add` |
 | `src/commands/find.test.ts` | 20 | 0 | pending |  |
-| `src/commands/init.test.ts` | 5 | 0 | pending |  |
-| `src/commands/list.test.ts` | 7 | 0 | pending |  |
+| `src/commands/init.test.ts` | 5 | 5 | ported |  |
+| `src/commands/list.test.ts` | 7 | 7 | ported |  |
 | `src/commands/migrate.test.ts` | 7 | 0 | pending |  |
 | `src/commands/notion-test.test.ts` | 11 | 0 | pending |  |
 | `src/commands/remove.test.ts` | 20 | 0 | pending |  |
@@ -39,7 +39,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `src/skills/frontmatter.test.ts` | 11 | 11 | ported | time limits became large inputs without a clock |
 | `src/sources/git.test.ts` | 63 | 62 | ported | the other case checks options of the simple-git library |
 | `src/sources/parser.test.ts` | 7 | 7 | ported | lookups take a fetch function until the GitHub API is ported |
-| `src/ui/color.test.ts` | 5 | 2 | partial | colour detection is tested on the function; runs of `list` and `--help` through a pipe remain |
+| `src/ui/color.test.ts` | 7 | 6 | ported | n/a: the import check for `picocolors`, which this port does not use |
 | `src/ui/prompts.test.ts` | 3 | 3 | ported | warnings go through `Console` in place of a global handler |
 | `src/ui/search-multiselect.test.ts` | 11 | 11 | ported |  |
 | `src/utils/gitignore.test.ts` | 9 | 9 | ported | the time limit became large inputs without a clock |
