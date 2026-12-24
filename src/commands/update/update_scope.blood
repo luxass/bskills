@@ -81,7 +81,7 @@ pub fn Context.update_scope(mut ctx: Context, mut run: UpdateRun) -> u64 needs {
     if !run.global {
         if checkable == 0 {
             ctx.say_dim("No project skills can be updated in place.")
-            ctx.print_legacy_project_skills(legacy)
+            ctx.print_legacy_project_skills(legacy, std.path.host_flavor())
             return selected.len()
         }
         ctx.print_project_agents()
@@ -102,7 +102,7 @@ pub fn Context.update_scope(mut ctx: Context, mut run: UpdateRun) -> u64 needs {
             if up_to_date == git_skills.len() + downloads.len() && quiet_sites { ctx.say_text("✓ All project skills are up to date") }
             else { ctx.say_dim("${up_to_date} project skill(s) already up to date") }
         }
-        ctx.print_legacy_project_skills(legacy)
+        ctx.print_legacy_project_skills(legacy, std.path.host_flavor())
         return selected.len()
     }
 
@@ -120,7 +120,7 @@ pub fn Context.update_scope(mut ctx: Context, mut run: UpdateRun) -> u64 needs {
             ctx.report_outdated(mut run, SkillReport { name: update.skill.name.clone(), status: update.status, latest_hash: if has_hash { .Some(update.hash.clone()) } else { .None } })
         }
     } else { ctx.apply_global_updates(mut run, current_lock, git.global_updates)? }
-    ctx.print_uncheckable_skills(uncheckable)
+    ctx.print_uncheckable_skills(uncheckable, std.path.host_flavor())
     checked
 }
 
@@ -135,8 +135,8 @@ pub fn Context.print_project_agents(ctx: Context) needs { std.sys.Env, std.sys.F
     if names.len() > 0 { ctx.say_text("Updating for: ${std.text.join(names, ", ")}") }
 }
 
-/// Lists project skills that were locked before their path was recorded.
-pub fn Context.print_legacy_project_skills(ctx: Context, legacy: Vec<LockedSkill>) needs { std.sys.Stdio } {
+/// Lists project skills that were locked before their path was recorded. `shell` decides how the hints are quoted.
+pub fn Context.print_legacy_project_skills(ctx: Context, legacy: Vec<LockedSkill>, shell: std.path.PathFlavor) needs { std.sys.Stdio } {
     if legacy.len() == 0 { return }
     let palette = ctx.console.palette
     ctx.console.print_line()
@@ -145,7 +145,7 @@ pub fn Context.print_legacy_project_skills(ctx: Context, legacy: Vec<LockedSkill
         ctx.console.print_line("  ${palette.start_text()}•${palette.reset()} ${bskills.skills.sanitize_metadata(skill.name)}")
         let hint = "reinstall using the original full Git URL; this lock entry only has an ambiguous shorthand."
         if skill.source.local_install_source() is .Some(address) {
-            let again = build_reinstall_commands(address, [skill.reinstall()], false, std.path.host_flavor())
+            let again = build_reinstall_commands(address, [skill.reinstall()], false, shell)
             hint = if again.commands.len() > 0 { "${palette.start_text()}${again.commands[0]}" } else { "reinstall manually; the source or skill name cannot be safely represented as a command." }
         }
         ctx.console.print_line("    ${palette.start_dim()}To refresh: ${hint}${palette.reset()}")
@@ -162,7 +162,7 @@ pub fn LockedSkill.reinstall_source(skill: LockedSkill) -> str {
     format_source_input(url, skill.source.git_ref)
 }
 
-pub fn Context.print_uncheckable_skills(ctx: Context, uncheckable: Vec<UncheckableSkill>) needs { std.sys.Stdio } {
+pub fn Context.print_uncheckable_skills(ctx: Context, uncheckable: Vec<UncheckableSkill>, shell: std.path.PathFlavor) needs { std.sys.Stdio } {
     if uncheckable.len() == 0 { return }
     let palette = ctx.console.palette
     ctx.console.print_line()
@@ -173,7 +173,7 @@ pub fn Context.print_uncheckable_skills(ctx: Context, uncheckable: Vec<Uncheckab
         let group: Vec<UncheckableSkill> = [item.clone() for item in uncheckable if item.skill.reinstall_source() == source]
         let names: Vec<str> = [bskills.skills.sanitize_metadata(item.skill.name) for item in group]
         ctx.console.print_line("  ${palette.start_text()}•${palette.reset()} ${std.text.join(names, ", ")} ${palette.start_dim()}(${group[0].reason})${palette.reset()}")
-        let again = build_reinstall_commands(source, [item.skill.reinstall() for item in group], true, std.path.host_flavor())
+        let again = build_reinstall_commands(source, [item.skill.reinstall() for item in group], true, shell)
         for command in again.commands { ctx.console.print_line("    ${palette.start_dim()}To update: ${palette.start_text()}${command}${palette.reset()}") }
         if again.omitted.len() == 0 { continue }
         let omitted: Vec<str> = [bskills.skills.sanitize_metadata(skill.name) for skill in again.omitted]
