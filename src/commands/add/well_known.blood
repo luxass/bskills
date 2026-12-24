@@ -192,7 +192,7 @@ priv fn Context.choose_well_known(mut ctx: Context, mut run: AddRun, discovered:
         ctx.console.log_step("All discovered skills were excluded")
         fail ctx.end_all_excluded("All discovered")
     }
-    ctx.console.log_step("Found ${ctx.console.palette.green("${available.len()}")} ${bskills.ui.pluralize(available.len(), "skill")}")
+    ctx.console.log_step("Found ${ctx.console.palette.green("${available.len()}")} ${bskills.ui.noun_for(available.len(), "skill")}")
     if options.list {
         let entries: Vec<SkillListEntry> = [SkillListEntry {
             extra: if discovered[i].file_paths.len() > 1 { "Files: ${discovered[i].file_paths.len()}" } else { "" },

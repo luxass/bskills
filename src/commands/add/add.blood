@@ -356,7 +356,7 @@ priv fn Context.add_from_source(mut ctx: Context, mut run: AddRun, source: str) 
     let effective: str = if notion is .Some(prepared) { prepared.root_dir.clone() } else { source.clone() }
     let parsed = bskills.sources.parse_add_source(effective)?
     let label: str = if notion is .Some(prepared) {
-        if prepared.pack_count is .Some(count) { "${count} selected Notion ${bskills.ui.pluralize(count, "pack")}" } else { "Notion page" }
+        if prepared.pack_count is .Some(count) { "${count} selected Notion ${bskills.ui.noun_for(count, "pack")}" } else { "Notion page" }
     } else { source_text(palette, parsed) }
     spinner.stop("Source: ${label}")
 
@@ -409,7 +409,7 @@ priv fn Context.fetch_and_select(mut ctx: Context, mut run: AddRun, asked: bskil
         fail ctx.end_all_excluded("All discovered")
     }
     if !is_snapshot || is_chosen_from_snapshot {
-        ctx.console.log_step("Found ${ctx.console.palette.green("${selection.available.len()}")} ${bskills.ui.pluralize(selection.available.len(), "skill")}")
+        ctx.console.log_step("Found ${ctx.console.palette.green("${selection.available.len()}")} ${bskills.ui.noun_for(selection.available.len(), "skill")}")
     }
     let parsed = ctx.follow_repo_rename(asked, info)
 
@@ -445,7 +445,7 @@ priv fn Context.choose_skills(mut ctx: Context, mut run: AddRun, selected: Vec<S
             fail AddEnded { status: 1 }
         }
         let names: Vec<str> = [ctx.console.palette.cyan(bskills.skills.skill_display_name(source.skill)) for source in selected]
-        ctx.console.log_info("Selected ${selected.len()} ${bskills.ui.pluralize(selected.len(), "skill")}: ${std.text.join(names, ", ")}")
+        ctx.console.log_info("Selected ${selected.len()} ${bskills.ui.noun_for(selected.len(), "skill")}: ${std.text.join(names, ", ")}")
         return selected.clone()
     }
     if run.options.skills.contains("*") || selected.len() == 1 || run.options.yes {
