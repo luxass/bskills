@@ -20,7 +20,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `src/cli.test.ts` | 3 | 1 | partial | `config` rejects unknown options; the same check for `find` and the interactive `find` install wait for `find` |
 | `src/commands/add/add-global-scope.test.ts` | 2 | 2 | ported |  |
 | `src/commands/add/add-prompt.test.ts` | 8 | 8 | ported |  |
-| `src/commands/add/add.test.ts` | 57 | 56 | partial | restoring with `experimental_install` waits for `install` |
+| `src/commands/add/add.test.ts` | 57 | 57 | ported |  |
 | `src/commands/args.test.ts` | 4 | 4 | ported |  |
 | `src/commands/config.test.ts` | 7 | 7 | ported |  |
 | `src/commands/find.test.ts` | 20 | 0 | pending |  |
@@ -79,7 +79,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `tests/reasonix-agent.test.ts` | 4 | 4 | ported |  |
 | `tests/remove-telemetry-source.test.ts` | 4 | 0 | pending |  |
 | `tests/rename-telemetry.test.ts` | 9 | 8 | partial | the `add` half of the source name case is ported; the other half waits for `remove` |
-| `tests/rename.test.ts` | 3 | 2 | partial | restoring a renamed skill waits for `install` |
+| `tests/rename.test.ts` | 3 | 3 | ported |  |
 | `tests/sanitize-terminal.test.ts` | 9 | 9 | ported | the archive path case is in `src/sources/archive_tests.blood`, without its time limit |
 | `tests/skill-discovery.test.ts` | 13 | 13 | ported |  |
 | `tests/skill-hash.test.ts` | 4 | 4 | ported |  |

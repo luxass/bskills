@@ -527,3 +527,37 @@ test "--copy copies unlocked package.json sources that sync installs" {
         assert !std.sys.Fs.read_text("$project/skills-lock.json")?.contains("installMode")
     }
 }
+
+test "should restore from lock file with experimental_install" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/work")?
+        let args: Vec<str> = []
+        let ctx = new_context(args, "/work", "1.0.0")?
+        assert run_install(mut ctx, args, true)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("No project skills found in skills-lock.json")
+    }
+}
+
+test "restores a skill renamed to beta with --frozen-lockfile" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    // `Beta` becomes the same folder name as `beta`, so only the name inside the file changes.
+    for source in ["alpha", "Beta"] {
+        provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+            let td = std.r#test.TempDir.with_prefix("bskills-install-")?
+            defer { std.r#test.TempDir.close_quiet(move td) }
+            let root = td.path().clone()
+            use_temp_home(root, path)?
+            let project = "$root/project"
+            std.sys.Fs.make_dir_all("$project/.claude")?
+            for name in ["alpha", "gamma", source.clone()] { write_file("$root/repo/skills/$name/SKILL.md", skill_text(name))? }
+            let added: Vec<str> = ["$root/repo", "--skill", source.clone(), "--rename", "beta", "-a", "claude-code", "-y"]
+            let ctx = new_context(added, project, "1.0.0")?
+            assert run_add(mut ctx, added)? == 0
+            std.sys.Fs.remove_tree("$project/.claude/skills")?
+            let restore: Vec<str> = ["--agent", "claude-code", "--frozen-lockfile"]
+            let again = new_context(restore, project, "1.0.0")?
+            assert run_install(mut again, restore, true)? == 0
+            assert std.sys.Fs.read_text("$project/.claude/skills/beta/SKILL.md")?.contains("name: beta\n")
+        }
+    }
+}
