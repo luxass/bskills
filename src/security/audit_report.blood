@@ -8,12 +8,6 @@ priv const REPORT_WIDTH: u64 = 80
 /// The widest that the column of skill names gets.
 priv const MAX_NAME_COLUMN: u64 = 36
 
-/// `text` in the terminal style `style`, an SGR number such as `31` for red.
-// TODO(merge): use the colour support of the ui area, which knows when colours are off.
-priv fn styled(style: str, text: str) -> str { "\u{1b}[${style}m$text\u{1b}[0m" }
-
-priv fn dim(text: str) -> str { styled("2", text) }
-
 priv fn visible_width(text: str) -> u64 { std.text.char_count(bskills.skills.strip_terminal_escapes(text)) }
 
 priv fn pad_visible(text: str, width: u64) -> str {
@@ -39,27 +33,27 @@ priv fn wrap_text(text: str, max_width: u64) -> Vec<str> {
 
 priv fn category_text(finding: AuditFinding) -> str { std.text.join(finding.categories, ", ").replace("_", " ") }
 
-priv fn severity_badge(finding: AuditFinding) -> str {
+priv fn severity_badge(palette: bskills.ui.Palette, finding: AuditFinding) -> str {
     let severity: str = finding.severity.clone()
     let text: str = capitalized(if severity != "" && severity != "unknown" { severity.clone() } else { finding.status.clone() })
-    if severity == "critical" { return styled("1;31", text) }
-    if severity == "high" || finding.status == "fail" { return styled("31", text) }
-    styled("33", text)
+    if severity == "critical" { return palette.bold(palette.red(text)) }
+    if severity == "high" || finding.status == "fail" { return palette.red(text) }
+    palette.yellow(text)
 }
 
-priv fn audit_cell(audits: Map<str, PartnerAudit>, key: str) -> str {
-    let audit: PartnerAudit = audits.lookup_str(key) ?? return dim("--")
+priv fn audit_cell(palette: bskills.ui.Palette, audits: Map<str, PartnerAudit>, key: str) -> str {
+    let audit: PartnerAudit = audits.lookup_str(key) ?? return palette.dim("--")
     if key == "socket" {
         let alerts: i64 = audit.alerts ?? 0
-        return if alerts > 0 { styled("31", format_alert_count(alerts)) } else { styled("32", "0 alerts") }
+        return if alerts > 0 { palette.red(format_alert_count(alerts)) } else { palette.green("0 alerts") }
     }
     match audit.risk {
-        "critical" => styled("1;31", "Critical"),
-        "high" => styled("31", "High"),
-        "medium" => styled("33", "Medium"),
-        "low" => styled("32", "Low"),
-        "safe" => styled("32", "Safe"),
-        _ => dim("--"),
+        "critical" => palette.bold(palette.red("Critical")),
+        "high" => palette.red("High"),
+        "medium" => palette.yellow("Medium"),
+        "low" => palette.green("Low"),
+        "safe" => palette.green("Safe"),
+        _ => palette.dim("--"),
     }
 }
 
@@ -72,28 +66,28 @@ pub struct FindingsEntry {
 }
 
 /// The lines that show the findings of each flagged entry, under `heading` when it is not empty.
-pub fn format_flagged_findings(entries: [FindingsEntry], heading: str) -> Vec<str> {
+pub fn format_flagged_findings(palette: bskills.ui.Palette, entries: [FindingsEntry], heading: str) -> Vec<str> {
     let lines: Vec<str> = []
     for entry in entries {
         if entry.findings.len() == 0 { continue }
-        if lines.len() == 0 && heading != "" { lines.push(styled("1;33", heading)) }
+        if lines.len() == 0 && heading != "" { lines.push(palette.bold(palette.yellow(heading))) }
         if lines.len() > 0 { lines.push("") }
-        lines.push(styled("36", bskills.skills.sanitize_metadata(entry.display_name)))
+        lines.push(palette.cyan(bskills.skills.sanitize_metadata(entry.display_name)))
         for finding in entry.findings {
-            let head: str = "  ${finding.provider} ${dim("·")} ${severity_badge(finding)}"
+            let head: str = "  ${finding.provider} ${palette.dim("·")} ${severity_badge(palette, finding)}"
             let categories: str = category_text(finding)
             if categories == "" {
                 lines.push(head)
             } else if visible_width(head) + 3 + std.text.char_count(categories) <= REPORT_WIDTH {
-                lines.push("$head${dim(" · $categories")}")
+                lines.push("$head${palette.dim(" · $categories")}")
             } else {
                 lines.push(head)
-                for line in wrap_text(categories, REPORT_WIDTH - 4) { lines.push("    ${dim(line)}") }
+                for line in wrap_text(categories, REPORT_WIDTH - 4) { lines.push("    ${palette.dim(line)}") }
             }
-            for line in wrap_text(finding.summary, REPORT_WIDTH - 4) { lines.push("    ${dim(line)}") }
+            for line in wrap_text(finding.summary, REPORT_WIDTH - 4) { lines.push("    ${palette.dim(line)}") }
         }
         let url: str = if entry.review_url != "" { entry.review_url.clone() } else { entry.findings[0].review_url.clone() }
-        if url != "" { lines.push("  ${dim(url)}") }
+        if url != "" { lines.push("  ${palette.dim(url)}") }
     }
     lines
 }
@@ -106,7 +100,7 @@ pub struct AuditedSkill {
 }
 
 /// The table of audits for `skills` and the findings below it. Empty when no skill has an audit.
-pub fn build_security_lines(data: Map<str, Map<str, PartnerAudit>>, skills: [AuditedSkill], source: str) -> Vec<str> {
+pub fn build_security_lines(palette: bskills.ui.Palette, data: Map<str, Map<str, PartnerAudit>>, skills: [AuditedSkill], source: str) -> Vec<str> {
     if !(skills.any({ skill => audits_of(data, skill.slug).len() > 0 })) { return [] }
     let names: Vec<str> = [bskills.skills.sanitize_metadata(skill.display_name) for skill in skills]
     let widest: u64 = 0
@@ -117,13 +111,13 @@ pub fn build_security_lines(data: Map<str, Map<str, PartnerAudit>>, skills: [Aud
     let column: u64 = if widest > MAX_NAME_COLUMN { MAX_NAME_COLUMN } else { widest }
 
     let lines: Vec<str> = [
-        "${pad_visible("", column + 2)}${pad_visible(dim("Gen"), 11)}${pad_visible(dim("Socket"), 12)}${dim("Snyk")}",
+        "${pad_visible("", column + 2)}${pad_visible(palette.dim("Gen"), 11)}${pad_visible(palette.dim("Socket"), 12)}${palette.dim("Snyk")}",
     ]
     let entries: Vec<FindingsEntry> = []
     for i in 0..skills.len() {
         let audits: Map<str, PartnerAudit> = data.lookup_str(skills[i].slug) ?? Map.new()
         let label: str = if std.text.char_count(names[i]) > column { "${first_chars(names[i], column - 1)}…" } else { names[i].clone() }
-        lines.push("${pad_visible(styled("36", label), column + 2)}${pad_visible(audit_cell(audits, "ath"), 11)}${pad_visible(audit_cell(audits, "socket"), 12)}${audit_cell(audits, "snyk")}")
+        lines.push("${pad_visible(palette.cyan(label), column + 2)}${pad_visible(audit_cell(palette, audits, "ath"), 11)}${pad_visible(audit_cell(palette, audits, "socket"), 12)}${audit_cell(palette, audits, "snyk")}")
         entries.push(FindingsEntry {
             display_name: skills[i].display_name.clone(),
             findings: extract_skill_findings(audits, .Some(source.clone()), skills[i].slug),
@@ -131,8 +125,8 @@ pub fn build_security_lines(data: Map<str, Map<str, PartnerAudit>>, skills: [Aud
         })
     }
     lines.push("")
-    let flagged: Vec<str> = format_flagged_findings(entries, "Review before installing:")
-    if flagged.len() == 0 { lines.push("${dim("Details:")} ${dim(source_audit_base_url(source))}") }
+    let flagged: Vec<str> = format_flagged_findings(palette, entries, "Review before installing:")
+    if flagged.len() == 0 { lines.push("${palette.dim("Details:")} ${palette.dim(source_audit_base_url(source))}") }
     for line in flagged { lines.push(line.clone()) }
     lines
 }
@@ -216,22 +210,22 @@ priv fn without_risk_prefix(summary: str) -> str {
     trimmed
 }
 
-priv fn compact_finding(finding: AuditFinding) -> Vec<str> {
+priv fn compact_finding(palette: bskills.ui.Palette, finding: AuditFinding) -> Vec<str> {
     let summary: str = without_risk_prefix(finding.summary)
     let categories: str = category_text(finding)
     if categories == "" && summary != "" && std.text.char_count(summary) <= 56 {
-        return ["${finding.provider} ${dim("·")} ${dim(summary)}"]
+        return ["${finding.provider} ${palette.dim("·")} ${palette.dim(summary)}"]
     }
-    let lines: Vec<str> = [if categories == "" { finding.provider.clone() } else { "${finding.provider} ${dim("·")} ${dim(categories)}" }]
-    for line in wrap_text(summary, REPORT_WIDTH - 4) { lines.push("  ${dim(line)}") }
+    let lines: Vec<str> = [if categories == "" { finding.provider.clone() } else { "${finding.provider} ${palette.dim("·")} ${palette.dim(categories)}" }]
+    for line in wrap_text(summary, REPORT_WIDTH - 4) { lines.push("  ${palette.dim(line)}") }
     lines
 }
 
 /// The warning about a flagged skill, with a short form of each finding.
-pub fn flagged_audit_report(flagged: FlaggedSkillAudit) -> str {
+pub fn flagged_audit_report(palette: bskills.ui.Palette, flagged: FlaggedSkillAudit) -> str {
     let lines: Vec<str> = [flagged.diagnostic.format()]
     for finding in flagged.findings {
-        for line in compact_finding(finding) { lines.push(line.clone()) }
+        for line in compact_finding(palette, finding) { lines.push(line.clone()) }
     }
     std.text.join(lines, "\n")
 }
@@ -248,9 +242,9 @@ pub enum FlaggedDecision {
 /// Reports a flagged skill on stderr, then says whether to go on. `confirm` gets the skill name, and
 /// must ask with "no" as the default answer.
 /// @fails bskills.core.Diag `SKILLS_AUDIT_BLOCKED` for a critical finding that nobody accepted.
-pub fn confirm_flagged_skill(flagged: FlaggedSkillAudit, decision: FlaggedDecision, confirm: |str| -> bool) -> bool needs { std.sys.Stdio } fails { bskills.core.Diag } {
-    let name: str = bskills.skills.sanitize_metadata(audit_display_name(flagged.skill))
-    std.sys.Stdio.eprintln(flagged_audit_report(flagged))
+pub fn confirm_flagged_skill(palette: bskills.ui.Palette, flagged: FlaggedSkillAudit, decision: FlaggedDecision, confirm: |str| -> bool) -> bool needs { std.sys.Stdio } fails { bskills.core.Diag } {
+    let name: str = bskills.skills.sanitize_metadata(bskills.skills.skill_display_name(flagged.skill))
+    std.sys.Stdio.eprintln(flagged_audit_report(palette, flagged))
     match decision {
         .Ask => confirm(name),
         .Unattended { explicit_yes } => {

@@ -35,7 +35,7 @@ test "walks catalog subpaths and skills.sh.json extra containers consistently" {
 }
 
 test "skips dependencies and build output during fallback discovery" {
-    let tree = tree_of(["custom/source/SKILL.md", "node_modules/pkg/x/SKILL.md", "app/dist/copy/SKILL.md", "build/custom/generated/SKILL.md"])
+    let tree = tree_of(["custom/source/SKILL.md", "node_modules/pkg/SKILL.md", "app/dist/copy/SKILL.md", "build/custom/generated/SKILL.md"])
     assert find_skill_md_paths(tree, "", []) == ["custom/source/SKILL.md"]
     assert find_skill_md_paths(tree, "build", []) == ["build/custom/generated/SKILL.md"]
 }
@@ -54,6 +54,18 @@ test "finds the skills in the project folders of agents" {
         "skills/standard-skill/SKILL.md",
     ]
     assert sorted(find_skill_md_paths(tree_of(paths), "", [])) == paths
+
+    // Discovery finds the same ones in a clone.
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        for path in paths {
+            let folder: str = skill_folder(path)
+            std.sys.Fs.make_dir_all("/repo/$folder")?
+            std.sys.Fs.write("/repo/$path", std.bytes.of_str(skill_doc(file_name(folder))))?
+        }
+        let options = bskills.skills.DiscoverOptions { agent_skill_dirs: bskills.agents.agent_project_skill_dirs() }
+        let found = bskills.skills.discover_skills("/repo", "", options)?
+        assert sorted([skill.name.clone() for skill in found.skills]) == ["kimchi-skill", "minimax-skill", "posit-skill", "review", "standard-skill"]
+    }
 }
 
 priv fn folder(path: str, sha: str) -> RepoTreeEntry { RepoTreeEntry { path: path.clone(), kind: .Tree, sha: sha.clone() } }
@@ -85,7 +97,7 @@ test "reads the declared name and metadata from the blob at the tree commit" {
         assert skill is .Some(_)
         if skill is .Some(found) {
             assert found.name == "dev-copy"
-            assert is_internal_metadata(found.metadata)
+            assert bskills.skills.is_internal_skill(.Some(found.metadata.clone()))
         }
     }
 }

@@ -477,3 +477,33 @@ test "sends the update-check header on index fetches, and no credentials anywher
         }
     }
 }
+
+/// Holds each request until four are open at once, or for five seconds.
+priv layer FourAtOnce: http.Client needs { http.Client } {
+    let four_open: std.sync.Latch = std.sync.Latch.new(4)
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        four_open.count_down()
+        if !four_open.wait_timeout(std.time.seconds(5)) {
+            fail http.ClientError.Request { method: req.method, url: req.url.clone(), kind: .Transport { detail: "fewer than four requests" } }
+        }
+        http.Client.open(req)?
+    }
+
+    ..
+}
+
+test "probes all well-known index candidates in parallel while preserving priority order" {
+    let pages = [
+        page("$SITE/docs/.well-known/skills/index.json", index_v1("scoped-skill", "[\"SKILL.md\"]")),
+        page(AGENT_INDEX, index_v1("root-skill", "[\"SKILL.md\"]")),
+    ]
+    provide { http.Client.Stub(site(pages)?), std.sys.Env.Empty, std.tasks.PoolTasks } {
+        provide { FourAtOnce } {
+            let index = fetch_well_known_index("$SITE/docs", WellKnownOptions {})?
+            assert index is .Some(_)
+            if index is .Some(found) { assert [entry.name.clone() for entry in found.entries] == ["root-skill"] }
+        }
+        assert http.ClientStubCtrl.requests().len() == 4
+    }
+}

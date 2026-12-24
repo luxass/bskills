@@ -104,16 +104,8 @@ pub struct FlaggedSkillAudit {
     pub diagnostic: bskills.core.Diag,
 }
 
-/// The name to show for `skill`.
-// TODO(merge): use the display name of skill discovery from port/skills.
-priv fn audit_display_name(skill: bskills.core.Skill) -> str {
-    if skill.name != "" { return skill.name.clone() }
-    let parts: Vec<str> = skill.path.split("/")
-    parts[parts.len() - 1].clone()
-}
-
 /// The name of `skill` on skills.sh, which does not know about `--rename`.
-priv fn audit_skill_slug(skill: bskills.core.Skill) -> str { skill.renamed_from.clone() ?? audit_display_name(skill) }
+priv fn audit_skill_slug(skill: bskills.core.Skill) -> str { skill.renamed_from.clone() ?? bskills.skills.skill_display_name(skill) }
 
 /// Whether audits may be read. `--audit` wins over the opt-out variables, and they win over the
 /// `audit` setting. Without a setting, audits follow telemetry.
@@ -376,7 +368,7 @@ pub fn find_flagged_audits(targets: [AuditTarget], policy: bskills.config.Runtim
             result.flagged.push(FlaggedSkillAudit {
                 skill: skill.clone(),
                 source: group.repo.clone(),
-                diagnostic: audit_flagged(audit_display_name(skill), findings, url),
+                diagnostic: audit_flagged(bskills.skills.skill_display_name(skill), findings, url),
                 slug,
                 url,
                 findings,

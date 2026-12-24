@@ -189,7 +189,7 @@ pub fn GitHubRepoInfoCache.new() -> GitHubRepoInfoCache {
 
 /// What GitHub says about `owner/repo`, from `cache` or from `fetch`, or `None` for a bad name.
 /// Unknown answers are not kept, so that a passing failure can be retried.
-// TODO(merge): `fetch` is blob.blood's `fetch_repo_info` from port/net-sources.
+/// `fetch` is [[GitHubApi.fetch_repo_info]].
 pub fn GitHubRepoInfoCache.lookup(
     mut cache: GitHubRepoInfoCache, owner: str, repo: str, fetch: |str| -> Option<GitHubRepoInfo> from {},
 ) -> Option<GitHubRepoInfo> {

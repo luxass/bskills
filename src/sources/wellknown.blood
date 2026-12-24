@@ -589,7 +589,7 @@ pub fn fetch_well_known_skill(url: str, options: WellKnownOptions) -> Option<Wel
 pub fn discover_well_known_skills(url: str, options: WellKnownOptions) -> Vec<DiscoveredWellKnownSkill> needs { http.Client, std.sys.Env, std.tasks.Tasks } fails { bskills.core.Diag } {
     let page: WellKnownPage = well_known_page(url) ?? return []
     let indexes: Vec<WellKnownIndex> = find_indexes(page, options)?
-    let with_internal: bool = options.include_internal || wants_internal_skills()
+    let with_internal: bool = options.include_internal || bskills.skills.should_install_internal_skills()
     let skipped_root: bool = false
     for index in indexes {
         if page.path != "" && index.base_url == page.root_url {
@@ -601,7 +601,7 @@ pub fn discover_well_known_skills(url: str, options: WellKnownOptions) -> Vec<Di
         for result in results {
             match result {
                 .Ok(.Some(discovered)) => {
-                    if with_internal || !is_internal_metadata(discovered.skill.metadata) { skills.push(discovered.clone()) }
+                    if with_internal || !bskills.skills.is_internal_skill(.Some(discovered.skill.metadata.clone())) { skills.push(discovered.clone()) }
                 },
                 .Ok(.None) => (),
                 .Err(problem) => fail problem.clone(),

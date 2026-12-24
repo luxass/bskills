@@ -127,7 +127,7 @@ priv fn blob_candidate(content: str, repo_path: str, include_internal: bool) -> 
     let name: str = front.text("name") ?? ""
     let description: str = front.text("description") ?? ""
     if name == "" || description == "" { return .None }
-    let internal: bool = is_internal_metadata(last_member(front.data, "metadata") ?? .Null)
+    let internal: bool = bskills.skills.is_internal_skill(last_member(front.data, "metadata"))
     if internal && !include_internal { return .None }
     let clean_name: str = bskills.skills.sanitize_metadata(name)
     .Some(BlobCandidate {

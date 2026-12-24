@@ -26,12 +26,6 @@ pub struct TreeSkillFrontmatter {
     pub metadata: std.json.Value,
 }
 
-// TODO(merge): use the skipped folders of skill discovery from port/skills.
-priv fn is_skipped_in_container(folder: str) -> bool { folder == "node_modules" || folder == ".git" || folder == "__pycache__" }
-
-// TODO(merge): use the skipped folders of skill discovery from port/skills.
-priv fn is_skipped_in_fallback(folder: str) -> bool { is_skipped_in_container(folder) || folder == "dist" || folder == "build" }
-
 /// The folder of a `SKILL.md`, or empty for the root.
 priv fn skill_folder(skill_md_path: str) -> str { parent_dir(skill_md_path) }
 
@@ -85,11 +79,16 @@ pub fn find_skill_md_paths(tree: RepoTree, subpath: str, extra_containers: [str]
     [path.clone() for path in paths if is_fallback_path(path[base.len..path.len])]
 }
 
+priv fn is_one_of(names: [str], name: str) -> bool {
+    for known in names { if known == name { return true } }
+    false
+}
+
 /// Whether no folder on the way to a skill is skipped, or is a skill that hides the ones inside.
 priv fn is_open_catalog_path(parts: Vec<str>, prefix: str, skill_folders: Map<str, bool>) -> bool {
     let folder: str = prefix.clone()
     for i in 0..parts.len() - 1 {
-        if is_skipped_in_container(parts[i]) { return false }
+        if is_one_of(bskills.skills.CONTAINER_SKIP_DIRS, parts[i]) { return false }
         folder.push(parts[i])
         if i + 2 < parts.len() && skill_folders.contains(folder) { return false }
         folder.push("/")
@@ -99,7 +98,7 @@ priv fn is_open_catalog_path(parts: Vec<str>, prefix: str, skill_folders: Map<st
 
 priv fn is_fallback_path(path: str) -> bool {
     let parts: Vec<str> = path.split("/")
-    parts.len() <= MAX_FALLBACK_PARTS && !(parts.any({ part => is_skipped_in_fallback(part) }))
+    parts.len() <= MAX_FALLBACK_PARTS && !(parts.any({ part => is_one_of(bskills.skills.FALLBACK_SKIP_DIRS, part) }))
 }
 
 priv fn file_name(path: str) -> str {

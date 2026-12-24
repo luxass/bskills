@@ -6,7 +6,7 @@ priv fn security_text(audit: PartnerAudit) -> str {
     let data: Map<str, Map<str, PartnerAudit>> = Map.new()
     data.put(slug.clone(), one_audit("socket", audit))
     let skills = [AuditedSkill { slug: slug.clone(), display_name: slug.clone() }]
-    bskills.skills.strip_terminal_escapes(std.text.join(build_security_lines(data, skills, "colinalexander/super-skills"), "\n"))
+    bskills.skills.strip_terminal_escapes(std.text.join(build_security_lines(bskills.ui.Palette { enabled: true }, data, skills, "colinalexander/super-skills"), "\n"))
 }
 
 test "shows enriched warning details and a provider-specific review URL" {
@@ -83,7 +83,7 @@ priv fn flagged_alpha(severity: str) -> FlaggedSkillAudit {
 
 /// The decision about a skill flagged as `severity`. Every question goes to `asked`.
 priv fn decide(severity: str, decision: FlaggedDecision, answer: bool, mut asked: Vec<str>) -> Result<bool, bskills.core.Diag> needs { std.sys.Stdio } {
-    try confirm_flagged_skill(flagged_alpha(severity), decision, { name =>
+    try confirm_flagged_skill(bskills.ui.Palette { enabled: true }, flagged_alpha(severity), decision, { name =>
         asked.push(name.clone())
         answer
     })

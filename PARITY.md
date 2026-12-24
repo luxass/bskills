@@ -7,14 +7,14 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | --- | ---: | ---: | --- | --- |
 | `cli-preview/preview.test.ts` | 4 | 0 | n/a | preview image tooling |
 | `e2e/api.e2e.ts` | 9 | 0 | pending |  |
-| `e2e/blob.e2e.ts` | 2 | 0 | pending |  |
+| `e2e/blob.e2e.ts` | 2 | 0 | pending | needs the commands |
 | `e2e/github.e2e.ts` | 7 | 0 | pending |  |
 | `e2e/notion.e2e.ts` | 7 | 0 | pending |  |
 | `e2e/npm.e2e.ts` | 3 | 0 | pending |  |
 | `e2e/package.e2e.ts` | 8 | 0 | n/a | npm tarball |
 | `e2e/rename.e2e.ts` | 6 | 0 | pending |  |
-| `e2e/well-known.e2e.ts` | 3 | 0 | pending |  |
-| `src/agents/definitions.test.ts` | 14 | 12 | partial | path table is ported except its `parseUseOptions` checks; the discovery case needs discovery |
+| `e2e/well-known.e2e.ts` | 3 | 0 | pending | needs the commands |
+| `src/agents/definitions.test.ts` | 14 | 13 | partial | the path table is ported except its `parseUseOptions` checks |
 | `src/agents/detect.test.ts` | 4 | 4 | ported |  |
 | `src/api/search.test.ts` | 3 | 2 | partial | tested on `fetch_search_matches`; `searchSkills` and its cancellation belong to `api` |
 | `src/cli.test.ts` | 3 | 0 | pending |  |
@@ -72,7 +72,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `tests/list-installed.test.ts` | 7 | 7 | ported |  |
 | `tests/local-lock.test.ts` | 11 | 9 | partial | the installer and separate process cases remain |
 | `tests/lock-commit-pin.test.ts` | 11 | 0 | pending |  |
-| `tests/networking-perf.test.ts` | 4 | 0 | pending |  |
+| `tests/networking-perf.test.ts` | 4 | 2 | partial | open: `remote_head_commit` against a real repository (git), and the clone shared by `fetchSources` (add) |
 | `tests/parallel-source-fetch.test.ts` | 6 | 0 | pending |  |
 | `tests/plugin-manifest-discovery.test.ts` | 11 | 11 | ported | time limits became large inputs without a clock |
 | `tests/private-repo-add-security.test.ts` | 5 | 0 | pending |  |
@@ -81,7 +81,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `tests/rename-telemetry.test.ts` | 9 | 0 | pending |  |
 | `tests/rename.test.ts` | 3 | 0 | pending |  |
 | `tests/sanitize-terminal.test.ts` | 9 | 8 | partial | the archive path diagnostic belongs to the download source |
-| `tests/skill-discovery.test.ts` | 13 | 8 | partial | four more cases are ported except their GitHub tree half (`findSkillMdPaths`) or their `add` pipeline half; one tests GitHub trees only |
+| `tests/skill-discovery.test.ts` | 13 | 12 | partial | the lowercase `skill.md` case still needs its `add` pipeline half; the GitHub tree halves are in `src/sources/tree_skills_tests.blood` |
 | `tests/skill-hash.test.ts` | 4 | 4 | ported |  |
 | `tests/skill-matching.test.ts` | 4 | 4 | ported |  |
 | `tests/skills-field.test.ts` | 3 | 3 | ported |  |
