@@ -50,14 +50,14 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `tests/blob-fallback-output.test.ts` | 5 | 5 | ported |  |
 | `tests/blob-fallback-reason.test.ts` | 1 | 1 | ported |  |
 | `tests/blob-fetch-tree-auth.test.ts` | 16 | 16 | ported | the two private-repository 404 cases have the same title and share one test |
-| `tests/blob-project-lock-hash.test.ts` | 1 | 0 | partial | the `add` half is ported; the check that nothing changes on update waits for `update` |
+| `tests/blob-project-lock-hash.test.ts` | 1 | 0 | partial | the `add` rows are ported, with their updates in `src/commands/update/update_source_tests.blood`; the two `restore` rows wait for `install` |
 | `tests/blob-root-skill.test.ts` | 2 | 2 | ported |  |
-| `tests/blob-snapshot-consistency.test.ts` | 5 | 4 | partial | the check that a clone is up to date after `add` waits for `update` |
-| `tests/clone-submodules.test.ts` | 15 | 14 | partial | keeping submodule files on update waits for `update` |
+| `tests/blob-snapshot-consistency.test.ts` | 5 | 5 | ported | the case that updates is in `src/commands/update/update_source_tests.blood` |
+| `tests/clone-submodules.test.ts` | 15 | 15 | ported |  |
 | `tests/concurrency.test.ts` | 5 | 5 | ported |  |
 | `tests/direct-download-add.test.ts` | 13 | 13 | ported |  |
 | `tests/dist.test.ts` | 1 | 0 | n/a | npm build output |
-| `tests/download-lock.test.ts` | 6 | 2 | partial | the `add` halves of the raw URL and global download cases are ported; their updates and the two other cases wait for `update` |
+| `tests/download-lock.test.ts` | 6 | 6 | ported | the updates are in `src/commands/update/update_source_tests.blood` |
 | `tests/download-source.test.ts` | 13 | 13 | ported |  |
 | `tests/eve-agent.test.ts` | 12 | 12 | ported |  |
 | `tests/flagged-audits.test.ts` | 2 | 2 | ported |  |
@@ -71,7 +71,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `tests/license-checker-execution.test.ts` | 2 | 0 | n/a | npm licence tooling |
 | `tests/list-installed.test.ts` | 7 | 7 | ported |  |
 | `tests/local-lock.test.ts` | 11 | 9 | partial | the installer and separate process cases remain |
-| `tests/lock-commit-pin.test.ts` | 11 | 1 | partial | the `add` half of the resolved commit case is ported; the others wait for `install` and `update` |
+| `tests/lock-commit-pin.test.ts` | 11 | 5 | partial | the case that adds, restores and updates lacks its restore; that and the five others wait for `install` |
 | `tests/networking-perf.test.ts` | 4 | 3 | partial | the shared clone is tested in `pipeline_tests.blood`; open: `remote_head_commit` against a real repository |
 | `tests/parallel-source-fetch.test.ts` | 6 | 1 | partial | the other cases restore from the lock, and wait for `install` |
 | `tests/plugin-manifest-discovery.test.ts` | 11 | 11 | ported | time limits became large inputs without a clock |
@@ -91,13 +91,13 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `tests/sync-lock-race.test.ts` | 1 | 0 | pending |  |
 | `tests/sync.test.ts` | 37 | 0 | pending |  |
 | `tests/telemetry-endpoints.test.ts` | 3 | 2 | partial | the exit-timer case is n/a: `flush` is a call, and leaves no timer behind |
-| `tests/update-discover-new.test.ts` | 12 | 0 | pending |  |
-| `tests/update-global-agent.test.ts` | 7 | 0 | pending |  |
-| `tests/update-lock-only-walk.test.ts` | 13 | 0 | pending |  |
+| `tests/update-discover-new.test.ts` | 12 | 12 | ported |  |
+| `tests/update-global-agent.test.ts` | 7 | 7 | ported |  |
+| `tests/update-lock-only-walk.test.ts` | 13 | 11 | partial | the two cases that remove a deleted skill wait for `remove`, which must keep the lock entry when a folder cannot be removed |
 | `tests/update-notice.test.ts` | 4 | 4 | ported |  |
-| `tests/update-placement.test.ts` | 3 | 0 | pending |  |
-| `tests/update.test.ts` | 36 | 0 | pending |  |
-| `tests/use-security-audits.test.ts` | 7 | 6 | partial | `--bypass-audit` is tested for `use`; the same check for `add` and `update` waits for them |
-| `tests/wellknown-eve.test.ts` | 5 | 3 | partial | the two cases that restore or refresh subagents wait for `update` |
+| `tests/update-placement.test.ts` | 3 | 3 | ported |  |
+| `tests/update.test.ts` | 36 | 35 | partial | removing a deleted skill after the prompt waits for `remove` |
+| `tests/use-security-audits.test.ts` | 7 | 7 | ported |  |
+| `tests/wellknown-eve.test.ts` | 5 | 5 | ported |  |
 | `tests/wellknown-provider.test.ts` | 33 | 32 | partial | the limit is an option, so there is no global setter to test |
-| `tests/wellknown-update.test.ts` | 9 | 0 | pending | every case needs the `update` command; the update-check header and the index limit are also tested in `wellknown_tests.blood` |
+| `tests/wellknown-update.test.ts` | 9 | 9 | ported |  |
