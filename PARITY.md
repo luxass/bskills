@@ -33,7 +33,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `src/commands/update/source.test.ts` | 12 | 0 | pending |  |
 | `src/commands/use.test.ts` | 9 | 0 | pending |  |
 | `src/config/config.test.ts` | 22 | 0 | pending |  |
-| `src/lock/global.test.ts` | 9 | 0 | pending |  |
+| `src/lock/global.test.ts` | 9 | 9 | done |  |
 | `src/security/audit.test.ts` | 8 | 0 | pending |  |
 | `src/security/commit-policy.test.ts` | 4 | 0 | pending |  |
 | `src/skills/frontmatter.test.ts` | 11 | 0 | pending |  |

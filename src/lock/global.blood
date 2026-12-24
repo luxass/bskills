@@ -1,0 +1,232 @@
+/// The global lock, `~/.agents/.skill-lock.json`: which skills are installed for the user, and
+/// the answers that prompts remember.
+namespace bskills.lock
+
+priv const GLOBAL_LOCK_FILE: str = ".skill-lock.json"
+
+/// Version 3 added `skillFolderHash`, the GitHub tree SHA.
+priv const GLOBAL_LOCK_VERSION: u64 = 3
+
+/// The preference that hides the offer to install the find-skills skill.
+pub const FIND_SKILLS_PROMPT: str = "findSkillsPrompt"
+
+/// An entry of the global lock.
+@derive(Eq)
+pub struct GlobalLockEntry {
+    pub source: str,
+    pub source_type: str,
+    pub source_url: str,
+    pub git_ref: Option<str> = .None,
+    pub commit: Option<str> = .None,
+    pub skill_path: Option<str> = .None,
+    /// The source's skill name when it was installed with `--rename`.
+    pub skill_name: Option<str> = .None,
+    /// The GitHub tree SHA of the skill folder; empty when unknown.
+    pub skill_folder_hash: str,
+    pub installed_at: str = "",
+    pub updated_at: str = "",
+    pub plugin_name: Option<str> = .None,
+    pub source_base_url: Option<str> = .None,
+    pub well_known_digest: Option<str> = .None,
+    /// Whether the skill was copied, so that `update` copies it again.
+    pub copied: bool = false,
+    /// The object the entry was read from. Fields without a typed name are written back from it.
+    pub raw: std.json.Value = .Object { keys: std.buf.new(), values: std.buf.new() },
+}
+
+/// The typed view of a locked object.
+pub fn GlobalLockEntry.from_json(raw: std.json.Value) -> GlobalLockEntry {
+    GlobalLockEntry {
+        source: text_member(raw, "source") ?? "",
+        source_type: text_member(raw, "sourceType") ?? "",
+        source_url: text_member(raw, "sourceUrl") ?? "",
+        git_ref: text_member(raw, "ref"),
+        commit: text_member(raw, "commit"),
+        skill_path: text_member(raw, "skillPath"),
+        skill_name: text_member(raw, "skillName"),
+        skill_folder_hash: text_member(raw, "skillFolderHash") ?? "",
+        installed_at: text_member(raw, "installedAt") ?? "",
+        updated_at: text_member(raw, "updatedAt") ?? "",
+        plugin_name: text_member(raw, "pluginName"),
+        source_base_url: text_member(raw, "sourceBaseUrl"),
+        well_known_digest: text_member(raw, "wellKnownDigest"),
+        copied: has_text(raw, "installMode", "copy"),
+        raw: raw.clone(),
+    }
+}
+
+/// The object to lock for `entry`.
+pub fn GlobalLockEntry.to_json(entry: GlobalLockEntry) -> std.json.Value {
+    let object = entry.raw.clone()
+    put_required_text(mut object, "source", entry.source)
+    put_required_text(mut object, "sourceType", entry.source_type)
+    put_required_text(mut object, "sourceUrl", entry.source_url)
+    put_text(mut object, "ref", entry.git_ref)
+    put_text(mut object, "commit", entry.commit)
+    put_text(mut object, "skillPath", entry.skill_path)
+    put_text(mut object, "skillName", entry.skill_name)
+    put_required_text(mut object, "skillFolderHash", entry.skill_folder_hash)
+    put_required_text(mut object, "installedAt", entry.installed_at)
+    put_required_text(mut object, "updatedAt", entry.updated_at)
+    put_text(mut object, "pluginName", entry.plugin_name)
+    put_text(mut object, "sourceBaseUrl", entry.source_base_url)
+    put_text(mut object, "wellKnownDigest", entry.well_known_digest)
+    put_flag(mut object, "installMode", "copy", entry.copied)
+    object
+}
+
+/// A skill and what to lock for it.
+@derive(Eq)
+pub struct NamedGlobalEntry {
+    pub name: str,
+    pub entry: GlobalLockEntry,
+}
+
+/// The path of the global lock: below `XDG_STATE_HOME` when that is set, else below the home folder.
+pub fn global_lock_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_STATE_HOME") is .Some(state) && state != "" {
+        return std.path.join(std.path.join(state, "skills"), GLOBAL_LOCK_FILE)
+    }
+    std.path.join(std.path.join(std.sys.home_dir() ?? "", bskills.core.AGENTS_DIR), GLOBAL_LOCK_FILE)
+}
+
+/// Reads the global lock. Entries from before version 3 get an empty `skillFolderHash`, which
+/// `update` fills in later.
+pub fn read_global_lock() -> LockDocument
+    needs { std.sys.Fs, std.sys.Env } fails { bskills.core.Diag, std.sys.IoError } {
+    let empty = LockDocument.empty(GLOBAL_LOCK_VERSION)
+    set_member(mut empty.root, "dismissed", empty_object())
+    let lock = read_lock_file(global_lock_path(), empty, "SKILLS_INVALID_GLOBAL_LOCK")?
+    if (std.num.parse_f64(lock.version()) ?? 0.0) >= GLOBAL_LOCK_VERSION.to_f64() { return lock }
+    for name in lock.skill_names() {
+        let entry = lock.raw_entry(name) ?? empty_object()
+        if text_member(entry, "skillFolderHash") is .None { set_member(mut entry, "skillFolderHash", json_text("")) }
+        lock.set_raw_entry(name, without_member(entry, "contentHash"))
+    }
+    lock.set_version(GLOBAL_LOCK_VERSION)
+    lock
+}
+
+/// The entry `name` of the global lock.
+pub fn global_lock_entry(name: str) -> Option<GlobalLockEntry>
+    needs { std.sys.Fs, std.sys.Env } fails { bskills.core.Diag, std.sys.IoError } {
+    if read_global_lock()?.raw_entry(name) is .Some(raw) { .Some(GlobalLockEntry.from_json(raw)) } else { .None }
+}
+
+/// Changes the global lock while holding its mutex, and answers what `change` answers.
+priv fn update_global_lock<R>(change: (mut LockDocument) -> R from {}) -> R from {}
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bskills.core.Diag, std.sys.IoError } {
+    let path = global_lock_path()
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "")?
+    with_file_lock(path, { mutex => global_lock_busy(mutex) }) { =>
+        let lock = read_global_lock()?
+        let result = change(mut lock)
+        write_lock_file(path, lock)?
+        result
+    }?
+}
+
+priv fn global_lock_busy(mutex: str) -> bskills.core.Diag {
+    bskills.core.diag("SKILLS_GLOBAL_LOCK_BUSY", "Timed out waiting for ${mutex}: another skills process is updating the global skill lock. If none is running, delete the file, then retry.")
+}
+
+/// Locks `entries` in one write. An entry that was locked before keeps its `installedAt`.
+pub fn add_to_global_lock(entries: Vec<NamedGlobalEntry>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bskills.core.Diag, std.sys.IoError } {
+    if entries.len() == 0 { return }
+    update_global_lock { mut lock =>
+        let now = json_text(iso_timestamp(std.sys.Clock.wall()))
+        for item in entries {
+            let entry = item.entry.to_json()
+            let before = lock.raw_entry(item.name) ?? .Null
+            let installed_at = member(before, "installedAt") ?? .Null
+            set_member(mut entry, "installedAt", if installed_at is .Null { now.clone() } else { installed_at.clone() })
+            set_member(mut entry, "updatedAt", now.clone())
+            lock.set_raw_entry(item.name, move entry)
+        }
+    }?
+}
+
+/// Removes `name` from the global lock; answers whether it was there.
+pub fn remove_from_global_lock(name: str) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bskills.core.Diag, std.sys.IoError } {
+    update_global_lock({ mut lock => lock.remove_entry(name) })?
+}
+
+/// Whether the user dismissed `prompt`, for example `FIND_SKILLS_PROMPT`.
+pub fn is_prompt_dismissed(prompt: str) -> bool
+    needs { std.sys.Fs, std.sys.Env } fails { bskills.core.Diag, std.sys.IoError } {
+    let dismissed = member(read_global_lock()?.root, "dismissed") ?? .Null
+    member(dismissed, prompt) == .Some(.Bool { value: true })
+}
+
+/// The agents the user picked last.
+pub fn last_selected_agents() -> Option<Vec<str>>
+    needs { std.sys.Fs, std.sys.Env } fails { bskills.core.Diag, std.sys.IoError } {
+    text_list_member(read_global_lock()?.root, "lastSelectedAgents")
+}
+
+/// The install scope the user picked last: `project` or `global`.
+pub fn last_selected_scope() -> Option<str>
+    needs { std.sys.Fs, std.sys.Env } fails { bskills.core.Diag, std.sys.IoError } {
+    let scope = text_member(read_global_lock()?.root, "lastSelectedScope") ?? ""
+    if scope == "project" || scope == "global" { .Some(scope) } else { .None }
+}
+
+/// Remembers that the user dismissed `prompt`. Answers a warning to print when the lock is
+/// invalid: a preference is not worth stopping for, and the file is left as it is.
+pub fn dismiss_prompt(prompt: str) -> Option<bskills.core.Diag>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bskills.core.Diag, std.sys.IoError } {
+    let dismissed = empty_object()
+    set_member(mut dismissed, prompt, .Bool { value: true })
+    save_preference("dismissed", dismissed)?
+}
+
+/// Remembers the agents the user picked. Answers a warning as `dismiss_prompt` does.
+pub fn save_selected_agents(agents: Vec<str>) -> Option<bskills.core.Diag>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bskills.core.Diag, std.sys.IoError } {
+    save_preference("lastSelectedAgents", json_text_list(agents))?
+}
+
+/// Remembers the scope the user picked. Answers a warning as `dismiss_prompt` does.
+pub fn save_selected_scope(scope: str) -> Option<bskills.core.Diag>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bskills.core.Diag, std.sys.IoError } {
+    save_preference("lastSelectedScope", json_text(scope))?
+}
+
+/// Sets the lock's member `key`; the members of an object are added to those already there.
+priv fn save_preference(key: str, value: std.json.Value) -> Option<bskills.core.Diag>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bskills.core.Diag, std.sys.IoError } {
+    try {
+        update_global_lock { mut lock =>
+            let next = value.clone()
+            if value is .Object { keys, values } {
+                next = member(lock.root, key) ?? empty_object()
+                if !is_object(next) { next = empty_object() }
+                for i in 0..keys.len() { set_member(mut next, keys[i], values[i].clone()) }
+            }
+            set_member(mut lock.root, key, move next)
+        }?
+        .None
+    } catch {
+        bskills.core.Diag { code: "SKILLS_INVALID_GLOBAL_LOCK", why, fix } =>
+            .Some(bskills.core.Diag { code: "SKILLS_INVALID_GLOBAL_LOCK", why: why.clone(), fix: fix.clone() }),
+        _ => ?,
+    }
+}
+
+/// `at` as JavaScript's `toISOString` prints it: `2026-01-02T03:04:05.006Z`.
+priv fn iso_timestamp(at: std.time.Timestamp) -> str {
+    let ms = at.ns / 1_000_000
+    let whole = std.time.format_rfc3339(std.time.Timestamp { ns: ms / 1000 * 1_000_000_000 })
+    let fraction = "${1000 + ms % 1000}"
+    "${whole[0..19]}.${fraction[1..4]}Z"
+}
+
+/// The GitHub token the user supplied. Never read from `gh`'s stored credentials, never printed.
+pub fn github_token() -> Option<str> needs { std.sys.Env } {
+    for name in ["GITHUB_TOKEN", "GH_TOKEN"] {
+        if std.sys.Env.var(name) is .Some(token) && token != "" { return .Some(token.clone()) }
+    }
+    .None
+}

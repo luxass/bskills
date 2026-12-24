@@ -1,0 +1,128 @@
+namespace bskills.lock
+
+priv const LOCK_PATH: str = "/state/skills/.skill-lock.json"
+
+priv fn gamma() -> GlobalLockEntry {
+    GlobalLockEntry { source: "x/gamma", source_type: "github", source_url: "", skill_folder_hash: "" }
+}
+
+priv fn write_lock(text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/state/skills")?
+    std.sys.write_text(LOCK_PATH, text)?
+}
+
+/// The diagnostic that reading the global lock fails with.
+priv fn read_failure() -> bskills.core.Diag needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    try {
+        let _ = read_global_lock()?
+        bskills.core.diag("", "")
+    } catch {
+        bskills.core.Diag { code, why, .. } => bskills.core.diag(code, why),
+        _ => ?,
+    }
+}
+
+test "uses an explicitly supplied GH_TOKEN" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("GH_TOKEN", "gh-token")])?) } { assert github_token() == .Some("gh-token") }
+}
+
+test "migrates a v2 lock and keeps its entries" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("XDG_STATE_HOME", "/state")])?) } {
+        write_lock("{\"version\":2,\"skills\":{\"alpha\":{\"source\":\"x/alpha\",\"sourceType\":\"github\",\"sourceUrl\":\"\",\"contentHash\":\"content-sha\",\"installedAt\":\"\",\"updatedAt\":\"\"}},\"dismissed\":{\"findSkillsPrompt\":true},\"lastSelectedAgents\":[\"cursor\"]}")?
+        let lock = read_global_lock()?
+        assert lock.version() == "3"
+        let alpha = lock.raw_entry("alpha") ?? .Null
+        assert stringify_lock(alpha) == stringify_lock(parse_js_json("{\"source\":\"x/alpha\",\"sourceType\":\"github\",\"sourceUrl\":\"\",\"skillFolderHash\":\"\",\"installedAt\":\"\",\"updatedAt\":\"\"}")?)
+        assert member(alpha, "contentHash") is .None
+        assert is_prompt_dismissed(FIND_SKILLS_PROMPT)?
+        assert last_selected_agents()? == .Some(["cursor"])
+    }
+}
+
+test "skips preference writes on an invalid lock and warns" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("XDG_STATE_HOME", "/state")])?), std.sys.Clock.Test } {
+        let content = "{\"version\":3,\"skills\":{\"alpha\":"
+        write_lock(content)?
+        assert save_selected_agents(["cursor"])? is .Some(_)
+        assert dismiss_prompt(FIND_SKILLS_PROMPT)? is .Some(_)
+        assert std.sys.Fs.read_text(LOCK_PATH)? == content
+    }
+}
+
+test "remembers the last selected install scope" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("XDG_STATE_HOME", "/state")])?), std.sys.Clock.Test } {
+        assert last_selected_scope()? is .None
+        assert save_selected_scope("global")? is .None
+        assert last_selected_scope()? == .Some("global")
+        assert save_selected_scope("project")? is .None
+        assert last_selected_scope()? == .Some("project")
+    }
+}
+
+test "ignores an invalid remembered install scope" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("XDG_STATE_HOME", "/state")])?) } {
+        write_lock("{\"version\":3,\"skills\":{},\"lastSelectedScope\":\"sideways\"}")?
+        assert last_selected_scope()? is .None
+    }
+}
+
+test "rejects a lock whose skills field is an array instead of dropping new entries" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("XDG_STATE_HOME", "/state")])?), std.sys.Clock.Test } {
+        let content = "{\"version\":3,\"skills\":[]}"
+        write_lock(content)?
+        let code = try {
+            add_to_global_lock([NamedGlobalEntry { name: "gamma", entry: gamma() }])?
+            ""
+        } catch {
+            bskills.core.Diag { code, .. } => code.clone(),
+            _ => ?,
+        }
+        assert code == "SKILLS_INVALID_GLOBAL_LOCK"
+        assert std.sys.Fs.read_text(LOCK_PATH)? == content
+        assert std.sys.Fs.list("/state/skills")?.len() == 1
+    }
+}
+
+test "rejects a lock with a null entry instead of crashing" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("XDG_STATE_HOME", "/state")])?) } {
+        write_lock("{\"version\":2,\"skills\":{\"alpha\":null}}")?
+        let problem = read_failure()?
+        assert problem.code == "SKILLS_INVALID_GLOBAL_LOCK"
+        assert problem.why.contains("skill entry \"alpha\" is not an object")
+    }
+}
+
+test "keeps control characters from the lock out of the error message" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("XDG_STATE_HOME", "/state")])?) } {
+        write_lock("{\"version\":3,\"skills\":{\"alpha\\nnext line\\u001b[31m\":null}}")?
+        let problem = read_failure()?
+        assert problem.code == "SKILLS_INVALID_GLOBAL_LOCK"
+        assert problem.why.contains("skill entry \"alpha next line\" is not an object")
+    }
+}
+
+/// Locks `name` with `state` as `XDG_STATE_HOME`; answers whether that worked.
+priv fn adds_to_lock_below(state: str, name: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("XDG_STATE_HOME", state.clone())])?) } {
+            add_to_global_lock([NamedGlobalEntry { name: name.clone(), entry: gamma() }])?
+        }
+        true
+    } catch { _ => false }
+}
+
+test "keeps every entry when skills are added concurrently" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("skills-global-lock-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = dir.path()
+        let names = ["skill-0", "skill-1", "skill-2", "skill-3", "skill-4", "skill-5", "skill-6", "skill-7"]
+        let wrote = provide { std.tasks.PoolTasks } { std.tasks.par_map(names, { name => adds_to_lock_below(state, name) }) }
+        assert !wrote.contains(false)
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("XDG_STATE_HOME", state.clone())])?) } {
+            assert read_global_lock()?.skill_names() == names
+        }
+        let left = std.sys.Fs.list(std.path.join(state, "skills"))?
+        assert left.len() == 1 && left[0].name == ".skill-lock.json"
+    }
+}
