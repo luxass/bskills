@@ -1,0 +1,28 @@
+namespace bskills.utils
+
+/// The digest of `apply` over every Unicode scalar value, in order.
+priv fn digest_every_scalar(apply: str -> str) -> str {
+    let all: Vec<u8> = []
+    for cp in 0u32..0x110000 {
+        if std.text.Char.check(cp) is .Some(c) {
+            let one = ""
+            std.text.push_scalar(mut one, c)
+            all.push_bytes(apply(one))
+        }
+    }
+    std.text.to_hex(std.crypto.sha256(all).to_vec())
+}
+
+// The digests come from Node.js 26 with the same loop over `toLowerCase`, `normalize` and `trim`.
+
+test "NFC matches JavaScript for every scalar between other marks" {
+    assert digest_every_scalar({ c => nfc("a${c}\u{327}\u{301}\u{5b0}\u{345}${c}") }) == "2a721805d8b7d60dcec889c9d28fc0cee903f97942e97663d4410eee60122da8"
+}
+
+test "lowercase matches JavaScript for every scalar next to a sigma" {
+    assert digest_every_scalar({ c => to_lowercase("Σ${c}Σ") }) == "e14e23d984540e1bbb095fd96b31da3fc67a2fda0727b71746183189dd227a9c"
+}
+
+test "trim matches JavaScript for every scalar" {
+    assert digest_every_scalar({ c => trim_js("${c}a${c}") }) == "de7554df59bb7c63b59e2bb01211a916464bdc01f4be017d133a4403d1c623ce"
+}

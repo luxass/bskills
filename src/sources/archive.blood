@@ -49,7 +49,7 @@ priv fn multi_disk_zip() -> bskills.core.Diag {
 
 /// The archive names a path outside its own root.
 priv fn unsafe_archive_path(path: str) -> bskills.core.Diag {
-    bskills.core.diag("SKILLS_ARCHIVE_UNSAFE_PATH", "Archive contains unsafe path: ${sanitize_metadata(path)}")
+    bskills.core.diag("SKILLS_ARCHIVE_UNSAFE_PATH", "Archive contains unsafe path: ${bskills.skills.sanitize_metadata(path)}")
 }
 
 /// `override_env` is the variable that raises the limit, or empty when there is none.

@@ -80,7 +80,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `tests/remove-telemetry-source.test.ts` | 4 | 0 | pending |  |
 | `tests/rename-telemetry.test.ts` | 9 | 0 | pending |  |
 | `tests/rename.test.ts` | 3 | 0 | pending |  |
-| `tests/sanitize-terminal.test.ts` | 9 | 0 | pending |  |
+| `tests/sanitize-terminal.test.ts` | 9 | 8 | partial | the archive path diagnostic belongs to the download source |
 | `tests/skill-discovery.test.ts` | 10 | 0 | pending |  |
 | `tests/skill-hash.test.ts` | 4 | 0 | pending |  |
 | `tests/skill-matching.test.ts` | 4 | 0 | pending |  |
