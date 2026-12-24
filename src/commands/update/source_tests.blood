@@ -1,0 +1,124 @@
+/// Ports upstream's `src/commands/update/source.test.ts`.
+namespace bskills.commands
+
+test "matches a GitHub SSH source across transports" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?) } {
+        for url in ["git@github.com:Owner/Repo.git", "ssh://git@github.com/Owner/Repo.git", "ssh://git@ssh.github.com:443/Owner/Repo.git"] {
+            let entry = UpdateSource { source: "Owner/Repo", source_url: url.clone(), source_type: "git" }
+            assert matches_update_source(entry, "owner/repo")?
+            assert matches_update_source(entry, "https://github.com/owner/repo")?
+            assert matches_update_source(UpdateSource { source: "owner/repo", source_type: "github" }, url)?
+            assert !matches_update_source(entry, "git@gitlab.com:Owner/Repo.git")?
+            assert !matches_update_source(entry, "ssh://git@ssh.github.com:22/Owner/Repo.git")?
+        }
+    }
+}
+
+test "matches the GitLab web URL used to install a skill" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?) } {
+        let url = "https://gitlab.com/group/team/repo.git"
+        let entry = UpdateSource { source: url.clone(), source_url: url, source_type: "gitlab" }
+        assert matches_update_source(entry, "https://gitlab.com/group/team/repo")?
+        assert !matches_update_source(entry, "https://other.example/group/team/repo")?
+        assert !matches_update_source(entry, "https://gitlab.com/group/team/repo/-/tree/other")?
+    }
+}
+
+test "preserves a locked ref containing @ without adding a skill filter" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?) } {
+        let git_ref = "release/team@v2"
+        let source = UpdateSource { source: "owner/repo", source_type: "github", git_ref: .Some(git_ref.clone()) }.global_install_source() ?? ""
+        let parsed = bskills.sources.parse_source(source)?
+        assert parsed.git_ref == .Some(git_ref)
+        assert parsed.skill_filter == .None
+    }
+}
+
+test "keeps ambiguous folders out of the clone URL and ref" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?) } {
+        for (source_type, source, folder) in [("gitlab", "https://gitlab.com/group/team/repo", "skills/review"), ("github", "owner/repo", "skills/c#")] {
+            let entry = UpdateSource { source: source.clone(), source_type: source_type.clone(), skill_path: "${folder}/SKILL.md", git_ref: .Some("release") }
+            for built in [entry.local_install_source(), entry.global_install_source()] {
+                let parsed = bskills.sources.parse_source(built ?? "")?
+                assert parsed.url == bskills.sources.parse_source(source)?.url
+                assert parsed.git_ref == .Some("release")
+            }
+            assert entry.locked_subpath() == .Some(folder.clone())
+        }
+    }
+}
+
+test "appends skill folder for github.com HTTPS URLs" {
+    let entry = UpdateSource { source: "https://github.com/owner/repo", skill_path: "skills/my-skill/SKILL.md" }
+    assert entry.local_install_source() == .Some("https://github.com/owner/repo/skills/my-skill")
+}
+
+test "returns true for ssh:// sources without a .git suffix" {
+    let entry = UpdateSource { source: "ssh://git@gitea.example.com/owner/repo", source_type: "git", skill_path: "plugins/example/skills/deep-skill/SKILL.md" }
+    assert entry.uses_full_depth()
+}
+
+test "returns false when no skillPath is recorded" {
+    assert !UpdateSource { source: "git@gitea.example.com:owner/repo.git", source_type: "git" }.uses_full_depth()
+}
+
+test "strips lowercase and mixed-case skill.md filenames when deriving subpaths" {
+    let github = UpdateSource { source: "owner/repo", source_type: "github", skill_path: "logs-support/skill.md" }
+    assert github.global_install_source() == .Some("owner/repo/logs-support")
+    assert UpdateSource { skill_path: "skill.md", ..github }.global_install_source() == .Some("owner/repo")
+    let git = UpdateSource { source: "owner/repo", source_url: "https://gitea.example.com/owner/repo.git", source_type: "git", skill_path: "skills/skill-a/Skill.md" }
+    assert git.locked_subpath() == .Some("skills/skill-a")
+}
+
+test "links updates installed from GitHub over SSH" {
+    let old = "a".repeat(40)
+    let new = "b".repeat(40)
+    for source in ["git@github.com:example/skills.git", "ssh://git@github.com/example/skills.git", "ssh://git@github.com:22/example/skills.git", "ssh://git@ssh.github.com:443/example/skills.git"] {
+        assert github_compare_url(source, .Some(old.clone()), .Some(new.clone())) == .Some("https://github.com/example/skills/compare/${old}..${new}")
+    }
+    assert github_compare_url("https://gitlab.com/example/skills", .Some(old.clone()), .Some(new)) == .None
+    assert github_compare_url("git@github.com:example/skills.git", .Some(old.clone()), .Some(old)) == .None
+}
+
+test "quotes values that a POSIX shell reads back" {
+    let pasted: Vec<str> = ["owner/repo", "https://example.com/a.git#feature%2Fx", "/tmp/my team's skills", "$$(echo pwned) `id` \"x\" & ; | * ~ !", "~/skills", "代码审查"]
+    let quoted: Vec<str> = [shell_quote(value, .Posix) ?? "MISSING" for value in pasted]
+    let command = std.sys.command("sh")
+    command.args = ["-c", "printf '%s\\n' ${std.text.join(quoted, " ")}"]
+    provide { std.sys.SystemProcess } {
+        let out = std.sys.Process.run(command)?
+        assert out.stdout == "${std.text.join(pasted, "\n")}\n"
+    }
+}
+
+test "quotes safe Windows values, strips terminal escapes, and rejects unsafe cross-shell values" {
+    assert shell_quote("owner/repo", .Windows) == .Some("owner/repo")
+    assert shell_quote("C:\\my skills", .Windows) == .Some("\"C:\\my skills\"")
+    assert shell_quote("/tmp/my team's skills", .Windows) == .Some("\"/tmp/my team's skills\"")
+    assert shell_quote("代码审查", .Windows) == .Some("\"代码审查\"")
+    assert shell_quote("\u{1b}[2Jalpha", .Windows) == .Some("alpha")
+    for text in ["it's $$(whoami)", "skill$$x&calc", "a&calc", "a|calc", "%COMSPEC%", "!PATH!", "a^&calc", "a\" & calc", "a`n calc", "a;calc", "a<in>out", "a\u{201d};calc", "C:\\skills\\", "a\ncalc", "a\rcalc", "\u{1b}[2J"] {
+        assert shell_quote(text, .Windows) == .None
+    }
+    assert shell_quote("a\ncalc", .Posix) == .None
+    assert shell_quote("a\rcalc", .Posix) == .None
+}
+
+priv fn renamed(name: str, original: str) -> ReinstallSkill { ReinstallSkill { name: name.clone(), skill_name: .Some(original.clone()) } }
+
+test "omits Windows reinstall commands when source, skill name, or rename is unsafe" {
+    let alpha = ReinstallSkill { name: "alpha" }
+    assert build_reinstall_commands("owner/repo$$x&calc", [alpha.clone()], false, .Windows) == ReinstallCommands { omitted: [alpha.clone()] }
+
+    let bad: Vec<ReinstallSkill> = [ReinstallSkill { name: "evil$$x&calc" }, renamed("safe-local", "evil%COMSPEC%"), renamed("evil\" & calc", "upstream"), renamed("evil`id`", "upstream")]
+    let skills: Vec<ReinstallSkill> = [alpha.clone()]
+    for skill in bad { skills.push(skill.clone()) }
+    assert build_reinstall_commands("owner/repo", skills, true, .Windows) == ReinstallCommands { commands: ["npx skills add owner/repo --skill alpha -g -y"], omitted: bad }
+
+    // On every system, no name may read as an option or as all skills.
+    assert build_reinstall_commands("--no-config", [alpha.clone()], true, .Posix) == ReinstallCommands { omitted: [alpha.clone()] }
+    let options: Vec<ReinstallSkill> = [ReinstallSkill { name: "--no-config" }, ReinstallSkill { name: "\u{1b}[31m--all" }, ReinstallSkill { name: "*" }, renamed("safe-local", "--all"), renamed("--no-config", "upstream")]
+    let mixed: Vec<ReinstallSkill> = [alpha.clone()]
+    for skill in options { mixed.push(skill.clone()) }
+    assert build_reinstall_commands("owner/repo", mixed, true, .Posix) == ReinstallCommands { commands: ["npx skills add owner/repo --skill alpha -g -y"], omitted: options }
+}

@@ -1,0 +1,104 @@
+/// Finds where a source keeps the locked skills now. Mirrors upstream's
+/// `src/commands/update/relocation.ts`.
+namespace bskills.commands
+
+/// A skill that the source has now.
+@derive(Eq, Show)
+pub struct DiscoveredLocation {
+    pub name: str,
+    pub skill_path: str,
+}
+
+/// What the lock says about a skill's place in its source.
+@derive(Eq, Show)
+pub struct LockedLocation {
+    pub name: str,
+    pub skill_path: Option<str> = .None,
+    /// The source's name for a skill that was installed with `--rename`.
+    pub skill_name: Option<str> = .None,
+}
+
+/// What became of the locked skills. A skill without a locked path is in none of the lists.
+@derive(Eq)
+pub struct LocationResolution {
+    pub deleted: Vec<str> = [],
+    /// Gone from the locked path, and several others could be the new one. Never treat these as
+    /// deleted.
+    pub ambiguous: Vec<str> = [],
+    /// The current path of each skill that was found.
+    pub resolved: Vec<DiscoveredLocation> = [],
+}
+
+/// The current path of the locked skill `name`.
+pub fn LocationResolution.path_of(found: LocationResolution, name: str) -> Option<str> {
+    for location in found.resolved { if location.name == name { return .Some(location.skill_path.clone()) } }
+    .None
+}
+
+/// `name` in lower case, with each run of spaces and underscores as one `-`.
+priv fn normalize_skill_name(name: str) -> str {
+    let out = ""
+    let in_gap = false
+    for c in bskills.utils.to_lowercase(name).chars() {
+        let is_gap = c == '_' || bskills.utils.is_js_space(c)
+        if is_gap && !in_gap { out.push("-") }
+        in_gap = is_gap
+        if !is_gap { std.text.push_scalar(mut out, c) }
+    }
+    out
+}
+
+/// `path` with single forward slashes.
+pub fn normalize_skill_path(path: str) -> str {
+    let out = std.text.replace(path, "\\", "/")
+    while out.contains("//") { out = std.text.replace(out, "//", "/") }
+    out
+}
+
+/// The path in a tree that `skill_path` names: the exact one, or else the only one that differs in
+/// letter case.
+pub fn resolve_tree_skill_path(tree_paths: Vec<str>, skill_path: str) -> Option<str> {
+    let wanted = normalize_skill_path(skill_path)
+    if tree_paths.contains(wanted) { return .Some(wanted) }
+    let lower = bskills.utils.to_lowercase(wanted)
+    let found: Vec<str> = []
+    for path in tree_paths {
+        if bskills.utils.to_lowercase(path) == lower && !found.contains(path) { found.push(path.clone()) }
+    }
+    if found.len() == 1 { .Some(found[0].clone()) } else { .None }
+}
+
+/// Finds each locked skill in `discovered`: at its path, or else by its name when only one skill has
+/// that name.
+pub fn resolve_skill_locations(locked: Vec<LockedLocation>, discovered: Vec<DiscoveredLocation>) -> LocationResolution {
+    let paths: Vec<str> = [normalize_skill_path(skill.skill_path) for skill in discovered]
+    let result = LocationResolution {}
+    for entry in locked {
+        let locked_path = normalize_skill_path(entry.skill_path ?? "")
+        if locked_path == "" { continue }
+        if paths.contains(locked_path) {
+            result.resolved.push(DiscoveredLocation { name: entry.name.clone(), skill_path: locked_path })
+            continue
+        }
+        // Older locks may have another letter case.
+        let lower = bskills.utils.to_lowercase(locked_path)
+        let candidates: Vec<str> = []
+        for path in paths {
+            if bskills.utils.to_lowercase(path) == lower && !candidates.contains(path) { candidates.push(path.clone()) }
+        }
+        if candidates.len() == 0 {
+            let wanted = normalize_skill_name(entry.skill_name ?? entry.name)
+            for i in 0..paths.len() {
+                if normalize_skill_name(discovered[i].name) == wanted && !candidates.contains(paths[i]) { candidates.push(paths[i].clone()) }
+            }
+        }
+        if candidates.len() == 0 {
+            result.deleted.push(entry.name.clone())
+        } else if candidates.len() > 1 {
+            result.ambiguous.push(entry.name.clone())
+        } else {
+            result.resolved.push(DiscoveredLocation { name: entry.name.clone(), skill_path: candidates[0].clone() })
+        }
+    }
+    result
+}
