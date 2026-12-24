@@ -1,0 +1,6 @@
+/// Creates a skill: `skills init`.
+namespace bskills.commands
+
+pub fn run_init(mut _ctx: Context, _args: Vec<str>) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    fail not_ported("init")
+}

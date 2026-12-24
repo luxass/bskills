@@ -1,0 +1,7 @@
+/// Restores skills from `skills-lock.json`: `skills install`. With a source it
+/// works like `skills add`, unless `lock_only` is set, as for the old `experimental_install`.
+namespace bskills.commands
+
+pub fn run_install(mut _ctx: Context, _args: Vec<str>, _lock_only: bool) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    fail not_ported("install")
+}

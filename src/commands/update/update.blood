@@ -1,0 +1,6 @@
+/// Updates installed skills: `skills update`, and `skills check` when `check_only` is set.
+namespace bskills.commands
+
+pub fn run_update(mut _ctx: Context, _args: Vec<str>, check_only: bool) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    fail not_ported(if check_only { "check" } else { "update" })
+}

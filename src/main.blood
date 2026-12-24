@@ -4,26 +4,87 @@ namespace bskills
 /// The version `--version` prints.
 pub const VERSION: str = "0.1.0"
 
-/// Runs the command line `args` (without the program's name) and returns the exit status.
-pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
-    if args.len() > 0 && (args[0] == "--version" || args[0] == "-v") {
-        return write_line(VERSION)
+/// Runs the command line `args` (without the program's name) in the folder `cwd` and returns the
+/// exit status.
+pub fn run(args: Vec<str>, cwd: str) -> u8 needs { bskills.commands.CommandServices } {
+    let console = bskills.ui.new_console(args)
+    try { run_command_line(args, cwd)? } catch {
+        bskills.core.Diag { code, why, fix } => {
+            bskills.commands.print_error(console, bskills.core.Diag { code, why, fix })
+            1
+        },
+        // The reader of the output has gone, so there is no one to tell.
+        std.sys.IoError { kind: .BrokenPipe, .. } => 1,
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("Error: ${std.sys.IoError { path, kind }}")
+            1
+        },
     }
-    let name = if args.len() > 0 { args[0].clone() } else { "" }
-    let unknown = bskills.core.Diag { code: "SKILLS_UNKNOWN_COMMAND", why: "Unknown command: $name", fix: "Run skills --help for usage." }
-    let _ = write_line(unknown.format())
-    1
 }
 
-/// Prints `line`; the status is 1 when standard output is gone.
-priv fn write_line(line: str) -> u8 needs { std.sys.Stdio } {
-    try { std.sys.Stdio.write_out("$line\n")?; 0 } catch { std.sys.IoError { .. } => 1 }
+priv fn run_command_line(args: Vec<str>, cwd: str) -> u8
+    needs { bskills.commands.CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    let console = bskills.ui.new_console(args)
+    if args.len() == 0 {
+        if bskills.agents.detect_running_agent() is .None { bskills.commands.print_banner(console) }
+        return 0
+    }
+    let command = args[0].clone()
+    let rest: Vec<str> = [args[i].clone() for i in 1..args.len()]
+    if command == "--version" || command == "-v" {
+        console.print_result(VERSION)?
+        return 0
+    }
+    if command == "--help" || command == "-h" {
+        bskills.commands.print_help(console)?
+        return 0
+    }
+    // Before the command runs, so that asking for help never has side effects.
+    if rest.contains("--help") || rest.contains("-h") {
+        bskills.commands.print_help(console, command)?
+        return 0
+    }
+    let ctx = bskills.commands.new_context(args, cwd, VERSION)?
+    // TODO(merge): flush `ctx.telemetry` after this, also when the command fails (upstream's `flushTelemetry`).
+    run_command(mut ctx, command, rest)?
+}
+
+/// Runs the command that `name` or its alias stands for.
+priv fn run_command(mut ctx: bskills.commands.Context, name: str, args: Vec<str>) -> u8
+    needs { bskills.commands.CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    match name {
+        "add" | "a" => bskills.commands.run_add(mut ctx, args)?,
+        "install" | "i" => bskills.commands.run_install(mut ctx, args, false)?,
+        // The names with a prefix are from before 1.9.
+        "experimental_install" => bskills.commands.run_install(mut ctx, args, true)?,
+        "remove" | "rm" | "r" => bskills.commands.run_remove(mut ctx, args)?,
+        "sync" | "experimental_sync" => bskills.commands.run_sync(mut ctx, args)?,
+        "find" | "search" | "f" | "s" => bskills.commands.run_find(mut ctx, args)?,
+        "use" => bskills.commands.run_use(mut ctx, args)?,
+        "migrate" => bskills.commands.run_migrate(mut ctx, args)?,
+        "update" | "upgrade" => bskills.commands.run_update(mut ctx, args, false)?,
+        "check" => bskills.commands.run_update(mut ctx, args, true)?,
+        "init" => bskills.commands.run_init(mut ctx, args)?,
+        "list" | "ls" => bskills.commands.run_list(mut ctx, args)?,
+        "config" => bskills.commands.run_config(mut ctx, args)?,
+        _ => {
+            let unknown = bskills.core.Diag { code: "SKILLS_UNKNOWN_COMMAND", why: "Unknown command: $name", fix: "Run skills --help for usage." }
+            ctx.console.print_result(ctx.console.palette.format_diag(unknown))?
+            1
+        },
+    }
 }
 
 pub fn main() -> u8 {
     // Private addresses are allowed as in upstream: GitHub Enterprise and well-known hosts are
     // often internal.
-    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_private_ips: true, ..http.ClientFetchConfig.default() }) } {
-        run(std.os.args())
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_private_ips: true, ..http.ClientFetchConfig.default() }) } {
+        let cwd = bskills.utils.real_path(".") catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("Error: the current folder does not exist or cannot be read")
+                return 1
+            },
+        }
+        run(std.os.args(), cwd)
     }
 }

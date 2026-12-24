@@ -1,0 +1,6 @@
+/// Shows and changes the config files: `skills config`.
+namespace bskills.commands
+
+pub fn run_config(mut _ctx: Context, _args: Vec<str>) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    fail not_ported("config")
+}

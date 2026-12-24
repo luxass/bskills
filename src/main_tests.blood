@@ -1,15 +1,49 @@
 namespace bskills
 
+/// Runs `args` in `/project` for a user whose home is `/home/u`.
+priv fn run_here(args: Vec<str>) -> u8 needs { bskills.commands.CommandServices } { run(args, "/project") }
+
+priv fn person_env() -> std.sys.EnvMap fails { std.Malformed } { std.sys.EnvMap.from([("HOME", "/home/u")])? }
+
 test "prints the version" {
-    provide { std.sys.Stdio.Capture } {
-        assert run(["--version"]) == 0
+    provide { std.sys.MemFs, std.sys.Env.Fixed(person_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        assert run_here(["--version"]) == 0
         assert std.sys.Stdio.Capture.stdout_text()? == "$VERSION\n"
     }
 }
 
 test "refuses an unknown command" {
-    provide { std.sys.Stdio.Capture } {
-        assert run(["nope"]) == 1
-        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("Unknown command: nope\n")
+    provide { std.sys.MemFs, std.sys.Env.Fixed(person_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        assert run_here(["nope"]) == 1
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("[SKILLS_UNKNOWN_COMMAND] Unknown command: nope\n")
+    }
+}
+
+test "experimental_install --help routes to top-level help" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(person_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        assert run_here(["experimental_install", "--help"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Usage: skills <command> [options]")
+    }
+}
+
+test "remove and config have their own help" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(person_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        assert run_here(["rm", "-h"]) == 0
+        assert run_here(["config", "set", "--help"]) == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("Usage: skills remove [skills...] [options]")
+        assert out.contains("Usage: skills config")
+    }
+}
+
+test "shows the banner to a person but not to an agent" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(person_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        assert run_here([]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("The open agent skills ecosystem")
+    }
+    let vars = std.sys.EnvMap.from([("HOME", "/home/u"), ("CLAUDECODE", "1")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(vars), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        assert run_here([]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
     }
 }

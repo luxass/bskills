@@ -1,0 +1,6 @@
+/// Lists the installed skills: `skills list`.
+namespace bskills.commands
+
+pub fn run_list(mut _ctx: Context, _args: Vec<str>) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    fail not_ported("list")
+}

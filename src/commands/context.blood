@@ -1,0 +1,82 @@
+/// What every command gets, and the services it may use.
+///
+/// A command is one function, `run_<name>(mut ctx: Context, args: Vec<str>) -> u8`, in a file named
+/// after the upstream file. `src/main.blood` already calls each one, so porting a command means
+/// replacing the body of its function and nothing else.
+namespace bskills.commands
+
+/// The services a command may use. It is the same for all, so that a command that starts to need
+/// one more does not change the dispatch.
+pub bundle CommandServices = {
+    std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Tty,
+    http.Client, std.tasks.Tasks,
+}
+
+/// The state of one run. Commands change `console` (`quiet`, `json`, `rail_warnings`) and pass
+/// parts on; they do not make their own.
+pub struct Context {
+    pub console: bskills.ui.Console,
+    pub host: bskills.agents.Host,
+    /// The merged settings. Defaults until the command calls `Context.load_config`.
+    pub config: bskills.config.SkillsConfig = bskills.config.SkillsConfig { },
+    /// What the config and the flags decide for telemetry, audits, git and well-known sites.
+    /// Also set by `Context.load_config`.
+    pub policy: bskills.config.RuntimePolicy = bskills.config.RuntimePolicy { },
+    /// The folders this run cloned.
+    pub clones: bskills.sources.CloneRoots,
+    /// The AI agent that runs this process, or `.None` for a person.
+    pub running_agent: Option<str> = .None,
+    /// The version of this program.
+    pub version: str,
+    // TODO(merge): port/net-sources adds `telemetry: bskills.utils.Telemetry` and
+    // `github: bskills.sources.GitHubApi` (upstream's `withGitHubRepoInfoCache`) here.
+}
+
+/// The context for the command line `args`, run in the folder `cwd`.
+pub fn new_context(args: Vec<str>, cwd: str, version: str) -> Context
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { bskills.core.Diag } {
+    Context {
+        console: bskills.ui.new_console(args),
+        host: bskills.agents.Host.from_env(cwd)?,
+        clones: bskills.sources.CloneRoots.new(),
+        running_agent: bskills.agents.detect_running_agent(),
+        version: version.clone(),
+    }
+}
+
+/// Loads the config files and the environment, prints their warnings, and sets `config` and
+/// `policy`. Honors `--no-config` and `--no-telemetry` in `args`. `audit` is what `--audit` or
+/// `--bypass-audit` asks for, if given. Upstream's `loadCliConfig`.
+///
+/// Each command calls this itself, because some report wrong options first.
+pub fn Context.load_config(mut ctx: Context, args: Vec<str>, audit: Option<bool> = .None)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { bskills.core.Diag, std.sys.IoError } {
+    let loaded = bskills.config.load_config_layers(bskills.config.LoadConfigOptions {
+        cwd: ctx.host.cwd.clone(),
+        agent_ids: bskills.agents.get_agent_ids(),
+        disable_files: args.contains("--no-config"),
+    })?
+    for warning in loaded.warnings { ctx.console.warn(warning) }
+    ctx.policy = bskills.config.runtime_policy(loaded.config, args.contains("--no-telemetry"), audit)
+    ctx.config = loaded.config.clone()
+    // TODO(merge): apply `ctx.policy.telemetry` to `ctx.telemetry` (upstream's `setTelemetryEnabled`).
+}
+
+/// Prints the logo, unless an AI agent runs this process.
+pub fn Context.print_logo(ctx: Context) needs { std.sys.Stdio } {
+    if ctx.running_agent is .None { bskills.commands.print_logo(ctx.console) }
+}
+
+/// Prints `d` as the error that ends a command.
+pub fn print_error(console: bskills.ui.Console, d: bskills.core.Diag) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Error: ${console.palette.format_diag(d)}")
+}
+
+/// The error of a command that has no port yet.
+priv fn not_ported(command: str) -> bskills.core.Diag {
+    bskills.core.Diag {
+        code: "BSKILLS_NOT_PORTED",
+        why: "`skills ${command}` is not available in this build yet",
+        fix: "Use the npm version: npx skills ${command}",
+    }
+}
