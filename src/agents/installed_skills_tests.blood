@@ -1,0 +1,124 @@
+namespace bskills.agents
+
+priv fn list_project(detected: Vec<str>) -> InstalledSkills needs { std.sys.Env, std.sys.Fs } {
+    list_installed_skills(test_host(), detected, ListOptions { global: .Some(false) })
+}
+
+/// Reads `name|agent,agent` for each skill, sorted.
+priv fn summary(found: InstalledSkills) -> Vec<str> {
+    let lines: Vec<str> = []
+    for skill in found.skills { lines.push("${skill.name}|${std.text.join(skill.agents, ",")}") }
+    lines.sort()
+    lines
+}
+
+test "should handle invalid SKILL.md gracefully" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        put("/tmp/project/.agents/skills/valid/SKILL.md", skill_md("valid"))?
+        put("/tmp/project/.agents/skills/invalid/SKILL.md", "# Invalid\nNo frontmatter")?
+        put("/tmp/project/.agents/skills/blank/SKILL.md", "---\nname: \"\\e[0m\"\ndescription: 1\n---\n")?
+        let found = list_project([])
+        assert summary(found) == ["valid|"]
+        assert found.warnings.len() == 2 && found.warnings[0].code == "SKILLS_SKILL_SKIPPED"
+        assert found.directories.contains(SkillDirectory { path: "/tmp/project/.agents/skills/invalid" })
+    }
+}
+
+test "respects agent filters for undetected agent directories" {
+    for global in [false, true] {
+        provide { std.sys.MemFs, std.sys.Env.Test } {
+            for id in ["claude-code", "trae", "codex"] {
+                let spec = spec_of(id)?
+                let own = if global { spec.global_dir(test_host()) ?? "" } else { "/tmp/project/${spec.skills_dir}" }
+                put("$own/$id-filter-test/SKILL.md", skill_md("$id-filter-test"))?
+            }
+            let list = ListOptions { global: .Some(global), agent_filter: .Some(["claude-code"]) }
+            assert summary(list_installed_skills(test_host(), [], list)) == ["claude-code-filter-test|claude-code"]
+            list.agent_filter = .Some(["antigravity"])
+            let shared = list_installed_skills(test_host(), [], list)
+            assert shared.skills.map({ skill => skill.name.clone() }) == (if global { [] } else { ["codex-filter-test"] })
+            list.agent_filter = .None
+            let all = list_installed_skills(test_host(), [], list).skills.map({ skill => skill.name.clone() })
+            all.sort()
+            assert all == ["claude-code-filter-test", "codex-filter-test", "trae-filter-test"]
+        }
+    }
+}
+
+test "should only attribute skills to installed agents (issue #225)" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        put("/tmp/project/.agents/skills/test-skill/SKILL.md", skill_md("test-skill"))?
+        assert summary(list_project(["amp"])) == ["test-skill|amp"]
+    }
+}
+
+test "should find skill when the skill directory is a symlink" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        put("/tmp/project/shared/linked/SKILL.md", skill_md("linked"))?
+        std.sys.Fs.make_dir_all("/tmp/project/.agents/skills")?
+        std.sys.Fs.symlink("/tmp/project/shared/linked", "/tmp/project/.agents/skills/linked")?
+        assert summary(list_project([])) == ["linked|"]
+    }
+}
+
+// An invalid skill warns each time it is read, so one warning means one read.
+test "does not repeatedly parse the same real SKILL.md reached through multiple agent links" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        put("/tmp/project/.agents/skills/good/SKILL.md", skill_md("good"))?
+        put("/tmp/project/.agents/skills/bad/SKILL.md", "bad")?
+        for dir in [".claude", ".windsurf"] {
+            std.sys.Fs.make_dir_all("/tmp/project/$dir/skills")?
+            for name in ["good", "bad"] { std.sys.Fs.symlink("../../.agents/skills/$name", "/tmp/project/$dir/skills/$name")? }
+        }
+        let found = list_project(["claude-code", "windsurf"])
+        assert summary(found) == ["good|claude-code,windsurf"] && found.warnings.len() == 1
+    }
+}
+
+test "deduplicates scans when agent skill directories link to the same physical directory" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        put("/tmp/project/.agents/skills/good/SKILL.md", skill_md("good"))?
+        put("/tmp/project/.agents/skills/bad/SKILL.md", "bad")?
+        for dir in [".claude", ".windsurf"] {
+            std.sys.Fs.make_dir_all("/tmp/project/$dir")?
+            std.sys.Fs.symlink("/tmp/project/.agents/skills", "/tmp/project/$dir/skills")?
+        }
+        let found = list_project(["claude-code", "windsurf"])
+        assert summary(found) == ["good|claude-code,windsurf"] && found.warnings.len() == 1
+        let details = list_installed_skills(test_host(), ["claude-code"], ListOptions { global: .Some(false), include_details: true })
+        assert details.skills[0].targets.contains(SkillTarget {
+            agent: "claude-code",
+            path: "/tmp/project/.claude/skills/good",
+            mode: .Symlink,
+            canonical_path: .Some("/tmp/project/.agents/skills/good"),
+        })
+    }
+}
+
+test "indexes copied agent directories once and ignores non-skill entries without warnings" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        for name in ["canonical-only-a", "canonical-only-b", "case-check"] {
+            put("/tmp/project/.agents/skills/$name/SKILL.md", skill_md(name))?
+        }
+        let claude = "/tmp/project/.claude/skills"
+        put("$claude/custom-dir-name/SKILL.md", skill_md("canonical-only-a"))?
+        put("$claude/Case-Check/SKILL.md", skill_md("unrelated"))?
+        std.sys.Fs.make_dir_all("$claude/empty-category")?
+        std.sys.Fs.symlink("/tmp/missing", "$claude/broken-link")?
+        let found = list_project(["claude-code"])
+        assert found.warnings.len() == 0
+        assert summary(found) == ["canonical-only-a|claude-code", "canonical-only-b|", "case-check|", "unrelated|claude-code"]
+    }
+}
+
+test "details hold the metadata and copies, and both scopes are listed by default" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        put("/tmp/project/.claude/skills/one/SKILL.md", "---\nname: one\ndescription: d\nmetadata:\n  author: me\n---\n")?
+        put("/tmp/home/.claude/skills/one/SKILL.md", skill_md("one"))?
+        let found = list_installed_skills(test_host(), ["claude-code"], ListOptions { include_details: true })
+        assert found.skills.len() == 2 && !found.skills[0].global && found.skills[1].global
+        assert found.skills[0].metadata is .Some(_) && found.skills[1].metadata is .None
+        assert found.skills[0].targets
+            == [SkillTarget { agent: "claude-code", path: "/tmp/project/.claude/skills/one", mode: .Copy }]
+    }
+}
