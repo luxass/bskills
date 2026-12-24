@@ -1,0 +1,91 @@
+namespace bskills.skills
+
+priv fn write_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn text_file(path: str, content: str) -> HashedFile {
+    HashedFile { path: path.clone(), content: std.bytes.of_str(content) }
+}
+
+test "sorts paths by UTF-8 bytes, not locale" {
+    let expected = hash_skill_files([text_file("b.md", "1"), text_file("B.md", "2"), text_file("ä.md", "3")])
+    assert hash_skill_files([text_file("B.md", "2"), text_file("b.md", "1"), text_file("ä.md", "3")]) == expected
+    assert hash_skill_files([text_file("ä.md", "3"), text_file("B.md", "2"), text_file("b.md", "1")]) == expected
+}
+
+test "a Windows path hashes like a POSIX path" {
+    assert hash_skill_files([text_file("docs\\a.md", "1")]) == hash_skill_files([text_file("docs/a.md", "1")])
+}
+
+test "hashes symlinked files by their content" {
+    provide { std.sys.MemFs } {
+        write_text("/linked/SKILL.md", "a\n")?
+        write_text("/linked/b-source.md", "b\n")?
+        std.sys.Fs.make_dir_all("/linked/docs")?
+        std.sys.Fs.symlink("../b-source.md", "/linked/docs/b.md")?
+        write_text("/plain/SKILL.md", "a\n")?
+        write_text("/plain/b-source.md", "b\n")?
+        write_text("/plain/docs/b.md", "b\n")?
+        let clones = bskills.sources.CloneRoots.new()
+        assert compute_skill_folder_hash("/linked", clones)? == compute_skill_folder_hash("/plain", clones)?
+    }
+}
+
+// The hashes come from upstream's computeSkillFolderHash and computeSkillFileHash, run on Node.js
+// over the same tree on disk.
+test "the hash of a folder is byte-identical to upstream's" {
+    provide { std.sys.MemFs } {
+        let skill = "/repo/skills/demo"
+        write_text("${skill}/SKILL.md", "---\r\nname: demo\r\n---\r\nBody\r\r\n")?
+        write_text("${skill}/docs/ä.md", "umlaut\n")?
+        write_text("${skill}/docs/Z.md", "Z")?
+        write_text("${skill}/docs/a.md", "")?
+        write_text("${skill}/docs.md", "x\r")?
+        std.sys.Fs.make_dir_all("${skill}/docs/deep")?
+        std.sys.Fs.write("${skill}/docs/deep/bin", [0, 13, 10, 255, 1])?
+        std.sys.Fs.write("${skill}/latin.txt", [0xe9, 13, 10, 0xff])?
+        write_text("${skill}/metadata.json", "{}")?
+        write_text("${skill}/__pycache__/x", "x")?
+        write_text("${skill}/docs/.git/config", "x")?
+        write_text("${skill}/__pypackages__", "a file")?
+        write_text("${skill}/\u{10000}.md", "4")?
+        write_text("${skill}/\u{ffee}.md", "3")?
+        write_text("/repo/shared/more/s.md", "shared\n")?
+        write_text("/outside/o.md", "no")?
+        write_text("/repo/.git/HEAD", "no")?
+        for (target, link) in [
+            ("../../shared", "linked"),
+            ("docs", "inner"),
+            (".", "loop"),
+            ("missing", "broken"),
+            ("../../../outside", "escape"),
+            ("../../.git/HEAD", "head"),
+            ("SKILL.md", "alias.md"),
+        ] {
+            std.sys.Fs.symlink(target, "${skill}/${link}")?
+        }
+
+        let clones = bskills.sources.CloneRoots.new()
+        assert compute_skill_folder_hash(skill, clones)? == "ad4af41672c7f60da3d8bbfc49e4030dbaebb853e8ee716b6cdd22ace32babdf"
+        assert compute_skill_file_hash(skill, "SKILL.md")? == "27288e15603aeb1c94da71ad7bd924278753ca30d2a007e3eee634faf57a9b01"
+        clones.mark("/repo")
+        assert compute_skill_folder_hash(skill, clones)? == "ee0329fcc734843efeabfec335f8782d165c876544dc8531e123ff1fd7d75c8b"
+    }
+}
+
+test "leaves out metadata files anywhere and tool folders only as folders" {
+    assert is_excluded_path("a/metadata.json")
+    assert is_excluded_path(".git/config")
+    assert is_excluded_path("a\\__pycache__\\b.pyc")
+    assert !is_excluded_path("a/__pycache__")
+    assert !is_excluded_path("docs/a.md")
+}
+
+test "a link may not leave its root or enter a .git folder" {
+    assert is_allowed_link_target("/root", "/root")
+    assert is_allowed_link_target("/root", "/root/a/b")
+    assert !is_allowed_link_target("/root", "/rootless/a")
+    assert !is_allowed_link_target("/root", "/root/a/.GIT/config")
+}
