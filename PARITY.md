@@ -32,17 +32,17 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `src/commands/update/relocation.test.ts` | 2 | 0 | pending |  |
 | `src/commands/update/source.test.ts` | 12 | 0 | pending |  |
 | `src/commands/use.test.ts` | 9 | 0 | pending |  |
-| `src/config/config.test.ts` | 22 | 0 | pending |  |
-| `src/lock/global.test.ts` | 9 | 0 | pending |  |
+| `src/config/config.test.ts` | 22 | 22 | ported |  |
+| `src/lock/global.test.ts` | 9 | 9 | ported |  |
 | `src/security/audit.test.ts` | 8 | 8 | ported |  |
-| `src/security/commit-policy.test.ts` | 4 | 0 | pending |  |
+| `src/security/commit-policy.test.ts` | 4 | 4 | ported |  |
 | `src/skills/frontmatter.test.ts` | 11 | 11 | ported | time limits became large inputs without a clock |
 | `src/sources/git.test.ts` | 63 | 0 | pending |  |
 | `src/sources/parser.test.ts` | 7 | 0 | pending |  |
 | `src/ui/color.test.ts` | 5 | 0 | pending |  |
 | `src/ui/prompts.test.ts` | 3 | 0 | pending |  |
 | `src/ui/search-multiselect.test.ts` | 11 | 0 | pending |  |
-| `src/utils/gitignore.test.ts` | 9 | 0 | pending |  |
+| `src/utils/gitignore.test.ts` | 9 | 9 | ported | the time limit became large inputs without a clock |
 | `src/utils/test-utils.test.ts` | 7 | 0 | n/a | tests upstream's vitest helpers |
 | `tests/agent-profile-paths.test.ts` | 2 | 0 | pending |  |
 | `tests/antigravity-global-install.test.ts` | 14 | 0 | pending |  |
@@ -70,7 +70,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `tests/installer-symlink.test.ts` | 12 | 0 | pending |  |
 | `tests/license-checker-execution.test.ts` | 2 | 0 | n/a | npm licence tooling |
 | `tests/list-installed.test.ts` | 7 | 0 | pending |  |
-| `tests/local-lock.test.ts` | 11 | 0 | pending |  |
+| `tests/local-lock.test.ts` | 11 | 7 | partial | the installer, separate process and two folder hash cases remain |
 | `tests/lock-commit-pin.test.ts` | 11 | 0 | pending |  |
 | `tests/networking-perf.test.ts` | 4 | 0 | pending |  |
 | `tests/parallel-source-fetch.test.ts` | 6 | 0 | pending |  |
@@ -82,7 +82,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `tests/rename.test.ts` | 3 | 0 | pending |  |
 | `tests/sanitize-terminal.test.ts` | 9 | 8 | partial | the archive path diagnostic belongs to the download source |
 | `tests/skill-discovery.test.ts` | 10 | 0 | pending |  |
-| `tests/skill-hash.test.ts` | 4 | 2 | partial | the two lock v2 cases belong to `lock` |
+| `tests/skill-hash.test.ts` | 4 | 4 | ported |  |
 | `tests/skill-matching.test.ts` | 4 | 0 | pending |  |
 | `tests/skills-field.test.ts` | 3 | 0 | pending |  |
 | `tests/source-parser.test.ts` | 16 | 0 | pending |  |

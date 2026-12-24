@@ -1,0 +1,92 @@
+/// The diagnostics of config files.
+namespace bskills.config
+
+priv fn invalid_yaml(path: str, detail: str, position: str = "") -> bskills.core.Diag {
+    bskills.core.Diag {
+        code: "SKILLS_CONFIG_PARSE_ERROR",
+        why: "Invalid YAML in ${path}${position}: ${detail}",
+        fix: "Fix the YAML syntax error or run `skills config validate` to inspect the file.",
+    }
+}
+
+priv fn unknown_key(path: str, key: str, valid: Vec<str>) -> bskills.core.Diag {
+    bskills.core.Diag {
+        code: "SKILLS_CONFIG_UNKNOWN_KEY",
+        why: "Unknown config key \"${key}\" in ${path} (ignored)",
+        fix: bskills.utils.did_you_mean([key.clone()], valid),
+    }
+}
+
+priv fn local_key_ignored(path: str, key: str) -> bskills.core.Diag {
+    bskills.core.Diag {
+        code: "SKILLS_CONFIG_LOCAL_KEY_IGNORED",
+        why: "Config key \"${key}\" in ${path} is global-only and was ignored",
+        fix: "Set it in your global config instead: skills config set -g ${key} <value>",
+    }
+}
+
+priv fn invalid_value(path: str, key: str, expected: str) -> bskills.core.Diag {
+    bskills.core.diag("SKILLS_CONFIG_INVALID_VALUE", "Invalid value for \"${key}\" in ${path}: expected ${expected} (ignored)")
+}
+
+priv fn invalid_config_agents(path: str, key: str, invalid: Vec<str>, valid: Vec<str>) -> bskills.core.Diag {
+    bskills.core.Diag {
+        code: "SKILLS_CONFIG_INVALID_AGENTS",
+        why: "Unknown agent(s) in \"${key}\" (${path}): ${std.text.join(invalid, ", ")} (ignored)",
+        fix: "${hint_line(invalid, valid)}Valid agents: ${std.text.join(valid, ", ")}",
+    }
+}
+
+priv fn invalid_agents(invalid: Vec<str>, valid: Vec<str>) -> bskills.core.Diag {
+    bskills.core.Diag {
+        code: "SKILLS_INVALID_AGENTS",
+        why: "Invalid agents: ${std.text.join(invalid, ", ")}",
+        fix: "${hint_line(invalid, valid)}Valid agents: ${std.text.join(valid, ", ")}",
+    }
+}
+
+priv fn hint_line(wrong: Vec<str>, valid: Vec<str>) -> str {
+    let hint = bskills.utils.did_you_mean(wrong, valid)
+    if hint == "" { "" } else { "${hint}\n" }
+}
+
+priv fn duplicate_file(path: str, ignored: str) -> bskills.core.Diag {
+    bskills.core.Diag {
+        code: "SKILLS_CONFIG_DUPLICATE_FILE",
+        why: "Found both ${path} and ${ignored}; using ${path}",
+        fix: "Remove ${ignored} so only one config file exists in that directory.",
+    }
+}
+
+priv fn key_is_global_only(key: str) -> bskills.core.Diag {
+    bskills.core.Diag {
+        code: "SKILLS_CONFIG_KEY_GLOBAL_ONLY",
+        why: "\"${key}\" can only be set in global config",
+        fix: "Run with --global (-g): skills config set -g ${key} <value>",
+    }
+}
+
+priv fn unknown_set_key(key: str) -> bskills.core.Diag {
+    let valid = config_key_paths()
+    bskills.core.Diag {
+        code: "SKILLS_CONFIG_UNKNOWN_SET_KEY",
+        why: "Unknown config key: ${key}",
+        fix: "${hint_line([key.clone()], valid)}Valid keys: ${std.text.join(valid, ", ")}",
+    }
+}
+
+priv fn config_file_exists(path: str) -> bskills.core.Diag {
+    bskills.core.Diag {
+        code: "SKILLS_CONFIG_FILE_EXISTS",
+        why: "Config file already exists: ${path}",
+        fix: "Edit it with `skills config edit` or pass `--force` to overwrite.",
+    }
+}
+
+priv fn config_lock_busy(mutex: str) -> bskills.core.Diag {
+    bskills.core.diag("SKILLS_CONFIG_LOCK_BUSY", "Timed out waiting for ${mutex}: another skills process is updating the config file. If none is running, delete the file, then retry.")
+}
+
+priv fn invalid_option(option: str, expected: str) -> bskills.core.Diag {
+    bskills.core.diag("SKILLS_INVALID_OPTION_VALUE", "${option} must be ${expected}")
+}

@@ -1,0 +1,64 @@
+namespace bskills.security
+
+priv const SHA: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+/// 2026-12-20T00:00:00Z, less one minute.
+priv const CUTOFF: i64 = 1_797_724_740_000
+
+priv struct Checked { result: str, warnings: Vec<bskills.core.Diag>, asked: bool }
+
+/// Checks a commit made at `time` at the moment one minute after `CUTOFF`. The result is the SHA
+/// that passed, or the failure's code and text.
+priv fn check(policy: bskills.config.GitConfig, time: Option<i64>, answer: Option<CommitVerification>, on_github: bool = true) -> Checked needs { std.sys.Clock } {
+    let warnings: Vec<bskills.core.Diag> = []
+    let asked = false
+    let head: Option<CommitHead> = if time is .Some(at) { .Some(CommitHead { sha: SHA, time_ms: at }) } else { .None }
+    let result = check_commit_policy(head, policy, on_github, mut warnings) { sha =>
+        asked = sha == SHA
+        answer.clone()
+    } catch { bskills.core.Diag { code, why, .. } => "${code}: ${why}" }
+    Checked { result, warnings, asked }
+}
+
+priv fn one_minute() -> bskills.config.GitConfig { bskills.config.GitConfig { minimum_age: .Some(1) } }
+
+priv fn verified_at(time: i64) -> Option<CommitVerification> { .Some(CommitVerification { verified: true, time_ms: .Some(time) }) }
+
+test "checks both clocks against the inclusive cutoff for the exact checkout" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.millis(CUTOFF + 60_000))
+        let passed = check(one_minute(), .Some(CUTOFF), verified_at(CUTOFF))
+        assert passed.asked && passed.result == SHA
+        assert check(one_minute(), .Some(CUTOFF), verified_at(CUTOFF + 1000)).result.contains("2026-12-20T00:00:01.000Z")
+        assert check(one_minute(), .Some(CUTOFF + 1000), verified_at(CUTOFF)).result.contains("2026-12-20T00:00:01.000Z")
+    }
+}
+
+test "requires a signature even without an age when requested" {
+    provide { std.sys.Clock.Test } {
+        assert commit_policy(bskills.config.GitConfig { minimum_age: .Some(0) }) is .None
+        let policy = bskills.config.GitConfig { verified_only: .Some(true) }
+        assert check(policy, .Some(CUTOFF), .Some(CommitVerification { verified: false })).result == "SKILLS_COMMIT_UNVERIFIED: GitHub has not verified the signature on aaaaaaaaaaaa."
+        assert check(policy, .Some(CUTOFF), .Some(CommitVerification { verified: true })).result == SHA
+    }
+}
+
+test "never falls back to the committer date when verification is required" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.millis(CUTOFF + 60_000))
+        assert check(one_minute(), .Some(CUTOFF), .Some(CommitVerification { verified: false })).result.contains("git.minimumAge enables git.verifiedOnly")
+        assert check(one_minute(), .Some(CUTOFF), .Some(CommitVerification { verified: true })).result.contains("verification data")
+        // No answer: offline, or an answer for another commit.
+        assert check(one_minute(), .Some(CUTOFF), .None).result.contains("verification data")
+        assert check(one_minute(), .None, verified_at(CUTOFF)).result.contains("Could not read")
+        assert check(one_minute(), .Some(CUTOFF), verified_at(CUTOFF), false).result.contains("SKILLS_VERIFICATION_UNSUPPORTED")
+    }
+}
+
+test "only uses the committer clock with an explicit opt-out and warns" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.millis(CUTOFF + 60_000))
+        let checked = check(bskills.config.GitConfig { minimum_age: .Some(1), verified_only: .Some(false) }, .Some(CUTOFF), .None)
+        assert checked.result == SHA && !checked.asked
+        assert checked.warnings.len() == 1 && checked.warnings[0].code == "SKILLS_UNVERIFIED_COMMIT_AGE"
+    }
+}

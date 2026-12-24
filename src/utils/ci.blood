@@ -1,0 +1,21 @@
+/// Whether this process runs on a build server.
+namespace bskills.utils
+
+priv const CI_ENV_VARS: [str; 8] = [
+    "CI",
+    "GITHUB_ACTIONS",
+    "GITLAB_CI",
+    "CIRCLECI",
+    "TRAVIS",
+    "BUILDKITE",
+    "JENKINS_URL",
+    "TEAMCITY_VERSION",
+]
+
+/// Whether a variable that build servers set has any text, `0` included.
+pub fn is_ci() -> bool needs { std.sys.Env } {
+    for name in CI_ENV_VARS {
+        if (std.sys.Env.var(name) ?? "") != "" { return true }
+    }
+    false
+}

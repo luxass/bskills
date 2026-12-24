@@ -1,0 +1,62 @@
+/// The version 1 folder hash, kept to check a version 1 lock before it is migrated.
+namespace bskills.lock
+
+/// SHA-256 over each file's path and content, with paths in the order of JavaScript's
+/// `localeCompare`. Answers `.None` when a path is not ASCII: Blood has no locale tables, and a
+/// guessed order could give a wrong hash. Callers then treat the entry as unverified.
+pub fn legacy_folder_hash(skill_dir: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let paths: Vec<str> = []
+    collect_legacy_files(skill_dir, "", mut paths)?
+    if paths.any({ path => !is_printable_ascii(path) }) { return .None }
+    paths.sort_by { a, b => compare_ascii_locale(a, b) }
+    let hash = std.crypto.Sha256.new()
+    for path in paths {
+        hash.update(path)
+        hash.update(std.sys.Fs.read(std.path.join(skill_dir, path))?.view_of())
+    }
+    .Some(std.text.to_hex(hash.finish().to_vec()))
+}
+
+priv fn collect_legacy_files(dir: str, prefix: str, mut paths: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(dir)? {
+        match entry.kind {
+            .Dir => if entry.name != ".git" && entry.name != "node_modules" {
+                collect_legacy_files(std.path.join(dir, entry.name), "${prefix}${entry.name}/", mut paths)?
+            },
+            .File => paths.push("${prefix}${entry.name}"),
+            .Symlink | .Other => (),
+        }
+    }
+}
+
+priv fn is_printable_ascii(text: str) -> bool {
+    for i in 0..text.len {
+        if text.byte(i) < 0x20 || text.byte(i) > 0x7e { return false }
+    }
+    true
+}
+
+/// The printable ASCII characters in the order of the Unicode root collation, letters aside.
+priv const COLLATION_ORDER: str = " _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$0123456789"
+
+/// Compares printable ASCII as `localeCompare` does in English: letters without regard to case
+/// first; when all are equal, the first difference in case decides, lower before upper.
+priv fn compare_ascii_locale(a: str, b: str) -> std.Ordering {
+    let shared = if a.len < b.len { a.len } else { b.len }
+    for i in 0..shared {
+        let order = collation_weight(a.byte(i)).cmp(collation_weight(b.byte(i)))
+        if !(order is .Equal) { return order }
+    }
+    if a.len != b.len { return a.len.cmp(b.len) }
+    // Lower case letters have the larger byte.
+    b.cmp(a)
+}
+
+priv fn collation_weight(c: u8) -> u64 {
+    if c >= 'a' && c <= 'z' { return 100 + (c - 'a').to_u64() }
+    if c >= 'A' && c <= 'Z' { return 100 + (c - 'A').to_u64() }
+    for i in 0..COLLATION_ORDER.len {
+        if COLLATION_ORDER.byte(i) == c { return i }
+    }
+    0
+}
