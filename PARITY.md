@@ -48,11 +48,11 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `tests/antigravity-global-install.test.ts` | 14 | 1 | partial | the other cases run the `add` command |
 | `tests/api.test.ts` | 34 | 0 | pending |  |
 | `tests/blob-fallback-output.test.ts` | 5 | 0 | pending |  |
-| `tests/blob-fallback-reason.test.ts` | 1 | 0 | pending |  |
-| `tests/blob-fetch-tree-auth.test.ts` | 16 | 0 | pending |  |
+| `tests/blob-fallback-reason.test.ts` | 1 | 1 | ported |  |
+| `tests/blob-fetch-tree-auth.test.ts` | 16 | 16 | ported | the two private-repository 404 cases have the same title and share one test |
 | `tests/blob-project-lock-hash.test.ts` | 1 | 0 | pending | needs the add and update commands |
-| `tests/blob-root-skill.test.ts` | 2 | 0 | pending |  |
-| `tests/blob-snapshot-consistency.test.ts` | 5 | 0 | pending |  |
+| `tests/blob-root-skill.test.ts` | 2 | 2 | ported |  |
+| `tests/blob-snapshot-consistency.test.ts` | 5 | 0 | pending | every case runs the `add` or `update` command; `blob_tests.blood` covers stale and missing snapshots and metadata |
 | `tests/clone-submodules.test.ts` | 15 | 0 | pending | every case runs the `add` command |
 | `tests/concurrency.test.ts` | 5 | 5 | ported |  |
 | `tests/direct-download-add.test.ts` | 13 | 0 | pending |  |
@@ -64,7 +64,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `tests/git-caller-env.test.ts` | 9 | 9 | ported |  |
 | `tests/git-transport-allowlist.test.ts` | 7 | 7 | ported |  |
 | `tests/github-rename.test.ts` | 1 | 0 | pending |  |
-| `tests/github-repo-info.test.ts` | 2 | 0 | pending | needs the GitHub API of `blob.ts` |
+| `tests/github-repo-info.test.ts` | 2 | 2 | ported |  |
 | `tests/global-agent-skip.test.ts` | 8 | 1 | partial | the other cases need the `add` command |
 | `tests/install-from-lock.test.ts` | 23 | 0 | pending |  |
 | `tests/installer-symlink.test.ts` | 12 | 11 | partial | the well-known copy case is ported except its hash check, which needs the `add` command |
@@ -81,7 +81,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `tests/rename-telemetry.test.ts` | 9 | 0 | pending |  |
 | `tests/rename.test.ts` | 3 | 0 | pending |  |
 | `tests/sanitize-terminal.test.ts` | 9 | 8 | partial | the archive path diagnostic belongs to the download source |
-| `tests/skill-discovery.test.ts` | 10 | 0 | pending |  |
+| `tests/skill-discovery.test.ts` | 10 | 0 | pending | the Git tree parts are in `tree_skills_tests.blood`; the rest needs discovery |
 | `tests/skill-hash.test.ts` | 4 | 4 | ported |  |
 | `tests/skill-matching.test.ts` | 4 | 0 | pending |  |
 | `tests/skills-field.test.ts` | 3 | 0 | pending |  |
