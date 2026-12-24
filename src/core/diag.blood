@@ -1,0 +1,21 @@
+/// The one error type that user-facing failures use.
+namespace bskills.core
+
+/// A user-facing error or warning. `code` is upstream's permanent `SKILLS_*` code, `why` the
+/// message, and `fix` an optional second line (empty when there is none).
+@derive(Eq, Show)
+pub struct Diag {
+    pub code: str,
+    pub why: str,
+    pub fix: str = "",
+}
+
+/// A diagnostic without a fix.
+pub fn diag(code: str, why: str) -> Diag {
+    Diag { code: code.clone(), why: why.clone() }
+}
+
+/// The text to print for `d`: the message, then the fix on its own line.
+pub fn Diag.format(d: Diag) -> str {
+    if d.fix == "" { d.why.clone() } else { "${d.why}\n${d.fix}" }
+}

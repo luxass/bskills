@@ -1,0 +1,103 @@
+# Parity with upstream v1.12.2
+
+Cases are counted by `it(` and `test(` calls, so a table-driven case counts once.
+States: `pending`, `partial`, `ported`, `n/a`.
+
+| Upstream test file | Cases | Ported | State | Notes |
+| --- | ---: | ---: | --- | --- |
+| `cli-preview/preview.test.ts` | 4 | 0 | n/a | preview image tooling |
+| `e2e/api.e2e.ts` | 9 | 0 | pending |  |
+| `e2e/blob.e2e.ts` | 2 | 0 | pending |  |
+| `e2e/github.e2e.ts` | 7 | 0 | pending |  |
+| `e2e/notion.e2e.ts` | 7 | 0 | pending |  |
+| `e2e/npm.e2e.ts` | 3 | 0 | pending |  |
+| `e2e/package.e2e.ts` | 8 | 0 | n/a | npm tarball |
+| `e2e/rename.e2e.ts` | 6 | 0 | pending |  |
+| `e2e/well-known.e2e.ts` | 3 | 0 | pending |  |
+| `src/agents/definitions.test.ts` | 14 | 0 | pending |  |
+| `src/agents/detect.test.ts` | 4 | 0 | pending |  |
+| `src/api/search.test.ts` | 3 | 0 | pending |  |
+| `src/cli.test.ts` | 3 | 0 | pending |  |
+| `src/commands/add/add-global-scope.test.ts` | 2 | 0 | pending |  |
+| `src/commands/add/add-prompt.test.ts` | 8 | 0 | pending |  |
+| `src/commands/add/add.test.ts` | 57 | 0 | pending |  |
+| `src/commands/args.test.ts` | 4 | 0 | pending |  |
+| `src/commands/config.test.ts` | 7 | 0 | pending |  |
+| `src/commands/find.test.ts` | 20 | 0 | pending |  |
+| `src/commands/init.test.ts` | 5 | 0 | pending |  |
+| `src/commands/list.test.ts` | 7 | 0 | pending |  |
+| `src/commands/migrate.test.ts` | 7 | 0 | pending |  |
+| `src/commands/notion-test.test.ts` | 11 | 0 | pending |  |
+| `src/commands/remove.test.ts` | 20 | 0 | pending |  |
+| `src/commands/update/relocation.test.ts` | 2 | 0 | pending |  |
+| `src/commands/update/source.test.ts` | 12 | 0 | pending |  |
+| `src/commands/use.test.ts` | 9 | 0 | pending |  |
+| `src/config/config.test.ts` | 22 | 0 | pending |  |
+| `src/lock/global.test.ts` | 9 | 0 | pending |  |
+| `src/security/audit.test.ts` | 8 | 0 | pending |  |
+| `src/security/commit-policy.test.ts` | 4 | 0 | pending |  |
+| `src/skills/frontmatter.test.ts` | 11 | 0 | pending |  |
+| `src/sources/git.test.ts` | 63 | 0 | pending |  |
+| `src/sources/parser.test.ts` | 7 | 0 | pending |  |
+| `src/ui/color.test.ts` | 5 | 0 | pending |  |
+| `src/ui/prompts.test.ts` | 3 | 0 | pending |  |
+| `src/ui/search-multiselect.test.ts` | 11 | 0 | pending |  |
+| `src/utils/gitignore.test.ts` | 9 | 0 | pending |  |
+| `src/utils/test-utils.test.ts` | 7 | 0 | n/a | tests upstream's vitest helpers |
+| `tests/agent-profile-paths.test.ts` | 2 | 0 | pending |  |
+| `tests/antigravity-global-install.test.ts` | 14 | 0 | pending |  |
+| `tests/api.test.ts` | 34 | 0 | pending |  |
+| `tests/blob-fallback-output.test.ts` | 5 | 0 | pending |  |
+| `tests/blob-fallback-reason.test.ts` | 1 | 0 | pending |  |
+| `tests/blob-fetch-tree-auth.test.ts` | 16 | 0 | pending |  |
+| `tests/blob-project-lock-hash.test.ts` | 1 | 0 | pending |  |
+| `tests/blob-root-skill.test.ts` | 2 | 0 | pending |  |
+| `tests/blob-snapshot-consistency.test.ts` | 5 | 0 | pending |  |
+| `tests/clone-submodules.test.ts` | 15 | 0 | pending |  |
+| `tests/concurrency.test.ts` | 5 | 0 | pending |  |
+| `tests/direct-download-add.test.ts` | 13 | 0 | pending |  |
+| `tests/dist.test.ts` | 1 | 0 | n/a | npm build output |
+| `tests/download-lock.test.ts` | 6 | 0 | pending |  |
+| `tests/download-source.test.ts` | 13 | 0 | pending |  |
+| `tests/eve-agent.test.ts` | 12 | 0 | pending |  |
+| `tests/flagged-audits.test.ts` | 2 | 0 | pending |  |
+| `tests/git-caller-env.test.ts` | 9 | 0 | pending |  |
+| `tests/git-transport-allowlist.test.ts` | 7 | 0 | pending |  |
+| `tests/github-rename.test.ts` | 1 | 0 | pending |  |
+| `tests/github-repo-info.test.ts` | 2 | 0 | pending |  |
+| `tests/global-agent-skip.test.ts` | 8 | 0 | pending |  |
+| `tests/install-from-lock.test.ts` | 23 | 0 | pending |  |
+| `tests/installer-symlink.test.ts` | 12 | 0 | pending |  |
+| `tests/license-checker-execution.test.ts` | 2 | 0 | n/a | npm licence tooling |
+| `tests/list-installed.test.ts` | 7 | 0 | pending |  |
+| `tests/local-lock.test.ts` | 11 | 0 | pending |  |
+| `tests/lock-commit-pin.test.ts` | 11 | 0 | pending |  |
+| `tests/networking-perf.test.ts` | 4 | 0 | pending |  |
+| `tests/parallel-source-fetch.test.ts` | 6 | 0 | pending |  |
+| `tests/plugin-manifest-discovery.test.ts` | 11 | 0 | pending |  |
+| `tests/private-repo-add-security.test.ts` | 5 | 0 | pending |  |
+| `tests/reasonix-agent.test.ts` | 4 | 0 | pending |  |
+| `tests/remove-telemetry-source.test.ts` | 4 | 0 | pending |  |
+| `tests/rename-telemetry.test.ts` | 9 | 0 | pending |  |
+| `tests/rename.test.ts` | 3 | 0 | pending |  |
+| `tests/sanitize-terminal.test.ts` | 9 | 0 | pending |  |
+| `tests/skill-discovery.test.ts` | 10 | 0 | pending |  |
+| `tests/skill-hash.test.ts` | 4 | 0 | pending |  |
+| `tests/skill-matching.test.ts` | 4 | 0 | pending |  |
+| `tests/skills-field.test.ts` | 3 | 0 | pending |  |
+| `tests/source-parser.test.ts` | 16 | 0 | pending |  |
+| `tests/sync-agent-memory.test.ts` | 1 | 0 | pending |  |
+| `tests/sync-confirmation.test.ts` | 1 | 0 | pending |  |
+| `tests/sync-lock-race.test.ts` | 1 | 0 | pending |  |
+| `tests/sync.test.ts` | 37 | 0 | pending |  |
+| `tests/telemetry-endpoints.test.ts` | 3 | 0 | pending |  |
+| `tests/update-discover-new.test.ts` | 12 | 0 | pending |  |
+| `tests/update-global-agent.test.ts` | 7 | 0 | pending |  |
+| `tests/update-lock-only-walk.test.ts` | 13 | 0 | pending |  |
+| `tests/update-notice.test.ts` | 4 | 0 | pending |  |
+| `tests/update-placement.test.ts` | 3 | 0 | pending |  |
+| `tests/update.test.ts` | 36 | 0 | pending |  |
+| `tests/use-security-audits.test.ts` | 7 | 0 | pending |  |
+| `tests/wellknown-eve.test.ts` | 5 | 0 | pending |  |
+| `tests/wellknown-provider.test.ts` | 33 | 0 | pending |  |
+| `tests/wellknown-update.test.ts` | 9 | 0 | pending |  |

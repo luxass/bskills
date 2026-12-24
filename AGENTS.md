@@ -1,0 +1,26 @@
+# bskills
+
+A Blood port of `vercel-labs/skills` v1.12.2 (commit `cf40f6eb937e8ec9212250622e95d59b276f6802`).
+Upstream's lock files, install paths, flags, exit codes and `--json` shapes must match. Wording may
+differ, but keep upstream's `SKILLS_*` codes.
+
+## Layout
+
+One namespace per folder: `src/<area>/` is `namespace bskills.<area>`, and `src/main.blood` is
+`bskills`. Areas mirror upstream: `core`, `skills`, `agents`, `sources`, `security`, `lock`,
+`config`, `ui`, `utils`, `commands`. Tests sit beside the code as `*_tests.blood`.
+
+## Rules
+
+- User-facing failures are `bskills.core.Diag`. Build each in the area that raises it.
+- Reach the machine only through `needs`: `std.sys.Fs`, `Env`, `Clock`, `Process`, `Stdio`,
+  `http.Client`. Tests provide fakes and never touch the network or the real HOME.
+- Mark items `pub` or `priv`. No `unsafe`, no FFI, no new dependency without the owner's approval.
+- Never print tokens, and strip terminal escapes from any text a source controls.
+- Port the test, then the code. Keep upstream's test title so that it can be searched.
+- A test that finds a real difference stays, with the code fixed. Never weaken an assertion about
+  files, locks, exit codes or security to make it pass.
+- Update the file's row in `PARITY.md` with true counts. `ported` means every case that applies.
+  `n/a` cases need a reason.
+
+Before a commit: `blood check`, `blood test` and `blood lint` pass.

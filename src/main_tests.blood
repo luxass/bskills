@@ -1,0 +1,15 @@
+namespace bskills
+
+test "prints the version" {
+    provide { std.sys.Stdio.Capture } {
+        assert run(["--version"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "$VERSION\n"
+    }
+}
+
+test "refuses an unknown command" {
+    provide { std.sys.Stdio.Capture } {
+        assert run(["nope"]) == 1
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("Unknown command: nope\n")
+    }
+}

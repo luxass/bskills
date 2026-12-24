@@ -1,0 +1,29 @@
+/// The `bskills` program: the upstream `skills` CLI, written in Blood.
+namespace bskills
+
+/// The version `--version` prints.
+pub const VERSION: str = "0.1.0"
+
+/// Runs the command line `args` (without the program's name) and returns the exit status.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    if args.len() > 0 && (args[0] == "--version" || args[0] == "-v") {
+        return write_line(VERSION)
+    }
+    let name = if args.len() > 0 { args[0].clone() } else { "" }
+    let unknown = bskills.core.Diag { code: "SKILLS_UNKNOWN_COMMAND", why: "Unknown command: $name", fix: "Run skills --help for usage." }
+    let _ = write_line(unknown.format())
+    1
+}
+
+/// Prints `line`; the status is 1 when standard output is gone.
+priv fn write_line(line: str) -> u8 needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out("$line\n")?; 0 } catch { std.sys.IoError { .. } => 1 }
+}
+
+pub fn main() -> u8 {
+    // Private addresses are allowed as in upstream: GitHub Enterprise and well-known hosts are
+    // often internal.
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_private_ips: true, ..http.ClientFetchConfig.default() }) } {
+        run(std.os.args())
+    }
+}
