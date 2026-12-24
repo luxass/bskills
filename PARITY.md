@@ -39,9 +39,9 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `src/skills/frontmatter.test.ts` | 11 | 11 | ported | time limits became large inputs without a clock |
 | `src/sources/git.test.ts` | 63 | 62 | ported | the other case checks options of the simple-git library |
 | `src/sources/parser.test.ts` | 7 | 7 | ported | lookups take a fetch function until the GitHub API is ported |
-| `src/ui/color.test.ts` | 5 | 0 | pending |  |
-| `src/ui/prompts.test.ts` | 3 | 0 | pending |  |
-| `src/ui/search-multiselect.test.ts` | 11 | 0 | pending |  |
+| `src/ui/color.test.ts` | 5 | 2 | partial | colour detection is tested on the function; runs of `list` and `--help` through a pipe remain |
+| `src/ui/prompts.test.ts` | 3 | 3 | ported | warnings go through `Console` in place of a global handler |
+| `src/ui/search-multiselect.test.ts` | 11 | 11 | ported |  |
 | `src/utils/gitignore.test.ts` | 9 | 9 | ported | the time limit became large inputs without a clock |
 | `src/utils/test-utils.test.ts` | 7 | 0 | n/a | tests upstream's vitest helpers |
 | `tests/agent-profile-paths.test.ts` | 2 | 0 | partial | install and list parts are tested in `installer_tests.blood`; removal and the API are not ported |
@@ -70,7 +70,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `tests/installer-symlink.test.ts` | 12 | 11 | partial | the well-known copy case is ported except its hash check, which needs the `add` command |
 | `tests/license-checker-execution.test.ts` | 2 | 0 | n/a | npm licence tooling |
 | `tests/list-installed.test.ts` | 7 | 7 | ported |  |
-| `tests/local-lock.test.ts` | 11 | 7 | partial | the installer, separate process and two folder hash cases remain |
+| `tests/local-lock.test.ts` | 11 | 9 | partial | the installer and separate process cases remain |
 | `tests/lock-commit-pin.test.ts` | 11 | 0 | pending |  |
 | `tests/networking-perf.test.ts` | 4 | 0 | pending |  |
 | `tests/parallel-source-fetch.test.ts` | 6 | 0 | pending |  |

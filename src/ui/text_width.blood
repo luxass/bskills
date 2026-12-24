@@ -1,0 +1,157 @@
+/// How much room text takes in a terminal.
+namespace bskills.ui
+
+/// Characters that fill two cells, as inclusive ranges: East Asian text and emoji.
+priv const WIDE_RANGES: [(u32, u32); 45] = [
+    (0x1100, 0x115f), (0x231a, 0x231b), (0x2329, 0x232a), (0x23e9, 0x23ec),
+    (0x23f0, 0x23f0), (0x23f3, 0x23f3), (0x25fd, 0x25fe), (0x2614, 0x2615),
+    (0x2648, 0x2653), (0x267f, 0x267f), (0x2693, 0x2693), (0x26a1, 0x26a1),
+    (0x26aa, 0x26ab), (0x26bd, 0x26be), (0x26c4, 0x26c5), (0x26ce, 0x26ce),
+    (0x26d4, 0x26d4), (0x26ea, 0x26ea), (0x26f2, 0x26f3), (0x26f5, 0x26f5),
+    (0x26fa, 0x26fa), (0x26fd, 0x26fd), (0x2705, 0x2705), (0x270a, 0x270b),
+    (0x2728, 0x2728), (0x274c, 0x274c), (0x274e, 0x274e), (0x2753, 0x2755),
+    (0x2757, 0x2757), (0x2795, 0x2797), (0x27b0, 0x27b0), (0x27bf, 0x27bf),
+    (0x2b1b, 0x2b1c), (0x2b50, 0x2b50), (0x2b55, 0x2b55), (0x2e80, 0x303e),
+    (0x3040, 0xa4cf), (0xa960, 0xa97c), (0xac00, 0xd7a3), (0xf900, 0xfaff),
+    (0xfe10, 0xfe19), (0xfe30, 0xfe6f), (0xff00, 0xff60), (0xffe0, 0xffe6),
+    (0x1f000, 0x1f9ff),
+]
+
+priv fn is_wide(cp: u32) -> bool {
+    for range in WIDE_RANGES {
+        if cp <= range.1 { return cp >= range.0 }
+    }
+    false
+}
+
+/// The number of cells that `plain`, a text without terminal escapes, takes. An approximation.
+pub fn text_width(plain: str) -> u64 {
+    let width: u64 = 0
+    for c in plain.chars() {
+        if c != 0 { width += if is_wide(c) { 2 } else { 1 } }
+    }
+    width
+}
+
+/// How many terminal rows `line` takes when it wraps at `columns`.
+priv fn rows_for_line(line: str, columns: u64) -> u64 {
+    let width = text_width(bskills.skills.strip_terminal_escapes(line))
+    let cells = if columns == 0 { 1 } else { columns }
+    if width == 0 { 1 } else { (width + cells - 1) / cells }
+}
+
+/// How many terminal rows `lines` take together.
+priv fn rows_for_lines(lines: Vec<str>, columns: u64) -> u64 {
+    let rows: u64 = 0
+    for line in lines { rows += rows_for_line(line, columns) }
+    rows
+}
+
+/// The start of `text` that fits in `width` cells.
+priv fn truncated_to_width(text: str, width: u64) -> str {
+    let used: u64 = 0
+    let end: u64 = 0
+    for c in text.chars() {
+        used += if c == 0 { 0 } else if is_wide(c) { 2 } else { 1 }
+        if used > width { break }
+        end += if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+    }
+    text[0..end].clone()
+}
+
+/// `text` with each run of space made one space.
+priv fn single_spaced(text: str) -> str {
+    let words: Vec<str> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    for c in text.chars() {
+        let size: u64 = if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+        if bskills.utils.is_js_space(c) {
+            if at > start { words.push(text[start..at].clone()) }
+            start = at + size
+        }
+        at += size
+    }
+    if at > start { words.push(text[start..at].clone()) }
+    std.text.join(words, " ")
+}
+
+/// Wraps `detail` to exactly `max_lines` lines of at most `width` cells, so that a prompt keeps
+/// its height. Text that does not fit ends in an ellipsis.
+pub fn detail_lines(detail: str, width: u64, max_lines: u64) -> Vec<str> {
+    let cells = if width == 0 { 1 } else { width }
+    let lines: Vec<str> = []
+    let rest = single_spaced(detail)
+    while rest != "" && lines.len() < max_lines {
+        if text_width(rest) <= cells {
+            lines.push(move rest)
+            rest = ""
+            break
+        }
+        let candidate = truncated_to_width(rest, cells)
+        let break_at = last_space(candidate)
+        if break_at > 0 {
+            lines.push(candidate[0..break_at].clone())
+            rest = std.text.trim(rest[break_at..rest.len()]).clone()
+        } else {
+            lines.push(candidate.clone())
+            // A wide character in a one-cell column would never fit.
+            if candidate == "" { break }
+            rest = std.text.trim(rest[candidate.len()..rest.len()]).clone()
+        }
+    }
+    if rest != "" && lines.len() > 0 {
+        let last = lines.len() - 1
+        lines[last] = "${bskills.utils.trim_js_end(truncated_to_width(lines[last], cells - 1))}\u{2026}"
+    }
+    for _ in lines.len()..max_lines { lines.push("") }
+    lines
+}
+
+/// Where the last space of `text` is, or 0 when there is none.
+priv fn last_space(text: str) -> u64 {
+    let at = text.len()
+    while at > 0 {
+        at -= 1
+        if text.byte(at) == ' ' { return at }
+    }
+    0
+}
+
+/// `text` written `count` times.
+priv fn repeated(text: str, count: u64) -> str {
+    let out = ""
+    for _ in 0..count { out.push(text) }
+    out
+}
+
+/// The number of cells that `text` takes, without its terminal escapes.
+priv fn styled_width(text: str) -> u64 { text_width(bskills.skills.strip_terminal_escapes(text)) }
+
+/// Breaks the line `text` between words so that each part fits in `width` cells. A longer word is
+/// cut. A cut never falls inside a colour code.
+priv fn wrap_styled(text: str, width: u64) -> Vec<str> {
+    if styled_width(text) <= width { return [text.clone()] }
+    let lines: Vec<str> = []
+    let line = ""
+    let first = true
+    for word in text.split(" ") {
+        let joined = if first { word.clone() } else { "${line} ${word}" }
+        first = false
+        if styled_width(joined) <= width {
+            line = move joined
+            continue
+        }
+        if line != "" { lines.push(move line) }
+        line = word.clone()
+        // A word with colours stays whole, because a cut could split a code.
+        while !line.contains("\u{1b}") && text_width(line) > width {
+            let part = truncated_to_width(line, width)
+            if part == "" { break }
+            line = line[part.len()..line.len()].clone()
+            lines.push(move part)
+        }
+    }
+    lines.push(move line)
+    lines
+}
