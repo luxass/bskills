@@ -1,0 +1,11 @@
+/// Reads repositories through the GitHub API. Mirrors the API part of upstream's
+/// `src/sources/blob.ts`.
+namespace bskills.sources
+
+/// What GitHub says about a repository. A field is `None` when GitHub did not say.
+@derive(Eq, Show)
+pub struct GitHubRepoInfo {
+    pub private: Option<bool> = .None,
+    /// The canonical `owner/repo`, after renames and transfers.
+    pub full_name: Option<str> = .None,
+}

@@ -34,7 +34,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `src/commands/use.test.ts` | 9 | 0 | pending |  |
 | `src/config/config.test.ts` | 22 | 0 | pending |  |
 | `src/lock/global.test.ts` | 9 | 0 | pending |  |
-| `src/security/audit.test.ts` | 8 | 0 | pending |  |
+| `src/security/audit.test.ts` | 8 | 8 | ported |  |
 | `src/security/commit-policy.test.ts` | 4 | 0 | pending |  |
 | `src/skills/frontmatter.test.ts` | 11 | 11 | ported | time limits became large inputs without a clock |
 | `src/sources/git.test.ts` | 63 | 0 | pending |  |
@@ -60,7 +60,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `tests/download-lock.test.ts` | 6 | 0 | pending |  |
 | `tests/download-source.test.ts` | 13 | 13 | ported |  |
 | `tests/eve-agent.test.ts` | 12 | 0 | pending |  |
-| `tests/flagged-audits.test.ts` | 2 | 0 | pending |  |
+| `tests/flagged-audits.test.ts` | 2 | 2 | ported |  |
 | `tests/git-caller-env.test.ts` | 9 | 0 | pending |  |
 | `tests/git-transport-allowlist.test.ts` | 7 | 0 | pending |  |
 | `tests/github-rename.test.ts` | 1 | 0 | pending |  |
@@ -90,7 +90,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `tests/sync-confirmation.test.ts` | 1 | 0 | pending |  |
 | `tests/sync-lock-race.test.ts` | 1 | 0 | pending |  |
 | `tests/sync.test.ts` | 37 | 0 | pending |  |
-| `tests/telemetry-endpoints.test.ts` | 3 | 0 | pending |  |
+| `tests/telemetry-endpoints.test.ts` | 3 | 2 | partial | the exit-timer case is n/a: `flush` is a call, and leaves no timer behind |
 | `tests/update-discover-new.test.ts` | 12 | 0 | pending |  |
 | `tests/update-global-agent.test.ts` | 7 | 0 | pending |  |
 | `tests/update-lock-only-walk.test.ts` | 13 | 0 | pending |  |

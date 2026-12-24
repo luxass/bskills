@@ -43,6 +43,11 @@ pub struct Telemetry {
     priv pending: Vec<str> = [],
 }
 
+/// Telemetry without events. `configured` is the `telemetry` setting, if there is one.
+pub fn Telemetry.new(version: str, is_ci: bool, agent: Option<str>, configured: Option<bool>) -> Telemetry {
+    Telemetry { version: version.clone(), is_ci, agent: agent.clone(), configured }
+}
+
 /// An opt-out variable counts when it holds anything but `0` and `false`.
 priv fn is_opt_out(name: str) -> bool needs { std.sys.Env } {
     let raw: str = std.sys.Env.var(name) ?? ""

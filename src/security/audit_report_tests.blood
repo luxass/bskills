@@ -1,0 +1,121 @@
+namespace bskills.security
+
+/// The security lines for one skill of colinalexander/super-skills, without colours.
+priv fn security_text(audit: PartnerAudit) -> str {
+    let slug = "connected-service-automation"
+    let data: Map<str, Map<str, PartnerAudit>> = Map.new()
+    data.put(slug.clone(), one_audit("socket", audit))
+    let skills = [AuditedSkill { slug: slug.clone(), display_name: slug.clone() }]
+    bskills.skills.strip_terminal_escapes(std.text.join(build_security_lines(data, skills, "colinalexander/super-skills"), "\n"))
+}
+
+test "shows enriched warning details and a provider-specific review URL" {
+    let text = security_text(PartnerAudit {
+        risk: "medium",
+        alerts: .Some(1),
+        provider: .Some("Socket"),
+        status: .Some("warn"),
+        summary: .Some("Broad scope permits high-impact external actions."),
+        risk_level: .Some("MEDIUM"),
+        categories: .Some(["ANOMALY"]),
+    })
+    assert text.contains("Review before installing:")
+    assert text.contains("connected-service-automation")
+    assert text.contains("Socket · Medium · ANOMALY")
+    assert text.contains("Broad scope permits high-impact external actions.")
+    assert text.contains("https://skills.sh/colinalexander/super-skills/connected-service-automation")
+}
+
+test "falls back to the compact alert when detail enrichment is unavailable" {
+    let text = security_text(PartnerAudit { risk: "low", alerts: .Some(1) })
+    assert text.contains("connected-service-automation")
+    assert text.contains("Socket · Low")
+    assert text.contains("1 alert reported.")
+    assert text.contains("/connected-service-automation")
+}
+
+test "returns compact JSON with flagged=false when all audits pass" {
+    let audits = one_audit("ath", PartnerAudit { risk: "safe" })
+    audits.put("socket", PartnerAudit { risk: "safe", alerts: .Some(0) })
+    let data: Map<str, Map<str, PartnerAudit>> = Map.new()
+    data.put("safe", audits)
+    let info = build_json_security(data, "safe", .Some("owner/repo"))
+    assert info is .Some(_)
+    if info is .Some(found) {
+        assert std.json.encode(found) == "{\"gen\":\"safe\",\"socket\":\"0 alerts\",\"flagged\":false,\"details\":\"https://skills.sh/owner/repo\"}"
+    }
+    assert build_json_security(data, "other", .None) is .None
+}
+
+test "includes sanitized findings and review URLs when flagged" {
+    let data: Map<str, Map<str, PartnerAudit>> = Map.new()
+    data.put("risky", one_audit("snyk", PartnerAudit {
+        risk: "high",
+        provider: .Some("Snyk"),
+        status: .Some("fail"),
+        summary: .Some("\u{1b}[31mExecutes arbitrary shell\u{1b}[0m"),
+        risk_level: .Some("HIGH"),
+        categories: .Some(["COMMAND_EXECUTION"]),
+    }))
+    let info = build_json_security(data, "risky", .Some("owner/repo"))
+    assert info is .Some(_)
+    if info is .Some(found) {
+        assert std.json.encode(found) == "{\"snyk\":\"high\",\"flagged\":true,\"findings\":[{\"provider\":\"Snyk\",\"status\":\"fail\",\"severity\":\"high\",\"summary\":\"Executes arbitrary shell\",\"reviewUrl\":\"https://skills.sh/owner/repo/risky/security/snyk\",\"categories\":[\"COMMAND_EXECUTION\"]}],\"details\":\"https://skills.sh/owner/repo\"}"
+    }
+}
+
+priv fn flagged_alpha(severity: str) -> FlaggedSkillAudit {
+    let url = "https://skills.sh/owner/repo/alpha"
+    let findings = extract_skill_findings(one_audit("snyk", PartnerAudit {
+        risk: severity.clone(),
+        status: .Some("fail"),
+        summary: .Some("$severity risk finding."),
+    }), .Some("owner/repo"), "alpha")
+    FlaggedSkillAudit {
+        skill: skill("alpha", .None),
+        source: "owner/repo",
+        slug: "alpha",
+        diagnostic: audit_flagged("alpha", findings, url),
+        url,
+        findings,
+    }
+}
+
+/// The decision about a skill flagged as `severity`. Every question goes to `asked`.
+priv fn decide(severity: str, decision: FlaggedDecision, answer: bool, mut asked: Vec<str>) -> Result<bool, bskills.core.Diag> needs { std.sys.Stdio } {
+    try confirm_flagged_skill(flagged_alpha(severity), decision, { name =>
+        asked.push(name.clone())
+        answer
+    })
+}
+
+test "prompts on critical when interactive, warns on medium/high when non-interactive, blocks critical without explicitYes, and bypasses with explicitYes" {
+    provide { std.sys.Stdio.Capture } {
+        let asked: Vec<str> = []
+        assert decide("critical", .Ask, false, mut asked) == .Ok(false)
+        assert asked == ["alpha"]
+        assert bskills.skills.strip_terminal_escapes(std.sys.Stdio.Capture.stderr_text()?) == "Security audits on skills.sh flag alpha: Snyk: critical risk\nReview the findings before an agent uses it: https://skills.sh/owner/repo/alpha\nSnyk · critical risk finding.\n"
+        assert decide("critical", .Ask, true, mut asked) == .Ok(true)
+
+        asked.clear()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert decide("medium", .Unattended { explicit_yes: false }, false, mut asked) == .Ok(true)
+        assert decide("high", .Unattended { explicit_yes: false }, false, mut asked) == .Ok(true)
+        assert decide("critical", .Unattended { explicit_yes: false }, true, mut asked) == .Err(bskills.core.Diag {
+            code: "SKILLS_AUDIT_BLOCKED",
+            why: "Blocked due to critical security audit findings on skills.sh: alpha",
+            fix: "Review the findings at https://skills.sh/owner/repo/alpha. Re-run with --bypass-audit (or --yes on add/update) to proceed anyway.",
+        })
+        assert decide("critical", .Unattended { explicit_yes: true }, false, mut asked) == .Ok(true)
+        // Every case was reported, and none asked.
+        assert std.text.count(std.sys.Stdio.Capture.stderr_text()?, "Security audits on skills.sh flag") == 4
+        assert asked == []
+    }
+}
+
+test "a finding's own risk label is not repeated" {
+    assert without_risk_prefix("Risk: HIGH · Runs a shell.") == "Runs a shell."
+    assert without_risk_prefix(" risk:low - fine ") == "fine"
+    assert without_risk_prefix("Risk: unknown") == "Risk: unknown"
+    assert without_risk_prefix("Runs a shell.") == "Runs a shell."
+}
