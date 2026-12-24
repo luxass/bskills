@@ -1,7 +1,7 @@
 # bskills
 
 The [`skills`](https://github.com/vercel-labs/skills) CLI, written in [Blood](https://github.com/anomalyco/blood).
-It follows upstream v1.12.2: the same lock files, install paths, flags and exit codes. Message
+It follows upstream commit `cf40f6e` (v1.12.2 plus the `git.minimumAge` and `git.verifiedOnly` settings): the same lock files, install paths, flags and exit codes. Message
 wording can differ.
 
 **Work in progress.** [PARITY.md](PARITY.md) lists every upstream test file and its state.

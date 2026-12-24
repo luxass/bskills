@@ -1,6 +1,7 @@
 # bskills
 
-A Blood port of `vercel-labs/skills` v1.12.2 (commit `cf40f6eb937e8ec9212250622e95d59b276f6802`).
+A Blood port of `vercel-labs/skills` at commit `cf40f6eb937e8ec9212250622e95d59b276f6802`: release v1.12.2
+plus one commit, which adds `git.minimumAge` and `git.verifiedOnly`.
 Upstream's lock files, install paths, flags, exit codes and `--json` shapes must match. Wording may
 differ, but keep upstream's `SKILLS_*` codes.
 
