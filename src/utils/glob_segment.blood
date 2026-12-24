@@ -1,0 +1,594 @@
+/// Matches one path part against a glob with `*`, `?`, `[..]` and the extended groups `?(..)`,
+/// `*(..)`, `+(..)`, `@(..)` and `!(..)`, as Node.js does in `matchesGlob`.
+///
+/// Node builds a regular expression. Here the same expression is a list of `GlobNode`, and a match
+/// walks the set of offsets that the nodes so far can reach. So the time grows with the length of
+/// the pattern times that of the text, where a regular expression could need exponential time.
+namespace bskills.utils
+
+/// How deep groups may nest before a deeper one counts as plain text.
+priv const MAX_GROUP_DEPTH: u64 = 2
+
+/// A piece of a parsed pattern.
+@derive(Eq)
+priv enum GlobPart {
+    /// Text without groups.
+    Text { text: str },
+    /// The rest of the pattern after a group that does not close.
+    Unclosed { text: str },
+    Group { group: GlobGroup },
+}
+
+@derive(Eq)
+priv struct GlobGroup {
+    /// The character before the parenthesis.
+    kind: u8,
+    options: Vec<GlobOption>,
+    /// Node's flag for `!()`. Node also sets it when nothing stands before the closing parenthesis
+    /// but a `|` or another group, so `!(a|)` matches any text.
+    is_empty: bool,
+}
+
+@derive(Eq)
+priv struct GlobOption {
+    parts: Vec<GlobPart>,
+    /// Whether this option can stand at the start of the text. Node decides so when it adds the
+    /// option, and does not for the later options of a copied group.
+    can_start: bool,
+}
+
+/// The members of a `[..]`.
+@derive(Eq)
+priv struct GlobClass {
+    negated: bool,
+    ranges: Vec<CharRange>,
+    /// Whether `[:graph:]` is in it.
+    graph: bool,
+}
+
+/// One step of the matching expression.
+@derive(Eq)
+priv enum GlobNode {
+    Char { value: u32 },
+    /// `?`
+    Any,
+    /// `*`, which needs a character when `at_least_one`.
+    Star { at_least_one: bool },
+    Class { class: GlobClass },
+    /// Matches nothing.
+    Never,
+    /// The text goes on without a dot here.
+    NoDot,
+    /// The whole text is neither `.` nor `..`.
+    NoDotDirs,
+    End,
+    /// One of `options`, once.
+    One { options: Vec<Vec<GlobNode>> },
+    /// `options` any number of times, also none.
+    Many { options: Vec<Vec<GlobNode>> },
+    /// None of `options` matches from here.
+    NotAhead { options: Vec<Vec<GlobNode>> },
+}
+
+/// A parsed group or text and the offset after it.
+priv struct ParsedPart {
+    part: GlobPart,
+    end: u64,
+}
+
+priv fn is_group_kind(b: u8) -> bool { b == '!' || b == '?' || b == '+' || b == '*' || b == '@' }
+
+/// Whether a group of `inner` directly inside one of `outer` can merge into it.
+priv fn can_merge_any(outer: u8, inner: u8) -> bool {
+    match outer {
+        '!' | '?' | '@' => inner == '?' || inner == '@',
+        '*' | '+' => inner == '*' || inner == '+' || inner == '?' || inner == '@',
+        _ => false,
+    }
+}
+
+priv fn can_merge(outer: u8, inner: u8) -> bool {
+    match outer {
+        '!' | '@' => inner == '@',
+        '?' => inner == '?' || inner == '@',
+        '*' => inner == '*' || inner == '+' || inner == '?' || inner == '@',
+        '+' => inner == '+' || inner == '@',
+        _ => false,
+    }
+}
+
+/// Whether the merge must add an empty option, because `inner` also matches nothing.
+priv fn can_merge_with_empty(outer: u8, inner: u8) -> bool {
+    match outer {
+        '!' | '@' => inner == '?',
+        '+' => inner == '?' || inner == '*',
+        _ => false,
+    }
+}
+
+/// The kind of a group whose only content is one group of `inner`, or 0.
+priv fn merged_kind(outer: u8, inner: u8) -> u8 {
+    match outer {
+        '!' => if inner == '!' { '@' } else { 0 },
+        '?' => if inner == '*' || inner == '+' { '*' } else { 0 },
+        '@' => inner,
+        '+' => if inner == '?' || inner == '*' { '*' } else { 0 },
+        _ => 0,
+    }
+}
+
+/// Follows `[..]` through a pattern, so that a parenthesis inside it is text.
+@derive(Copy)
+priv struct BracketTracker {
+    inside: bool,
+    start: u64,
+    negated: bool,
+}
+
+/// Whether the byte `b` at `at` belongs to a `[..]`.
+priv fn BracketTracker.takes(mut t: BracketTracker, b: u8, at: u64) -> bool {
+    if t.inside {
+        if at == t.start + 1 {
+            if b == '^' || b == '!' { t.negated = true }
+        } else if b == ']' && !(at == t.start + 2 && t.negated) {
+            t.inside = false
+        }
+        return true
+    }
+    if b != '[' { return false }
+    t.inside = true
+    t.start = at
+    t.negated = false
+    true
+}
+
+priv fn push_text_part(mut parts: Vec<GlobPart>, move text: str) {
+    if text != "" { parts.push(.Text { text: move text }) }
+}
+
+priv fn parse_glob_parts(pattern: str) -> Vec<GlobPart> {
+    let parts: Vec<GlobPart> = []
+    let brackets = BracketTracker { inside: false, start: 0, negated: false }
+    let text_start: u64 = 0
+    let i: u64 = 0
+    while i < pattern.len() {
+        let b = pattern.byte(i)
+        if !brackets.takes(b, i) && is_group_kind(b) && i + 1 < pattern.len() && pattern.byte(i + 1) == '(' {
+            push_text_part(mut parts, pattern[text_start..i].clone())
+            let group = parse_group(pattern, i, 1)
+            parts.push(group.part.clone())
+            i = group.end
+            text_start = i
+        } else {
+            i += 1
+        }
+    }
+    push_text_part(mut parts, pattern[text_start..].clone())
+    parts
+}
+
+/// Parses the group whose kind stands at `start`.
+priv fn parse_group(pattern: str, start: u64, depth: u64) -> ParsedPart {
+    let kind = pattern.byte(start)
+    let options: Vec<GlobOption> = []
+    let parts: Vec<GlobPart> = []
+    let brackets = BracketTracker { inside: false, start: 0, negated: false }
+    let i = start + 2
+    let text_start = i
+    while i < pattern.len() {
+        let b = pattern.byte(i)
+        if brackets.takes(b, i) {
+            i += 1
+        } else if is_group_kind(b) && i + 1 < pattern.len() && pattern.byte(i + 1) == '(' && (depth <= MAX_GROUP_DEPTH || can_merge_any(kind, b)) {
+            push_text_part(mut parts, pattern[text_start..i].clone())
+            let group = parse_group(pattern, i, if can_merge_any(kind, b) { depth } else { depth + 1 })
+            parts.push(group.part.clone())
+            i = group.end
+            text_start = i
+        } else if b == '|' || b == ')' {
+            let is_empty = text_start == i
+            push_text_part(mut parts, pattern[text_start..i].clone())
+            options.push(GlobOption { parts: std.mem.take(mut parts), can_start: true })
+            i += 1
+            text_start = i
+            if b == ')' { return ParsedPart { part: .Group { group: GlobGroup { kind, options, is_empty } }, end: i } }
+        } else {
+            i += 1
+        }
+    }
+    ParsedPart { part: .Unclosed { text: pattern[start..].clone() }, end: pattern.len() }
+}
+
+/// The group that is all of `option`.
+priv fn only_group(option: GlobOption) -> Option<GlobGroup> {
+    if option.parts.len() != 1 { return .None }
+    if option.parts[0] is .Group { group } { .Some(group.clone()) } else { .None }
+}
+
+priv fn flatten_parts(parts: [GlobPart]) -> Vec<GlobPart> {
+    let out: Vec<GlobPart> = []
+    for part in parts {
+        out.push(if part is .Group { group } { .Group { group: flatten_group(group) } } else { part.clone() })
+    }
+    out
+}
+
+/// Merges groups that stand directly inside other groups, as Node does. This changes what `!(!(a))`
+/// matches, so it is more than a speedup.
+priv fn flatten_group(source: GlobGroup) -> GlobGroup {
+    let group = source.clone()
+    for _ in 0..10 {
+        let changed = false
+        let i: u64 = 0
+        while i < group.options.len() {
+            let option = GlobOption { parts: flatten_parts(group.options[i].parts), can_start: group.options[i].can_start }
+            group.options[i] = option.clone()
+            if only_group(option) is .Some(inner) {
+                let with_empty = !can_merge(group.kind, inner.kind) && can_merge_with_empty(group.kind, inner.kind)
+                let kind = merged_kind(group.kind, inner.kind)
+                if with_empty || can_merge(group.kind, inner.kind) {
+                    let merged: Vec<GlobOption> = []
+                    for j in 0..group.options.len() {
+                        if j != i { merged.push(group.options[j].clone()); continue }
+                        for inner_option in inner.options { merged.push(inner_option.clone()) }
+                        if with_empty { merged.push(GlobOption { parts: [.Text { text: "" }], can_start: false }) }
+                    }
+                    group.options = move merged
+                    changed = true
+                } else if group.options.len() == 1 && kind != 0 {
+                    group = GlobGroup { kind, options: inner.options.clone(), is_empty: false }
+                    changed = true
+                }
+            }
+            i += 1
+        }
+        if !changed { break }
+    }
+    group
+}
+
+/// A copy of `parts` as Node makes it, which loses two of its marks.
+priv fn copied_parts(parts: [GlobPart]) -> Vec<GlobPart> {
+    let out: Vec<GlobPart> = []
+    for part in parts {
+        let .Group { group } = part else { out.push(part.clone()); continue }
+        let options: Vec<GlobOption> = []
+        for option in group.options { options.push(GlobOption { parts: copied_parts(option.parts), can_start: options.len() == 0 }) }
+        out.push(.Group { group: GlobGroup { kind: group.kind, options, is_empty: false } })
+    }
+    out
+}
+
+/// Appends to each option of a `!(..)` what follows the group, up to the end of the pattern. The
+/// group then rejects a text only when an option and the rest match all of it.
+priv fn append_rest_to_negations(parts: [GlobPart], outer_rest: [GlobPart]) -> Vec<GlobPart> {
+    let done: Vec<GlobPart> = []
+    for i in 0..parts.len() {
+        // From the last part to the first; `done` is in reverse order.
+        let part = parts[parts.len() - 1 - i]
+        let .Group { group } = part else { done.push(part.clone()); continue }
+        let rest: Vec<GlobPart> = []
+        for j in 0..done.len() { rest.push(done[done.len() - 1 - j].clone()) }
+        for outer in outer_rest { rest.push(outer.clone()) }
+        let options: Vec<GlobOption> = []
+        for option in group.options {
+            let option_parts = append_rest_to_negations(option.parts, rest)
+            if group.kind == '!' { for copy in copied_parts(rest) { option_parts.push(copy.clone()) } }
+            options.push(GlobOption { parts: move option_parts, can_start: option.can_start })
+        }
+        done.push(.Group { group: GlobGroup { kind: group.kind, options, is_empty: group.is_empty } })
+    }
+    done.reverse()
+    done
+}
+
+priv fn glob_text(parts: [GlobPart]) -> str {
+    let out = ""
+    for part in parts {
+        match part {
+            .Text { text } | .Unclosed { text } => out.push(text),
+            .Group { group } => {
+                std.text.push_scalar(mut out, group.kind.to_u32())
+                out.push("(")
+                for i in 0..group.options.len() {
+                    if i > 0 { out.push("|") }
+                    out.push(glob_text(group.options[i].parts))
+                }
+                out.push(")")
+            }
+        }
+    }
+    out
+}
+
+/// A `[..]` as a node, and the offset after it.
+priv struct ParsedGlobClass {
+    node: GlobNode,
+    end: u64,
+}
+
+/// The ASCII members of the class `[:name:]`, without the negated `graph`. `print` holds the control
+/// characters, because Node has it so.
+priv fn glob_class_ranges(name: str) -> Option<Vec<CharRange>> {
+    match name {
+        "ascii" => .Some([one(0, 0x7f)]),
+        "word" => .Some([LOWER, UPPER, DIGIT, one('_', '_')]),
+        "print" => .Some([one(0, 0x1f), one(0x7f, 0x7f)]),
+        "punct" => .Some([one('!', '#'), one('%', '*'), one(',', '/'), one(':', ';'), one('?', '@'), one('[', ']'), one('_', '_'), one('{', '{'), one('}', '}')]),
+        "space" => .Some([one(' ', ' '), one(9, 13)]),
+        "graph" => .Some([]),
+        _ => posix_class(name),
+    }
+}
+
+/// Reads the `[..]` at `start`. `.None` when it does not close: the bracket is then text.
+priv fn parse_glob_class(p: [u32], start: u64) -> Option<ParsedGlobClass> {
+    let i = start + 1
+    let negated = char_at(p, i) == '!' || char_at(p, i) == '^'
+    if negated { i += 1 }
+    let first = i
+    let ranges: Vec<CharRange> = []
+    let graph = false
+    // Whether the class is one plain character, which Node treats as that character.
+    let is_plain = !negated
+    let never = ParsedGlobClass { node: .Never, end: p.len() }
+    let low: Option<u32> = .None
+    while i < p.len() && (p[i] != ']' || i == first) {
+        let c = p[i]
+        if c == '[' && char_at(p, i + 1) == ':' {
+            let close = i + 2
+            let name = ""
+            while close < p.len() && p[close] >= 'a' && p[close] <= 'z' {
+                std.text.push_scalar(mut name, p[close])
+                close += 1
+            }
+            if char_at(p, close) == ':' && char_at(p, close + 1) == ']' && glob_class_ranges(name) is .Some(named) {
+                if low is .Some(_) { return .Some(never.clone()) }
+                if name == "graph" { graph = true }
+                for range in named { ranges.push(range) }
+                is_plain = false
+                i = close + 2
+                continue
+            }
+        }
+        if low is .Some(from) {
+            if c >= from { ranges.push(one(from, c)) }
+            if c != from { is_plain = false }
+            low = .None
+            i += 1
+        } else if char_at(p, i + 1) == '-' && char_at(p, i + 2) == ']' {
+            ranges.push(one(c, c))
+            ranges.push(one('-', '-'))
+            i += 2
+        } else if char_at(p, i + 1) == '-' {
+            low = .Some(c)
+            i += 2
+        } else {
+            ranges.push(one(c, c))
+            i += 1
+        }
+    }
+    if i >= p.len() { return .None }
+    if ranges.len() == 0 && !graph { return .Some(never) }
+    if is_plain && ranges.len() == 1 { return .Some(ParsedGlobClass { node: .Char { value: ranges[0].low }, end: i + 1 }) }
+    .Some(ParsedGlobClass { node: .Class { class: GlobClass { negated, ranges, graph } }, end: i + 1 })
+}
+
+priv fn GlobClass.holds(class: GlobClass, c: u32) -> bool {
+    let in_ranges = class.ranges.any({ r => r.low <= c && c <= r.high })
+    if !class.graph { return in_ranges != class.negated }
+    let is_graph = c > 0x20 && c != 0x7f
+    if class.ranges.len() == 0 { return is_graph != class.negated }
+    if class.negated { !in_ranges || !is_graph } else { in_ranges || is_graph }
+}
+
+/// Appends the nodes of a text without groups.
+priv fn push_text_nodes(mut nodes: Vec<GlobNode>, text: str, star_needs_text: bool) {
+    let p = scalars(text)
+    let only_stars = p.all({ c => c == '*' })
+    let i: u64 = 0
+    while i < p.len() {
+        if p[i] == '*' {
+            if i == 0 || p[i - 1] != '*' || !(nodes.len() > 0 && nodes[nodes.len() - 1] is .Star { .. }) {
+                nodes.push(.Star { at_least_one: star_needs_text && only_stars })
+            }
+            i += 1
+        } else if p[i] == '?' {
+            nodes.push(.Any)
+            i += 1
+        } else if p[i] == '[' && parse_glob_class(p, i) is .Some(class) {
+            nodes.push(class.node.clone())
+            i = class.end
+        } else {
+            nodes.push(.Char { value: p[i] })
+            i += 1
+        }
+    }
+}
+
+/// Whether Node's expression for `node` starts with a bracket, which is how it finds a wildcard.
+priv fn is_wildcard(node: GlobNode) -> bool {
+    match node {
+        .Any | .Star { .. } => true,
+        .Class { class } => !(class.graph && class.ranges.len() > 0),
+        _ => false,
+    }
+}
+
+priv fn is_wildcard_at(nodes: [GlobNode], at: u64) -> bool { at < nodes.len() && is_wildcard(nodes[at]) }
+
+priv fn is_dot_at(nodes: [GlobNode], at: u64) -> bool { at < nodes.len() && nodes[at] is .Char { value: '.' } }
+
+/// Where a list of parts stands in the pattern.
+@derive(Copy)
+priv struct GlobPlace {
+    at_start: bool,
+    at_end: bool,
+    /// Whether the list is an option of a `!(..)`.
+    in_negation: bool,
+    /// Whether a wildcard may match a dot at the start.
+    allow_dot: bool,
+}
+
+priv fn compile_glob_parts(parts: [GlobPart], place: GlobPlace) -> Vec<GlobNode> {
+    let nodes: Vec<GlobNode> = []
+    let only_text = parts.all({ part => part is .Text { .. } })
+    let only_negations = true
+    for i in 0..parts.len() {
+        let inner = GlobPlace {
+            at_start: place.at_start && only_negations,
+            at_end: place.at_end && i == parts.len() - 1,
+            in_negation: false,
+            allow_dot: place.allow_dot,
+        }
+        match parts[i] {
+            .Text { text } => {
+                push_text_nodes(mut nodes, text, place.at_start && place.at_end && only_text)
+                only_negations = false
+            }
+            .Unclosed { text } => {
+                for node in compile_glob_parts([.Text { text: text.clone() }], inner) { nodes.push(node.clone()) }
+                only_negations = false
+            }
+            .Group { group } => {
+                for node in compile_group(group, inner) { nodes.push(node.clone()) }
+                if group.kind != '!' { only_negations = false }
+            }
+        }
+    }
+    let out: Vec<GlobNode> = []
+    if place.at_start && parts.len() > 0 && parts[0] is .Text { text } && !(parts.len() == 1 && (text == "." || text == "..")) {
+        if (place.allow_dot && is_wildcard_at(nodes, 0)) || (is_dot_at(nodes, 0) && is_wildcard_at(nodes, 1))
+            || (is_dot_at(nodes, 0) && is_dot_at(nodes, 1) && is_wildcard_at(nodes, 2)) {
+            out.push(.NoDotDirs)
+        } else if !place.allow_dot && is_wildcard_at(nodes, 0) {
+            out.push(.NoDot)
+        }
+    }
+    for node in nodes { out.push(node.clone()) }
+    if place.in_negation { out.push(.End) }
+    out
+}
+
+priv fn compile_options(group: GlobGroup, place: GlobPlace, allow_dot: bool) -> Vec<Vec<GlobNode>> {
+    let out: Vec<Vec<GlobNode>> = []
+    for option in group.options {
+        let is_negation = group.kind == '!'
+        let nodes = compile_glob_parts(option.parts, GlobPlace {
+            at_start: place.at_start && option.can_start,
+            at_end: place.at_end || is_negation,
+            in_negation: is_negation,
+            allow_dot,
+        })
+        // A group that is the whole pattern does not match the empty text.
+        if nodes.len() > 0 || !(place.at_start && place.at_end) { out.push(move nodes) }
+    }
+    out
+}
+
+priv fn compile_group(group: GlobGroup, place: GlobPlace) -> Vec<GlobNode> {
+    let start_dot: Vec<GlobNode> = if place.at_start && !place.allow_dot { [.NoDot] } else { [] }
+    if group.kind == '!' && group.is_empty {
+        start_dot.push(.Star { at_least_one: true })
+        return start_dot
+    }
+    let options = compile_options(group, place, place.allow_dot)
+    if group.kind == '!' {
+        let out: Vec<GlobNode> = [.NotAhead { options }]
+        for node in start_dot { out.push(node.clone()) }
+        out.push(.Star { at_least_one: false })
+        return out
+    }
+    if options.len() == 0 && place.at_start && place.at_end {
+        // An empty group alone is its own text.
+        return [.Char { value: c } for c in scalars(glob_text([.Group { group: group.clone() }]))]
+    }
+    let is_repeated = group.kind == '*' || group.kind == '+'
+    let once: Vec<GlobNode> = [.One { options: options.clone() }]
+    if is_repeated {
+        // Only the first round stands at the start, so later rounds may match a dot.
+        once.push(.Many { options: if place.allow_dot { options.clone() } else { compile_options(group, place, true) } })
+    }
+    if group.kind == '?' || group.kind == '*' { [.One { options: [once, []] }] } else { once }
+}
+
+/// The set of offsets in a text of length `len` that holds only `at`.
+priv fn only_offset(at: u64, len: u64) -> Vec<bool> { [i == at for i in 0..len + 1] }
+
+/// The offsets that `nodes` can reach from those in `from`.
+priv fn walk_glob_nodes(nodes: [GlobNode], text: [u32], from: [bool]) -> Vec<bool> {
+    let reached: Vec<bool> = from.to_vec()
+    for node in nodes {
+        if !reached.contains(true) { return reached }
+        reached = walk_glob_node(node, text, reached)
+    }
+    reached
+}
+
+priv fn walk_glob_options(options: [Vec<GlobNode>], text: [u32], from: [bool]) -> Vec<bool> {
+    let to: Vec<bool> = [false for _ in 0..from.len()]
+    for option in options {
+        let ends = walk_glob_nodes(option, text, from)
+        for i in 0..to.len() { if ends[i] { to[i] = true } }
+    }
+    to
+}
+
+priv fn walk_glob_node(node: GlobNode, text: [u32], from: [bool]) -> Vec<bool> {
+    let len = text.len()
+    match node {
+        .Char { value } => [i > 0 && from[i - 1] && text[i - 1] == value for i in 0..len + 1],
+        .Any => [i > 0 && from[i - 1] for i in 0..len + 1],
+        .Class { class } => [i > 0 && from[i - 1] && class.holds(text[i - 1]) for i in 0..len + 1],
+        .Never => [false for _ in 0..len + 1],
+        .NoDot => [from[i] && !(i < len && text[i] == '.') for i in 0..len + 1],
+        .NoDotDirs => {
+            let is_dots = (len == 1 || len == 2) && text.all({ c => c == '.' })
+            [from[i] && !(i == 0 && is_dots) for i in 0..len + 1]
+        }
+        .End => [from[i] && i == len for i in 0..len + 1],
+        .Star { at_least_one } => {
+            let first = len + 1
+            for i in 0..len + 1 { if from[len - i] { first = len - i } }
+            [i > first || (i == first && !at_least_one) for i in 0..len + 1]
+        }
+        .One { options } => walk_glob_options(options, text, from),
+        .Many { options } => {
+            let reached: Vec<bool> = from.to_vec()
+            let fresh: Vec<bool> = from.to_vec()
+            while fresh.contains(true) {
+                let ends = walk_glob_options(options, text, fresh)
+                for i in 0..len + 1 {
+                    fresh[i] = ends[i] && !reached[i]
+                    if ends[i] { reached[i] = true }
+                }
+            }
+            reached
+        }
+        .NotAhead { options } => {
+            let to: Vec<bool> = from.to_vec()
+            for at in 0..len + 1 {
+                if from[at] && walk_glob_options(options, text, only_offset(at, len)).contains(true) { to[at] = false }
+            }
+            to
+        }
+    }
+}
+
+/// A compiled glob for one path part.
+@derive(Eq)
+priv struct GlobSegment {
+    nodes: Vec<GlobNode>,
+}
+
+priv fn compile_glob_segment(pattern: str) -> GlobSegment {
+    let parts = append_rest_to_negations(flatten_parts(parse_glob_parts(pattern)), [])
+    let nodes = compile_glob_parts(parts, GlobPlace { at_start: true, at_end: true, in_negation: false, allow_dot: false })
+    GlobSegment { nodes }
+}
+
+priv fn matches_glob_segment(segment: GlobSegment, text: str) -> bool {
+    let chars = scalars(text)
+    let ends = walk_glob_nodes(segment.nodes, chars, only_offset(0, chars.len()))
+    ends[chars.len()]
+}
