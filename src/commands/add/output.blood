@@ -599,6 +599,12 @@ pub fn Context.ignore_installed_skills(ctx: Context, installed: Vec<TargetInstal
         if r.result.canonical_path is .Some(path) { written.push(path.clone()) }
         if !r.result.skipped { written.push(r.result.path.clone()) }
     }
+    ctx.ignore_skill_paths(written)
+}
+
+/// Adds those of the skill folders `written` that exist to the project's `.gitignore`. A failure is
+/// a warning.
+pub fn Context.ignore_skill_paths(ctx: Context, written: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } {
     let paths = bskills.utils.collect_installed_paths_for_gitignore(ctx.host.cwd, written)
     if paths.len() == 0 { return }
     try { log_gitignore_update(ctx.console, bskills.utils.add_paths_to_gitignore(ctx.host.cwd, paths)?) } catch {
