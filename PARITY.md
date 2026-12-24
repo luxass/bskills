@@ -36,7 +36,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `src/lock/global.test.ts` | 9 | 9 | ported |  |
 | `src/security/audit.test.ts` | 8 | 0 | pending |  |
 | `src/security/commit-policy.test.ts` | 4 | 0 | pending |  |
-| `src/skills/frontmatter.test.ts` | 11 | 0 | pending |  |
+| `src/skills/frontmatter.test.ts` | 11 | 11 | ported | time limits became large inputs without a clock |
 | `src/sources/git.test.ts` | 63 | 0 | pending |  |
 | `src/sources/parser.test.ts` | 7 | 0 | pending |  |
 | `src/ui/color.test.ts` | 5 | 0 | pending |  |
