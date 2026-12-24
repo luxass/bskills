@@ -1,6 +1,20 @@
 /// Syncs skills from `node_modules`: `skills sync`.
 namespace bskills.commands
 
+@derive(Eq, Show)
+pub struct SyncOptions {
+    pub agents: Vec<str> = [],
+    pub yes: bool = false,
+    pub force: bool = false,
+    pub copy: bool = false,
+    pub dry_run: bool = false,
+    pub frozen_lockfile: Option<bool> = .None,
+}
+
 pub fn run_sync(mut _ctx: Context, _args: Vec<str>) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    fail not_ported("sync")
+}
+
+pub fn Context.sync_skills(mut _ctx: Context, _options: SyncOptions) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
     fail not_ported("sync")
 }

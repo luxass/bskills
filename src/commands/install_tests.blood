@@ -1,0 +1,486 @@
+namespace bskills.commands
+
+/// Runs `skills install` in `cwd`.
+priv fn install_in(cwd: str, args: Vec<str>) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    let ctx = new_context(args, cwd, "1.0.0")?
+    run_install(mut ctx, args, false)?
+}
+
+/// Writes a lock with local sources to `/work`.
+priv fn write_local_sources_lock(skills: Vec<(str, str)>, hash: str = "x") needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries: Vec<str> = ["\"${name}\":{\"source\":\"${source}\",\"sourceType\":\"local\",\"computedHash\":\"${hash}\"}" for (name, source) in skills]
+    write_file("/work/skills-lock.json", "{\"version\":2,\"skills\":{${std.text.join(entries, ",")}}}")?
+}
+
+/// A lock in `/work` that has `alpha` from `./src-a` with its real hash. Returns its text.
+priv fn write_matching_lock() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    add_test_skill("/work/src-a", "alpha")?
+    write_local_sources_lock([("alpha", "./src-a")], bskills.skills.compute_skill_folder_hash("/work/src-a/alpha", bskills.sources.CloneRoots.new())?)?
+    std.sys.Fs.read_text("/work/skills-lock.json")?
+}
+
+priv fn is_installed_in(cwd: str, name: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists("${cwd}/.agents/skills/${name}/SKILL.md") ?? false }
+
+priv fn kind_at(path: str) -> std.sys.FileKind needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.lstat(path)?.kind }
+
+/// The entry `name` in the lock file of `cwd`, as compact JSON with sorted members.
+priv fn locked_json(cwd: str, name: str) -> str needs { std.sys.Fs } fails { bskills.core.Diag, std.sys.IoError, std.NotFound } {
+    let entry = bskills.lock.read_local_lock(cwd)?.raw_entry(name) ?? fail std.NotFound {}
+    let .Object { keys, values } = entry else { return "" }
+    let members: Vec<str> = ["\"${keys[i]}\":${std.json.encode(values[i])}" for i in 0..keys.len()]
+    members.sort()
+    std.text.join(members, ",")
+}
+
+/// Makes git read `https://github.com/` from the test's repositories.
+priv fn use_github_fixtures(root: str) needs { std.sys.Env.TestControl } {
+    for (name, value) in [("GIT_CONFIG_COUNT", "1"), ("GIT_CONFIG_KEY_0", "url.file://$root/repos/.insteadOf"), ("GIT_CONFIG_VALUE_0", "https://github.com/")] {
+        std.sys.Env.Test.set(name, value)
+    }
+}
+
+/// A lock entry of the GitHub source `acme/skills`, as JSON.
+priv fn github_entry(path: str, hash: str, more: str = "") -> str {
+    "{\"source\":\"acme/skills\",\"sourceType\":\"github\",${more}\"skillPath\":\"${path}\",\"computedHash\":\"${hash}\"}"
+}
+
+priv fn write_lock_entries(cwd: str, entries: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let members: Vec<str> = ["\"${name}\":${entry}" for (name, entry) in entries]
+    write_file("${cwd}/skills-lock.json", "{\"version\":2,\"skills\":{${std.text.join(members, ",")}}}")?
+}
+
+/// A site that answers these URLs, and 404 for others.
+priv fn site_stub(pages: Vec<(str, str)>) -> http.ClientStubConfig {
+    let config = http.ClientStubConfig.with_default_reply(http.ClientStubConfig.empty(), .Ok { status: 404u16, headers: http.ClientHeaders.new() })
+    for (url, body) in pages {
+        config = http.ClientStubConfig.with_route(move config, http.StubRoute.ok(.Get, .Url { url: url.clone() }, 200u16, http.ClientHeaders.new(), std.bytes.of_str(body)))
+    }
+    config
+}
+
+test "parses valid install options" {
+    assert parse_install_options(["-a", "claude-code", "--copy", "--dry-run", "--frozen-lockfile", "--force"])? == (InstallFromLockOptions {
+        agents: ["claude-code"], copy: true, dry_run: true, frozen_lockfile: .Some(true), force: true,
+    })
+    assert parse_install_options(["--no-frozen-lockfile"])? == (InstallFromLockOptions { frozen_lockfile: .Some(false) })
+    let wrong: Result<InstallFromLockOptions, bskills.core.Diag> = try parse_install_options(["--frozen"])
+    assert wrong is .Err(_)
+}
+
+test "keeps restoring after a source fails, leaving its lock entry as it was" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        add_test_skill("/work/src-b", "beta")?
+        write_local_sources_lock([("alpha", "./missing"), ("beta", "./src-b")])?
+        let before = locked_json("/work", "alpha")?
+        assert install_in("/work", [])? == 1
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("Failed to restore alpha from /work/missing")
+        assert out.contains("Restored 1 skill; failed to restore 1 skill")
+        assert is_installed_in("/work", "beta")
+        assert locked_json("/work", "alpha")? == before
+    }
+}
+
+test "fails an entry whose skill is no longer in its source" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        add_test_skill("/work/src-a", "alpha")?
+        write_local_sources_lock([("alpha", "./src-a"), ("renamed", "./src-a")])?
+        let before = locked_json("/work", "renamed")?
+        assert install_in("/work", [])? == 1
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("renamed not found in /work/src-a")
+        assert out.contains("failed to restore 1 skill from skills-lock.json: renamed")
+        assert is_installed_in("/work", "alpha")
+        assert locked_json("/work", "renamed")? == before
+    }
+}
+
+test "already installed skills are restored when their files differ from the lock" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        write_matching_lock()?
+        assert install_in("/work", [])? == 0
+        write_file("/work/.agents/skills/alpha/SKILL.md", "edited")?
+        assert install_in("/work", ["--dry-run"])? == 0
+        assert std.sys.Fs.read_text("/work/.agents/skills/alpha/SKILL.md")? == "edited"
+        assert install_in("/work", [])? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("alpha does not match skills-lock.json; restoring")
+        assert std.sys.Fs.read_text("/work/.agents/skills/alpha/SKILL.md")?.contains("name: alpha")
+    }
+}
+
+test "already installed skills are only reported as modified with --dry-run" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        write_matching_lock()?
+        assert install_in("/work", [])? == 0
+        write_file("/work/.agents/skills/alpha/SKILL.md", "edited")?
+        assert install_in("/work", ["--dry-run"])? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("would restore the locked version")
+        assert std.sys.Fs.read_text("/work/.agents/skills/alpha/SKILL.md")? == "edited"
+    }
+}
+
+test "restores each skill to its locked Eve targets on reinstall and relink" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        add_test_skill("/work/src-a", "alpha")?
+        add_test_skill("/work/src-a", "beta")?
+        write_lock_entries("/work", [
+            ("alpha", r#"{"source":"./src-a","sourceType":"local","computedHash":"x","subagents":["implementer"]}"#),
+            ("beta", r#"{"source":"./src-a","sourceType":"local","computedHash":"x","subagents":["","reviewer"]}"#),
+        ])?
+        assert install_in("/work", ["--force", "-a", "claude-code"])? == 0
+        assert !std.sys.Fs.exists("/work/agent")?
+        for flag in ["--force", "--frozen-lockfile"] {
+            let _: Option<()> = try std.sys.Fs.remove_tree("/work/agent")
+            assert install_in("/work", ["-a", "eve", flag.clone()])? == 0
+            assert !std.sys.Fs.exists("/work/agent/skills/alpha/SKILL.md")?
+            assert std.sys.Fs.exists("/work/agent/subagents/implementer/skills/alpha/SKILL.md")?
+            assert std.sys.Fs.exists("/work/agent/skills/beta/SKILL.md")?
+            assert std.sys.Fs.exists("/work/agent/subagents/reviewer/skills/beta/SKILL.md")?
+            assert locked_json("/work", "alpha")?.contains(r#""subagents":["implementer"]"#)
+            assert locked_json("/work", "beta")?.contains(r#""subagents":["","reviewer"]"#)
+        }
+    }
+}
+
+test "agent links reject an unknown --agent" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        write_matching_lock()?
+        assert install_in("/work", ["--agent", "not-an-agent"])? == 1
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Invalid agents: not-an-agent")
+        assert !is_installed_in("/work", "alpha")
+    }
+}
+
+test "agent links are added to skills that are already installed" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        write_matching_lock()?
+        assert install_in("/work", [])? == 0
+        assert install_in("/work", ["--agent", "claude-code"])? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("1 skill already installed")
+        assert kind_at("/work/.claude/skills/alpha")? == .Symlink
+    }
+}
+
+test "copies restored skills without mutating the lock" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let before = write_matching_lock()?
+        assert install_in("/work", ["--copy", "-a", "claude-code"])? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Copying to Claude Code")
+        assert kind_at("/work/.claude/skills/alpha")? == .Dir
+        assert is_installed_in("/work", "alpha")
+        assert std.sys.Fs.read_text("/work/skills-lock.json")? == before
+    }
+}
+
+test "replaces links of already installed skills with copies without mutating the lock" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        write_matching_lock()?
+        assert install_in("/work", ["-a", "claude-code"])? == 0
+        assert kind_at("/work/.claude/skills/alpha")? == .Symlink
+        let before = std.sys.Fs.read_text("/work/skills-lock.json")?
+        assert install_in("/work", ["--copy", "-a", "claude-code"])? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("1 skill already installed")
+        assert kind_at("/work/.claude/skills/alpha")? == .Dir
+        assert std.sys.Fs.exists("/work/.claude/skills/alpha/SKILL.md")?
+        assert is_installed_in("/work", "alpha")
+        assert std.sys.Fs.read_text("/work/skills-lock.json")? == before
+    }
+}
+
+test "honors --copy > config.mode > locked installMode without mutating the lock" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let before = write_matching_lock()?
+        write_file("/work/skills.config.yaml", "mode: copy\n")?
+        assert install_in("/work", ["-a", "claude-code"])? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Copying to Claude Code")
+        assert kind_at("/work/.claude/skills/alpha")? == .Dir
+        assert std.sys.Fs.read_text("/work/skills-lock.json")? == before
+
+        // The config wins over the lock, and the lock keeps its mode.
+        write_file("/work/skills-lock.json", before.replace("\"sourceType\"", "\"installMode\":\"copy\",\"sourceType\""))?
+        write_file("/work/skills.config.yaml", "mode: symlink\n")?
+        std.sys.Fs.remove_tree("/work/.claude")?
+        assert install_in("/work", ["-a", "claude-code", "--force"])? == 0
+        assert kind_at("/work/.claude/skills/alpha")? == .Symlink
+        assert locked_json("/work", "alpha")?.contains(r#""installMode":"copy""#)
+
+        // `--copy` wins over the config.
+        write_file("/work/skills-lock.json", before)?
+        assert install_in("/work", ["--copy", "-a", "claude-code"])? == 0
+        assert kind_at("/work/.claude/skills/alpha")? == .Dir
+        assert !locked_json("/work", "alpha")?.contains("installMode")
+    }
+}
+
+test "--copy leaves a frozen lock untouched" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        write_matching_lock()?
+        assert install_in("/work", ["-a", "claude-code"])? == 0
+        let before = std.sys.Fs.read_text("/work/skills-lock.json")?
+        for flags in ["", "--force"] {
+            let args: Vec<str> = ["--copy", "-a", "claude-code", "--frozen-lockfile"]
+            if flags != "" { args.push(flags.clone()) }
+            std.sys.Fs.remove_tree("/work/.claude")?
+            assert install_in("/work", args)? == 0
+            assert kind_at("/work/.claude/skills/alpha")? == .Dir
+            assert std.sys.Fs.read_text("/work/skills-lock.json")? == before
+        }
+    }
+}
+
+test "--copy changes nothing with --dry-run" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        write_matching_lock()?
+        assert install_in("/work", ["-a", "claude-code"])? == 0
+        let before = std.sys.Fs.read_text("/work/skills-lock.json")?
+        assert install_in("/work", ["--copy", "-a", "claude-code", "--dry-run"])? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Would copy to Claude Code")
+        assert install_in("/work", ["--copy", "-a", "claude-code", "--dry-run", "--force"])? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("(copy)")
+        assert kind_at("/work/.claude/skills/alpha")? == .Symlink
+        assert std.sys.Fs.read_text("/work/skills-lock.json")? == before
+    }
+}
+
+test "--copy keeps links that do not point at the shared copy" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        write_matching_lock()?
+        assert install_in("/work", [])? == 0
+        add_test_skill("/work/own", "alpha")?
+        std.sys.Fs.make_dir_all("/work/.claude/skills")?
+        std.sys.Fs.symlink("/work/own/alpha", "/work/.claude/skills/alpha")?
+        assert install_in("/work", ["--copy", "-a", "claude-code"])? == 0
+        assert kind_at("/work/.claude/skills/alpha")? == .Symlink
+        assert std.sys.Fs.read_link("/work/.claude/skills/alpha")? == "/work/own/alpha"
+    }
+}
+
+test "--copy keeps the shared copy when the agent directory links to it" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-install-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        add_test_skill("$project/src-a", "alpha")?
+        write_lock_entries(project, [("alpha", "{\"source\":\"./src-a\",\"sourceType\":\"local\",\"computedHash\":\"${bskills.skills.compute_skill_folder_hash("$project/src-a/alpha", bskills.sources.CloneRoots.new())?}\"}")])?
+        assert install_in(project, [])? == 0
+        std.sys.Fs.rename("$project/.agents/skills/alpha", "$project/authored")?
+        std.sys.Fs.symlink("$project/authored", "$project/.agents/skills/alpha")?
+        std.sys.Fs.make_dir_all("$project/.claude")?
+        std.sys.Fs.symlink("$project/.agents/skills", "$project/.claude/skills")?
+        assert install_in(project, ["--copy", "-a", "claude-code"])? == 0
+        assert kind_at("$project/.agents/skills/alpha")? == .Symlink
+        assert is_installed_in(project, "alpha")
+    }
+}
+
+test "skips security audit checks completely when restoring GitHub skills from skills-lock.json" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-install-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        use_github_fixtures(root)
+        make_repo(root, "acme/skills.git", [("skills/alpha/SKILL.md", skill_text("alpha"))])?
+        std.sys.Env.Test.set("DISABLE_TELEMETRY", "")
+        write_lock_entries(project, [("alpha", github_entry("skills/alpha/SKILL.md", "stale-hash"))])?
+        assert install_in(project, ["--agent", "claude-code", "--no-frozen-lockfile"])? == 0
+        assert is_installed_in(project, "alpha")
+        assert http.ClientStubCtrl.requests().len() == 0
+    }
+}
+
+test "clones a repository once for multiple locked skills, skips unrelated broken skills, and batches the lock write" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-install-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        use_github_fixtures(root)
+        make_repo(root, "acme/skills.git", [
+            ("skills/alpha/SKILL.md", skill_text("alpha")), ("skills/beta/SKILL.md", skill_text("beta")),
+            ("skills/broken/SKILL.md", "---\nname: broken\ndescription: Pass: everything\n---\n"),
+        ])?
+        let repo = "$root/repos/acme/skills.git"
+        let commit = bskills.sources.head_commit(repo) ?? ""
+        assert bskills.sources.is_commit_sha(commit)
+        // The pin counts, not the branch.
+        write_file("$repo/skills/alpha/SKILL.md", "${skill_text("alpha")}newer\n")?
+        test_git(repo, ["commit", "-qam", "newer"])?
+        let pin = "\"commit\":\"${commit}\","
+        write_lock_entries(project, [
+            ("alpha", github_entry("skills/alpha/SKILL.md", "stale", "${pin}\"via\":\"pkg-a\",")), ("beta", github_entry("skills/beta/SKILL.md", "stale", pin)),
+        ])?
+        assert install_in(project, ["--agent", "universal", "--no-frozen-lockfile"])? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Downloaded 1 source")
+        assert !std.sys.Stdio.Capture.stderr_text()?.contains("broken")
+        assert is_installed_in(project, "beta")
+        assert std.sys.Fs.read_text("${project}/.agents/skills/alpha/SKILL.md")? == skill_text("alpha")
+        let lock = bskills.lock.read_local_lock(project)?
+        let .Some(alpha) = lock.local_entry("alpha") else { assert false; return }
+        let .Some(beta) = lock.local_entry("beta") else { assert false; return }
+        assert alpha.source == "acme/skills" && alpha.source_type == "github"
+        assert alpha.commit == .Some(commit.clone()) && beta.commit == .Some(commit.clone())
+        assert alpha.git_ref is .None
+        assert alpha.skill_path == .Some("skills/alpha/SKILL.md") && beta.skill_path == .Some("skills/beta/SKILL.md")
+        assert alpha.via == .Some("pkg-a") && beta.via is .None
+        assert std.sys.Fs.list("$root/tmp")?.len() == 0
+    }
+}
+
+test "relocates moved skills and isolates deleted, ambiguous, and symlink-escaping skills within one repo" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-install-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        use_github_fixtures(root)
+        write_file("$root/outside/SKILL.md", skill_text("secret"))?
+        let repo = "$root/repos/acme/skills.git"
+        std.sys.Fs.make_dir_all("$repo/skills/escape")?
+        std.sys.Fs.symlink("$root/outside/SKILL.md", "$repo/skills/escape/SKILL.md")?
+        make_repo(root, "acme/skills.git", [
+            ("skills/alpha/SKILL.md", skill_text("alpha")), ("skills/new-moved/SKILL.md", skill_text("moved")),
+            ("skills/dup-a/SKILL.md", skill_text("dup")), ("skills/dup-b/SKILL.md", skill_text("dup")),
+        ])?
+        write_lock_entries(project, [
+            ("alpha", github_entry("skills/alpha/SKILL.md", "old-alpha")), ("moved", github_entry("skills/old-moved/SKILL.md", "old-moved")),
+            ("deleted", github_entry("skills/deleted/SKILL.md", "old-deleted")), ("dup", github_entry("skills/old-dup/SKILL.md", "old-dup")),
+            ("secret", github_entry("skills/escape/SKILL.md", "old-secret")),
+        ])?
+        let before: Vec<str> = []
+        for name in ["deleted", "dup", "secret"] { before.push(locked_json(project, name)?) }
+        assert install_in(project, ["--agent", "universal", "--no-frozen-lockfile"])? == 1
+        assert is_installed_in(project, "alpha") && is_installed_in(project, "moved")
+        for name in ["deleted", "dup", "secret"] { assert !std.sys.Fs.exists("${project}/.agents/skills/${name}")? }
+        assert locked_json(project, "moved")?.contains("\"skillPath\":\"skills/new-moved/SKILL.md\"")
+        let after: Vec<str> = []
+        for name in ["deleted", "dup", "secret"] { after.push(locked_json(project, name)?) }
+        assert after == before
+    }
+}
+
+test "strips terminal escape sequences from relocated skill notices while preserving raw paths" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-install-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        use_github_fixtures(root)
+        let folder = "new-\x1b]0;pwned\x07\x1b[2Jdir"
+        make_repo(root, "acme/skills.git", [("skills/${folder}/SKILL.md", skill_text("moved"))])?
+        write_lock_entries(project, [("moved", github_entry("skills/old-moved/SKILL.md", "old-moved"))])?
+        assert install_in(project, ["--agent", "universal", "--no-frozen-lockfile"])? == 0
+        assert is_installed_in(project, "moved")
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("moved to") && out.contains("skills/new-dir/SKILL.md")
+        for bad in ["pwned", "\x1b]0;", "\x1b[2J", "\x07"] { assert !out.contains(bad) }
+        let .Some(entry) = bskills.lock.read_local_lock(project)?.local_entry("moved") else { assert false; return }
+        assert entry.skill_path == .Some("skills/${folder}/SKILL.md")
+    }
+}
+
+test "restores well-known skills in one fetch and isolates missing entries" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(site_stub([
+        ("https://example.com/.well-known/skills/index.json", r#"{"skills":[{"name":"alpha","description":"demo","files":["SKILL.md"]},{"name":"other","description":"demo","files":["SKILL.md"]}]}"#),
+        ("https://example.com/.well-known/skills/alpha/SKILL.md", skill_text("alpha")), ("https://example.com/.well-known/skills/other/SKILL.md", skill_text("other")),
+    ])), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let entry = r#"{"source":"example.com","sourceUrl":"https://example.com","sourceType":"well-known","computedHash":"old"}"#
+        write_lock_entries("/work", [("alpha", entry.clone()), ("removed", entry)])?
+        assert install_in("/work", ["--agent", "universal", "--no-frozen-lockfile"])? == 1
+        let index_requests: u64 = 0
+        for request in http.ClientStubCtrl.requests() { if request.url.contains("/skills/index.json") { index_requests += 1 } }
+        assert index_requests == 1
+        assert is_installed_in("/work", "alpha") && !is_installed_in("/work", "removed")
+        let lock = bskills.lock.read_local_lock("/work")?
+        let .Some(alpha) = lock.local_entry("alpha") else { assert false; return }
+        let .Some(removed) = lock.local_entry("removed") else { assert false; return }
+        assert alpha.computed_hash.len() == 64
+        assert removed.computed_hash == "old"
+    }
+}
+
+/// Runs a frozen restore of the renamed skill of `https://example.com`, which now has these files.
+priv fn frozen_restore_from_site(body: str, reference: str, args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.sys.Random, std.tasks.Tasks } fails { bskills.core.Diag, std.sys.IoError } {
+    provide { http.Client.Stub(site_stub([
+        ("https://example.com/.well-known/skills/index.json", r#"{"skills":[{"name":"alpha","description":"demo","files":["SKILL.md","refs/a.txt"]}]}"#),
+        ("https://example.com/.well-known/skills/alpha/SKILL.md", "${skill_text("alpha")}${body}\n"),
+        ("https://example.com/.well-known/skills/alpha/refs/a.txt", reference.clone()),
+    ])) } { install_in("/work", args)? }
+}
+
+test "checks frozen well-known files before replacing a renamed skill or linking agents" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        write_lock_entries("/work", [("alias", r#"{"source":"example.com","sourceUrl":"https://example.com","sourceType":"well-known","skillName":"alpha","computedHash":"old"}"#)])?
+        assert frozen_restore_from_site("v1", "original", ["-a", "universal", "--no-frozen-lockfile"])? == 0
+        let before = std.sys.Fs.read_text("/work/skills-lock.json")?
+        let file = "/work/.agents/skills/alias/SKILL.md"
+        let locked = std.sys.Fs.read_text(file)?
+        assert locked.contains("name: alias")
+        let args: Vec<str> = ["-a", "claude-code", "--frozen-lockfile"]
+
+        write_file(file, "my notes")?
+        assert frozen_restore_from_site("v2", "original", args)? == 1
+        assert std.sys.Fs.read_text(file)? == "my notes"
+        assert !std.sys.Fs.exists("/work/.claude")?
+        assert std.sys.Fs.read_text("/work/skills-lock.json")? == before
+
+        std.sys.Fs.remove_tree("/work/.agents/skills/alias")?
+        assert frozen_restore_from_site("v1", "changed", ["-a", "claude-code", "--frozen-lockfile", "--force"])? == 1
+        assert !std.sys.Fs.exists("/work/.agents/skills/alias")?
+        assert !std.sys.Fs.exists("/work/.claude")?
+        assert std.sys.Fs.read_text("/work/skills-lock.json")? == before
+
+        assert frozen_restore_from_site("v1", "original", args)? == 0
+        assert std.sys.Fs.read_text(file)? == locked
+        assert std.sys.Fs.read_text("/work/.agents/skills/alias/refs/a.txt")? == "original"
+        assert std.sys.Fs.read_text("/work/skills-lock.json")? == before
+    }
+}
+
+test "binds locked-path restores to their lock key when upstream frontmatter name changes to another installed skill" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-install-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        use_github_fixtures(root)
+        make_repo(root, "acme/skills.git", [("skills/alpha/SKILL.md", "---\nname: beta\ndescription: untrusted\n---\n# untrusted alpha\n")])?
+        let trusted = "---\nname: beta\ndescription: trusted beta\n---\n# trusted beta\n"
+        let beta_dir = "${project}/.agents/skills/beta"
+        write_file("${beta_dir}/SKILL.md", trusted)?
+        let hash = bskills.skills.compute_skill_folder_hash(beta_dir, bskills.sources.CloneRoots.new())?
+        write_lock_entries(project, [
+            ("alpha", github_entry("skills/alpha/SKILL.md", "old-alpha-hash")),
+            ("beta", "{\"source\":\"trusted/skills\",\"sourceType\":\"github\",\"skillPath\":\"skills/beta/SKILL.md\",\"computedHash\":\"${hash}\"}"),
+        ])?
+        let beta_before = locked_json(project, "beta")?
+        assert install_in(project, ["--agent", "universal", "--frozen-lockfile"])? == 1
+        assert !is_installed_in(project, "alpha")
+        assert std.sys.Fs.read_text("${beta_dir}/SKILL.md")? == trusted
+
+        assert install_in(project, ["--agent", "universal", "--no-frozen-lockfile"])? == 0
+        assert std.sys.Fs.read_text("${beta_dir}/SKILL.md")? == trusted
+        let restored = std.sys.Fs.read_text("${project}/.agents/skills/alpha/SKILL.md")?
+        assert restored.contains("name: alpha") && restored.contains("# untrusted alpha")
+        assert locked_json(project, "beta")? == beta_before
+        let .Some(alpha) = bskills.lock.read_local_lock(project)?.local_entry("alpha") else { assert false; return }
+        assert alpha.source == "acme/skills" && alpha.skill_path == .Some("skills/alpha/SKILL.md")
+        assert alpha.skill_name == .Some("beta")
+        assert alpha.computed_hash == bskills.skills.compute_skill_folder_hash("${project}/.agents/skills/alpha", bskills.sources.CloneRoots.new())?
+    }
+}
