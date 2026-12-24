@@ -32,6 +32,13 @@ priv fn make_skills(names: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoErro
     for i in 0..names.len() { write_file("/source/skills/candidate-${i}/SKILL.md", "---\nname: '${names[i]}'\ndescription: Test\n---\n")? }
 }
 
+/// Whether `path` is a link to `target`.
+priv fn links_to(path: str, target: str) -> bool needs { std.sys.Fs } {
+    let found: Option<str> = try std.sys.Fs.read_link(path)
+    let .Some(text) = found else { return false }
+    bskills.utils.join_path_like_node(std.path.parent(path) ?? "", text) == target
+}
+
 /// Whether the file `path` exists. Its folder may be a link, which `MemFs` does not follow by itself.
 priv fn has_file(path: str) -> bool needs { std.sys.Fs } {
     let found: Option<bool> = try std.sys.Fs.exists(path)
@@ -65,6 +72,53 @@ priv layer NoClone(detail: str): std.sys.Process needs { std.sys.Process } {
     }
 
     ..
+}
+
+/// Git that clones by writing the `files` that belong to the repository. A path starts with the
+/// repository's name, as in `repo/skills/a/SKILL.md`. GitHub's own program is not logged in.
+priv layer FakeClone(files: Vec<(str, str)>): std.sys.Process needs { std.sys.Process, std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program == "gh" { return std.sys.Output { status: std.sys.Exit.Code { code: 1 }, stdout: "", stderr: "not logged in" } }
+        if cmd.args.contains("rev-parse") && cmd.args.contains("HEAD") {
+            return std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: "${FAKE_COMMIT}\n", stderr: "" }
+        }
+        if cmd.args.contains("clone") {
+            let url = cmd.args[cmd.args.len() - 2].replace(".git", "")
+            let name = std.path.file_name(url) ?? ""
+            for (path, text) in files {
+                if !path.starts_with("${name}/") { continue }
+                let file = "${cmd.args[cmd.args.len() - 1]}/${path[name.len + 1..path.len]}"
+                std.sys.Fs.make_dir_all(std.path.parent(file) ?? "/")?
+                std.sys.Fs.write(file, std.bytes.of_str(text))?
+            }
+        }
+        std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: "", stderr: "" }
+    }
+
+    ..
+}
+
+priv const FAKE_COMMIT: str = "0123456789abcdef0123456789abcdef01234567"
+
+/// As a body in [[web]]: the server refuses, because of its rate limit.
+priv const RATE_LIMIT: str = "rate limit"
+
+/// Servers that answer each URL of `routes` with its body, and everything else with 404. A query
+/// does not count.
+priv fn web(routes: Vec<(str, str)>) -> http.ClientStubConfig fails { http.InvalidHeader, std.Malformed } {
+    let config = http.ClientStubConfig.empty()
+    for (url, body) in routes {
+        let path = std.url.parse(url)?.path
+        let headers = http.ClientHeaders.new()
+        if body == RATE_LIMIT { headers.set("x-ratelimit-remaining", "0")? }
+        config = http.ClientStubConfig.with_route(move config, http.StubRoute.ok(.Get, .Exact { path }, if body == RATE_LIMIT { 403 } else { 200 }, headers, std.bytes.of_str(body)))
+    }
+    http.ClientStubConfig.with_default_reply(move config, .Ok { status: 404u16 })
+}
+
+/// The requested URLs that start with `prefix`.
+priv fn urls_from(prefix: str) -> Vec<str> needs { http.ClientStubCtrl } {
+    [request.url.clone() for request in http.ClientStubCtrl.requests() if request.url.starts_with(prefix)]
 }
 
 test "rejects distinct names that share a folder before installing any skill" {
@@ -677,12 +731,13 @@ test "handles read-only locks, global overwrite warnings, and invalid skills-loc
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root = td.path().clone()
         use_temp_home(root, path)?
-        // Upstream writes over the lock and fails when it is read-only. This port replaces the file, so
-        // a folder in its place makes the write fail.
         add_test_skill("$root/source/skills", "alpha")?
-        std.sys.Fs.make_dir_all("$root/project/skills-lock.json/x")?
+        let lock = "$root/project/skills-lock.json"
+        bskills.lock.write_new_file(lock, "{\"version\":2,\"skills\":{}}", 0o444)?
         let r = run_cli(["add", "$root/source", "-a", "universal", "-y"], "$root/project")?
         assert r.status == 1
+        assert r.out.contains("Installed alpha but could not record it in ${lock}")
+        assert std.sys.Fs.read_text(lock)? == "{\"version\":2,\"skills\":{}}"
     }
     provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
         make_skills(["alpha"])?

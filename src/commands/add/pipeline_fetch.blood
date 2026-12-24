@@ -387,7 +387,7 @@ priv fn SourceFetcher.report_rate_limit(f: SourceFetcher, mut spinner: bskills.u
     let warning = f.console.palette.yellow("GitHub API rate limit reached, falling back to git clone (slower)")
     if f.console.quiet || f.in_background { f.console.log_warn(warning) } else { spinner.stop(warning) }
     if bskills.lock.github_token() is .None {
-        f.console.warn_detail(f.console.palette.dim("Tip: run `gh auth login` or set GITHUB_TOKEN to use the fast path."))
+        f.console.diagnostic_detail(f.console.palette.dim("Tip: run `gh auth login` or set GITHUB_TOKEN to use the fast path."))
     }
 }
 
