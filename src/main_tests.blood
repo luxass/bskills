@@ -47,3 +47,17 @@ test "shows the banner to a person but not to an agent" {
         assert std.sys.Stdio.Capture.stdout_text()? == ""
     }
 }
+
+test "sends telemetry also when the command fails" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(person_env()?), std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        for wanted in [0u8, 1] {
+            let ctx = bskills.commands.new_context(["find"], "/project", VERSION)?
+            let status = run_and_flush(mut ctx) { mut ctx =>
+                ctx.telemetry.track(.Find { query: "x", result_count: 0, interactive: false })
+                wanted
+            }
+            assert status == wanted
+        }
+        assert http.ClientStubCtrl.requests().len() == 2
+    }
+}

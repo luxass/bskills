@@ -28,18 +28,24 @@ pub struct Context {
     pub running_agent: Option<str> = .None,
     /// The version of this program.
     pub version: str,
-    // TODO(merge): port/net-sources adds `telemetry: bskills.utils.Telemetry` and
-    // `github: bskills.sources.GitHubApi` (upstream's `withGitHubRepoInfoCache`) here.
+    /// Record events with `ctx.telemetry.track(event)`. The dispatch sends them when the command
+    /// returns or fails, so a command must never end the process itself.
+    pub telemetry: bskills.utils.Telemetry,
+    /// The GitHub API, with what this run learned about it.
+    pub github: bskills.sources.GitHubApi,
 }
 
 /// The context for the command line `args`, run in the folder `cwd`.
 pub fn new_context(args: Vec<str>, cwd: str, version: str) -> Context
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { bskills.core.Diag } {
+    let running_agent = bskills.agents.detect_running_agent()
     Context {
         console: bskills.ui.new_console(args),
         host: bskills.agents.Host.from_env(cwd)?,
         clones: bskills.sources.CloneRoots.new(),
-        running_agent: bskills.agents.detect_running_agent(),
+        telemetry: bskills.utils.Telemetry.new(version, bskills.utils.is_ci(), running_agent, .None),
+        github: bskills.sources.GitHubApi.new(bskills.lock.github_token()),
+        running_agent,
         version: version.clone(),
     }
 }
@@ -58,8 +64,8 @@ pub fn Context.load_config(mut ctx: Context, args: Vec<str>, audit: Option<bool>
     })?
     for warning in loaded.warnings { ctx.console.warn(warning) }
     ctx.policy = bskills.config.runtime_policy(loaded.config, args.contains("--no-telemetry"), audit)
+    ctx.telemetry.configured = ctx.policy.telemetry
     ctx.config = loaded.config.clone()
-    // TODO(merge): apply `ctx.policy.telemetry` to `ctx.telemetry` (upstream's `setTelemetryEnabled`).
 }
 
 /// Prints the logo, unless an AI agent runs this process.
@@ -67,9 +73,10 @@ pub fn Context.print_logo(ctx: Context) needs { std.sys.Stdio } {
     if ctx.running_agent is .None { bskills.commands.print_logo(ctx.console) }
 }
 
-/// Prints `d` as the error that ends a command.
-pub fn print_error(console: bskills.ui.Console, d: bskills.core.Diag) needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("Error: ${console.palette.format_diag(d)}")
+/// Prints `d` as the error that ends a command. The dispatch does this for a failure; a command
+/// calls it only when it has more to print or several errors, and then returns status 1.
+pub fn print_error(palette: bskills.ui.Palette, d: bskills.core.Diag) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Error: ${palette.format_diag(d)}")
 }
 
 /// The error of a command that has no port yet.

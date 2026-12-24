@@ -7,19 +7,24 @@ pub const VERSION: str = "0.1.0"
 /// Runs the command line `args` (without the program's name) in the folder `cwd` and returns the
 /// exit status.
 pub fn run(args: Vec<str>, cwd: str) -> u8 needs { bskills.commands.CommandServices } {
-    let console = bskills.ui.new_console(args)
+    let palette = bskills.ui.new_console(args).palette
     try { run_command_line(args, cwd)? } catch {
-        bskills.core.Diag { code, why, fix } => {
-            bskills.commands.print_error(console, bskills.core.Diag { code, why, fix })
-            1
-        },
-        // The reader of the output has gone, so there is no one to tell.
-        std.sys.IoError { kind: .BrokenPipe, .. } => 1,
-        std.sys.IoError { path, kind } => {
-            std.sys.Stdio.eprintln("Error: ${std.sys.IoError { path, kind }}")
-            1
-        },
+        bskills.core.Diag { code, why, fix } => failed_with_diag(palette, bskills.core.Diag { code, why, fix }),
+        std.sys.IoError { path, kind } => failed_with_io(std.sys.IoError { path, kind }),
     }
+}
+
+/// Prints `d` and answers the exit status of a failure.
+priv fn failed_with_diag(palette: bskills.ui.Palette, d: bskills.core.Diag) -> u8 needs { std.sys.Stdio } {
+    bskills.commands.print_error(palette, d)
+    1
+}
+
+/// Prints `error` and answers the exit status of a failure.
+priv fn failed_with_io(error: std.sys.IoError) -> u8 needs { std.sys.Stdio } {
+    // After a broken pipe the reader of the output has gone, so there is no one to tell.
+    if error.kind != .BrokenPipe { std.sys.Stdio.eprintln("Error: ${error}") }
+    1
 }
 
 priv fn run_command_line(args: Vec<str>, cwd: str) -> u8
@@ -45,8 +50,20 @@ priv fn run_command_line(args: Vec<str>, cwd: str) -> u8
         return 0
     }
     let ctx = bskills.commands.new_context(args, cwd, VERSION)?
-    // TODO(merge): flush `ctx.telemetry` after this, also when the command fails (upstream's `flushTelemetry`).
-    run_command(mut ctx, command, rest)?
+    run_and_flush(mut ctx) { mut ctx =>
+        try { run_command(mut ctx, command, rest)? } catch {
+            // The error comes before the flush, because sending may take seconds.
+            bskills.core.Diag { code, why, fix } => failed_with_diag(console.palette, bskills.core.Diag { code, why, fix }),
+            std.sys.IoError { path, kind } => failed_with_io(std.sys.IoError { path, kind }),
+        }
+    }
+}
+
+/// Runs `command`, which prints its own error, and then sends the telemetry that it tracked.
+priv fn run_and_flush(mut ctx: bskills.commands.Context, command: |mut bskills.commands.Context| -> u8) -> u8 needs { http.Client } {
+    let status = command(mut ctx)
+    ctx.telemetry.flush(bskills.utils.DEFAULT_TELEMETRY_FLUSH_MS)
+    status
 }
 
 /// Runs the command that `name` or its alias stands for.
