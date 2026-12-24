@@ -42,7 +42,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `src/ui/color.test.ts` | 5 | 0 | pending |  |
 | `src/ui/prompts.test.ts` | 3 | 0 | pending |  |
 | `src/ui/search-multiselect.test.ts` | 11 | 0 | pending |  |
-| `src/utils/gitignore.test.ts` | 9 | 0 | pending |  |
+| `src/utils/gitignore.test.ts` | 9 | 9 | ported | the time limit became large inputs without a clock |
 | `src/utils/test-utils.test.ts` | 7 | 0 | n/a | tests upstream's vitest helpers |
 | `tests/agent-profile-paths.test.ts` | 2 | 0 | pending |  |
 | `tests/antigravity-global-install.test.ts` | 14 | 0 | pending |  |

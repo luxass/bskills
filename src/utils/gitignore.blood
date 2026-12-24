@@ -1,0 +1,453 @@
+/// Keeps installed skills out of git through a block of entries between two marker lines in the
+/// project's `.gitignore`. Text outside the markers stays as it is.
+namespace bskills.utils
+
+pub const GITIGNORE_START_MARKER: str = "# skills:start"
+pub const GITIGNORE_END_MARKER: str = "# skills:end"
+
+/// A sibling name that no real skill has, to ask whether a folder ignores all its entries.
+priv const PROBE_NAME: str = "x7f3a9c2e"
+
+/// When sync may edit `.gitignore`. `Auto` leaves it alone for a frozen sync, and in a folder
+/// without git and `.gitignore`.
+@derive(Eq, Show, Copy)
+pub enum GitignoreMode { Auto, Always, Never }
+
+@derive(Eq, Show, Copy)
+pub enum GitignoreStatus {
+    Skipped,
+    Unchanged,
+    Created,
+    Updated,
+    /// The start marker has no end marker.
+    Malformed,
+    /// `.gitignore` is a symlink or not a regular file.
+    Unsafe,
+}
+
+/// An installed path relative to the project.
+@derive(Eq, Show)
+pub struct SyncedSkillPath {
+    pub rel_path: str,
+    /// True for a real folder; false for a symlink or a path that is not on this disk.
+    pub is_dir: bool,
+}
+
+@derive(Eq, Show)
+pub struct GitignoreUpdate {
+    pub status: GitignoreStatus,
+    pub added: Vec<str> = [],
+    pub removed: Vec<str> = [],
+}
+
+/// Where the managed block is in the lines of a file.
+@derive(Eq, Show)
+priv enum BlockSearch {
+    Missing,
+    Malformed,
+    Found { start: u64, end: u64, entries: Vec<str> },
+}
+
+priv struct TextLines {
+    lines: Vec<str>,
+    eol: str,
+}
+
+priv fn split_lines(content: str) -> TextLines {
+    let lines: Vec<str> = [line.clone() for line in content.replace("\r\n", "\n").split("\n")]
+    if lines.len() > 0 && lines[lines.len() - 1] == "" { let _ = lines.pop() ?? "" }
+    TextLines { lines, eol: if content.contains("\r\n") { "\r\n" } else { "\n" } }
+}
+
+priv fn join_lines(lines: [str], eol: str) -> str {
+    let out = ""
+    for i in 0..lines.len() {
+        if i > 0 { out.push(eol) }
+        out.push(lines[i])
+    }
+    out
+}
+
+priv fn find_managed_block(lines: [str]) -> BlockSearch {
+    let start: u64 = 0
+    while start < lines.len() && trim_js(lines[start]) != GITIGNORE_START_MARKER { start += 1 }
+    if start == lines.len() { return .Missing }
+    let entries: Vec<str> = []
+    for i in start + 1..lines.len() {
+        let line = trim_js(lines[i])
+        if line == GITIGNORE_END_MARKER { return .Found { start, end: i, entries } }
+        if line != "" && !line.starts_with("#") { entries.push(line.clone()) }
+    }
+    .Malformed
+}
+
+/// The text without its managed block.
+priv fn strip_managed_block(content: str) -> str {
+    let text = split_lines(content)
+    match find_managed_block(text.lines) {
+        .Found { start, end, .. } => {
+            let kept: Vec<str> = []
+            for i in 0..text.lines.len() { if i < start || i > end { kept.push(text.lines[i].clone()) } }
+            join_lines(kept, text.eol)
+        }
+        .Missing | .Malformed => content.clone(),
+    }
+}
+
+priv fn trim_trailing_blank(mut lines: Vec<str>) {
+    while lines.len() > 0 && trim_js(lines[lines.len() - 1]) == "" { let _ = lines.pop() ?? "" }
+}
+
+/// `existing` with `entries` as its managed block, or `.None` when there is nothing to write: the
+/// block is malformed, or there is no file and no entry. No entries remove the block.
+pub fn update_managed_block(existing: Option<str>, entries: [str]) -> Option<str> {
+    let block: Vec<str> = [GITIGNORE_START_MARKER]
+    for entry in sorted_unique(entries) { block.push(entry.clone()) }
+    block.push(GITIGNORE_END_MARKER.clone())
+    let has_entries = block.len() > 2
+    let .Some(content) = existing else {
+        return if has_entries { .Some("${join_lines(block, "\n")}\n") } else { .None }
+    }
+    let text = split_lines(content)
+    let before: Vec<str> = []
+    let after: Vec<str> = []
+    match find_managed_block(text.lines) {
+        .Malformed => return .None,
+        .Missing => {
+            if !has_entries { return .Some(content.clone()) }
+            for line in text.lines { before.push(line.clone()) }
+            trim_trailing_blank(mut before)
+            if before.len() > 0 { before.push("") }
+        }
+        .Found { start, end, .. } => {
+            for i in 0..start { before.push(text.lines[i].clone()) }
+            for i in end + 1..text.lines.len() { after.push(text.lines[i].clone()) }
+            if !has_entries {
+                let has_before = before.any({ line => trim_js(line) != "" })
+                let has_after = after.any({ line => trim_js(line) != "" })
+                if !has_before && !has_after { return .Some("") }
+                if !has_after {
+                    after = []
+                    trim_trailing_blank(mut before)
+                } else if !has_before {
+                    before = []
+                    let text_start: u64 = 0
+                    while trim_js(after[text_start]) == "" { text_start += 1 }
+                    after = after[text_start..].to_vec()
+                } else if trim_js(before[before.len() - 1]) == "" && trim_js(after[0]) == "" {
+                    let _ = after.remove(0) ?? ""
+                }
+            }
+        }
+    }
+    let out = before
+    if has_entries { for line in block { out.push(line.clone()) } }
+    for line in after { out.push(line.clone()) }
+    .Some("${join_lines(out, text.eol)}${text.eol}")
+}
+
+priv fn sorted_unique(entries: [str]) -> Vec<str> {
+    let sorted: Vec<str> = [entry.clone() for entry in entries]
+    sorted.sort_by_key({ entry => entry.clone() })
+    let out: Vec<str> = []
+    for entry in sorted { if out.len() == 0 || out[out.len() - 1] != entry { out.push(entry.clone()) } }
+    out
+}
+
+@derive(Eq, Show)
+priv enum FileText {
+    Missing,
+    Unsafe,
+    Text { content: str },
+}
+
+/// Reads `path` only when it is a regular file. It never follows a symlink, not even one that
+/// replaces the file during the read, and never waits for a FIFO.
+priv fn read_regular_file(path: str) -> FileText needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        if !(std.sys.Fs.lstat(path)?.kind is .File) { return .Unsafe }
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        let bytes = std.bytes.Bytes.new()
+        let is_file = try read_open_file(fd, mut bytes)
+        std.sys.Fs.close_quiet(move fd)
+        match is_file {
+            .Ok(true) => .Text { content: std.text.from_utf8_lossy(bytes) },
+            .Ok(false) => .Unsafe,
+            .Err(problem) => fail problem.clone(),
+        }
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .Missing,
+        std.sys.IoError { kind: .IsDir, .. } => .Unsafe,
+        std.sys.IoError { kind: .Other { code }, .. } if code == std.os.ELOOP => .Unsafe,
+        _ => ?,
+    }
+}
+
+/// Appends the content of `fd` to `into`. False when `fd` is not a regular file.
+priv fn read_open_file(fd: std.os.Fd, mut into: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(std.sys.Fs.stat_fd(fd)?.kind is .File) { return false }
+    while std.sys.Fs.read_some(fd, mut into)? > 0 {}
+    true
+}
+
+/// Writes `content` to the regular file `path`, which it creates when missing. False when a
+/// symlink or something else stands there; that stays untouched.
+priv fn write_regular_file(path: str, content: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        if std.sys.Fs.exists(path)? && !(std.sys.Fs.lstat(path)?.kind is .File) { return false }
+        let fd = std.sys.Fs.open(path, .ReadWriteCreateNoFollow)?
+        let written = try overwrite_open_file(fd, content)
+        std.sys.Fs.close_quiet(move fd)
+        match written {
+            .Ok(is_file) => is_file,
+            .Err(problem) => fail problem.clone(),
+        }
+    } catch {
+        std.sys.IoError { kind: .IsDir, .. } => false,
+        std.sys.IoError { kind: .Other { code }, .. } if code == std.os.ELOOP => false,
+        _ => ?,
+    }
+}
+
+priv fn overwrite_open_file(fd: std.os.Fd, content: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(std.sys.Fs.stat_fd(fd)?.kind is .File) { return false }
+    std.sys.Fs.truncate(fd, 0)?
+    std.sys.Fs.write_all(fd, content)?
+    true
+}
+
+/// The kind of what stands at `path` itself, or `.None` when nothing can be found there.
+priv fn kind_at(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.lstat(path)?.kind) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// The repository that holds the absolute folder `cwd`: the nearest folder with a `.git` folder,
+/// or the `.git` file of a worktree or submodule.
+pub fn find_git_root(cwd: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = std.path.normalize(cwd)
+    loop {
+        let git_entry: Option<str> = try { .Some(real_path(std.path.join(dir, ".git"))?) } catch { std.sys.IoError { .. } => .None }
+        if git_entry is .Some(_) { return .Some(dir) }
+        let parent = std.path.parent(dir) catch { NotFound {} => return .None }
+        if parent == dir { return .None }
+        dir = parent
+    }
+}
+
+/// `path` relative to `base`, or `.None` when it is `base` itself or outside it.
+priv fn relative_inside(base: str, path: str) -> Option<str> {
+    let rel = std.path.relative(base, path)
+    if rel == "" || rel == "." || rel.starts_with("..") || std.path.is_abs(rel) { .None } else { .Some(rel) }
+}
+
+@derive(Eq, Show, Copy)
+priv enum RuleVerdict { Ignored, Negated, Unmatched }
+
+/// Answers whether the user's own rules ignore a path, from the repository's root down to the
+/// path's folder. The managed block does not count.
+pub struct UserGitignoreChecker {
+    priv top_dir: str,
+    priv cwd: str,
+    priv cwd_content: Option<str>,
+    priv rules: std.Map<str, Vec<GitignoreRule>>,
+}
+
+/// `cwd_content` is the text of the `.gitignore` in `cwd`, both absolute folders.
+pub fn UserGitignoreChecker.new(cwd: str, git_root: Option<str>, cwd_content: Option<str>) -> UserGitignoreChecker {
+    let content: Option<str> = if cwd_content is .Some(text) { .Some(strip_managed_block(text)) } else { .None }
+    UserGitignoreChecker {
+        top_dir: std.path.normalize(git_root ?? cwd),
+        cwd: std.path.normalize(cwd),
+        cwd_content: content.clone(),
+        rules: std.Map.new(),
+    }
+}
+
+/// Reads the rules of `dir` once.
+priv fn UserGitignoreChecker.load(mut c: UserGitignoreChecker, dir: str) needs { std.sys.Fs } {
+    if c.rules.contains(dir) { return }
+    let content = if dir == c.cwd {
+        (c.cwd_content ?? "").clone()
+    } else {
+        match read_regular_file(std.path.join(dir, ".gitignore")) catch { std.sys.IoError { .. } => .Missing } {
+            .Text { content: text } => text.clone(),
+            .Missing | .Unsafe => "",
+        }
+    }
+    c.rules.insert(dir.clone(), parse_gitignore_rules(content))
+}
+
+/// The verdict of the last rule that matches `target`, whose parent folders are not ignored.
+priv fn UserGitignoreChecker.judge(mut c: UserGitignoreChecker, target: str, is_dir: bool) -> RuleVerdict needs { std.sys.Fs } {
+    let verdict: RuleVerdict = .Unmatched
+    let inside = relative_inside(c.top_dir, target) ?? ""
+    let dir = c.top_dir.clone()
+    for part in inside.split("/") {
+        c.load(dir)
+        let rel = std.path.relative(dir, target)
+        for rule in c.rules.get_cloned(dir) ?? [] {
+            if (!rule.dir_only || is_dir) && rule.matches(rel) {
+                verdict = if rule.negated { .Negated } else { .Ignored }
+            }
+        }
+        dir = std.path.join(dir, part)
+    }
+    verdict
+}
+
+/// As git, an ignored parent folder decides for everything inside it.
+priv fn UserGitignoreChecker.evaluate(mut c: UserGitignoreChecker, rel_path: str, is_dir: bool) -> RuleVerdict needs { std.sys.Fs } {
+    let target = std.path.normalize(std.path.join(c.cwd, rel_path))
+    let .Some(inside) = relative_inside(c.top_dir, target) else { return .Unmatched }
+    let parent = c.top_dir.clone()
+    for part in inside.split("/") {
+        parent = std.path.join(parent, part)
+        if parent != target && c.judge(parent, true) is .Ignored { return .Ignored }
+    }
+    c.judge(target, is_dir)
+}
+
+pub fn UserGitignoreChecker.is_path_ignored(mut c: UserGitignoreChecker, rel_path: str, is_dir: bool) -> bool needs { std.sys.Fs } {
+    c.evaluate(rel_path, is_dir) is .Ignored
+}
+
+/// Whether the user's rules already decide about `rel_path`: they ignore it, or they make it an
+/// exception in a folder where they ignore the rest.
+pub fn UserGitignoreChecker.is_covered_by_user_rules(mut c: UserGitignoreChecker, rel_path: str, is_dir: bool) -> bool needs { std.sys.Fs } {
+    match c.evaluate(rel_path, is_dir) {
+        .Ignored => true,
+        .Unmatched => false,
+        .Negated => {
+            let parent = std.path.parent(rel_path) ?? ""
+            parent != "" && parent != "." && c.evaluate(std.path.join(parent, PROBE_NAME), is_dir) is .Ignored
+        }
+    }
+}
+
+priv fn strip_slashes(text: str) -> str {
+    let start: u64 = 0
+    let end = text.len()
+    while start < end && text.byte(start) == '/' { start += 1 }
+    while end > start && text.byte(end - 1) == '/' { end -= 1 }
+    text[start..end].clone()
+}
+
+/// Whether a folder between `cwd` and `dest` is a symlink. Git tracks the link, not what is behind it.
+pub fn has_symlink_parent_dir(dest: str, cwd: str) -> bool needs { std.sys.Fs } {
+    let parent = std.path.parent(dest) ?? "/"
+    let .Some(inside) = relative_inside(cwd, parent) else { return false }
+    let dir = std.path.normalize(cwd)
+    for part in inside.split("/") {
+        dir = std.path.join(dir, part)
+        if kind_at(dir) is .Some(.Symlink) { return true }
+    }
+    false
+}
+
+/// Adds `path`, which counts as a folder only when every mention of it does.
+priv fn add_candidate(mut candidates: Vec<SyncedSkillPath>, rel_path: str, is_dir: bool) {
+    for i in 0..candidates.len() {
+        if candidates[i].rel_path == rel_path {
+            candidates[i].is_dir = candidates[i].is_dir && is_dir
+            return
+        }
+    }
+    candidates.push(SyncedSkillPath { rel_path: rel_path.clone(), is_dir })
+}
+
+/// Those of the absolute `paths` that exist inside `cwd` and that git would see there.
+pub fn collect_installed_paths_for_gitignore(cwd: str, paths: [str]) -> Vec<SyncedSkillPath> needs { std.sys.Fs } {
+    let found: Vec<SyncedSkillPath> = []
+    for dest in paths {
+        let .Some(rel) = relative_inside(cwd, dest) else { continue }
+        let .Some(kind) = kind_at(dest) else { continue }
+        if !has_symlink_parent_dir(dest, cwd) { add_candidate(mut found, rel, kind is .Dir) }
+    }
+    found
+}
+
+/// What sync knows about the skills behind the entries of the managed block.
+pub struct SyncedSkills {
+    pub synced_paths: Vec<SyncedSkillPath>,
+    pub active_names: Vec<str>,
+    pub preserved_names: Vec<str> = [],
+    /// Relative paths that a dry run would remove.
+    pub pruned_paths: Vec<str> = [],
+    /// The skills folders of all agents, relative to the project. Entries elsewhere are kept.
+    pub known_skills_dirs: Vec<str>,
+    /// Whether sync only installs what the lock file names.
+    pub frozen: bool = false,
+    /// Whether to report the change without writing it.
+    pub dry_run: bool = false,
+}
+
+/// Whether sync keeps the entry for `path`, given what stands there now.
+priv fn SyncedSkills.keeps(s: SyncedSkills, path: str, kind: Option<std.sys.FileKind>) -> bool {
+    let parent = std.path.parent(path) ?? ""
+    if !s.known_skills_dirs.contains(if parent == "" { "." } else { parent }) { return true }
+    if kind is .Some(_) { return !(s.dry_run && s.pruned_paths.contains(path)) }
+    // A teammate may have the skill on another disk.
+    let name = std.path.file_name(path) ?? path
+    s.active_names.contains(name) || s.preserved_names.contains(name)
+}
+
+priv fn reconcile_gitignore(
+    cwd: str, paths: [SyncedSkillPath], sync: Option<SyncedSkills>, skip_without_git: bool,
+) -> GitignoreUpdate needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.path.join(cwd, ".gitignore")
+    let git_root = find_git_root(cwd)
+    let existing: Option<str> = match read_regular_file(file)? {
+        .Unsafe => return GitignoreUpdate { status: .Unsafe },
+        .Missing => .None,
+        .Text { content } => .Some(content.clone()),
+    }
+    if skip_without_git && git_root is .None && existing is .None { return GitignoreUpdate { status: .Skipped } }
+    let previous: Vec<str> = match find_managed_block(split_lines(existing ?? "").lines) {
+        .Malformed => return GitignoreUpdate { status: .Malformed },
+        .Missing => [],
+        .Found { entries, .. } => entries.clone(),
+    }
+
+    let candidates: Vec<SyncedSkillPath> = []
+    for path in paths {
+        let rel = strip_slashes(trim_js(path.rel_path))
+        if rel != "" { add_candidate(mut candidates, rel, path.is_dir) }
+    }
+    for entry in previous {
+        let rel = strip_slashes(entry)
+        if rel == "" || (candidates.any({ c => c.rel_path == rel })) { continue }
+        let kind = kind_at(std.path.join(cwd, rel))
+        let keep = if sync is .Some(skills) { skills.keeps(rel, kind) } else { true }
+        if keep { add_candidate(mut candidates, rel, kind is .Some(.Dir)) }
+    }
+
+    let checker = UserGitignoreChecker.new(cwd, git_root, existing)
+    let desired: Vec<str> = []
+    for candidate in candidates {
+        if !checker.is_covered_by_user_rules(candidate.rel_path, candidate.is_dir) { desired.push("/${candidate.rel_path}") }
+    }
+    desired = sorted_unique(desired)
+
+    let .Some(next) = update_managed_block(existing, desired) else { return GitignoreUpdate { status: .Unchanged } }
+    if existing == .Some(next.clone()) { return GitignoreUpdate { status: .Unchanged } }
+    let dry_run = if sync is .Some(skills) { skills.dry_run } else { false }
+    if !dry_run && !write_regular_file(file, next)? { return GitignoreUpdate { status: .Unsafe } }
+    GitignoreUpdate {
+        status: if existing is .None { .Created } else { .Updated },
+        added: [entry.clone() for entry in desired if !previous.contains(entry)],
+        removed: [entry.clone() for entry in previous if !desired.contains(entry)],
+    }
+}
+
+/// Adds installed paths to the managed block, except those that the user's rules cover.
+pub fn add_paths_to_gitignore(cwd: str, paths: [SyncedSkillPath]) -> GitignoreUpdate needs { std.sys.Fs } fails { std.sys.IoError } {
+    if paths.len() == 0 { return GitignoreUpdate { status: .Unchanged } }
+    reconcile_gitignore(cwd, paths, .None, false)?
+}
+
+/// Makes the managed block fit the skills after a sync.
+pub fn update_sync_gitignore(cwd: str, mode: GitignoreMode, skills: SyncedSkills) -> GitignoreUpdate needs { std.sys.Fs } fails { std.sys.IoError } {
+    let is_auto = mode is .Auto
+    if (mode is .Never) || (is_auto && skills.frozen) { return GitignoreUpdate { status: .Skipped } }
+    reconcile_gitignore(cwd, skills.synced_paths, .Some(skills.clone()), is_auto)?
+}
