@@ -58,7 +58,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `tests/direct-download-add.test.ts` | 13 | 0 | pending |  |
 | `tests/dist.test.ts` | 1 | 0 | n/a | npm build output |
 | `tests/download-lock.test.ts` | 6 | 0 | pending |  |
-| `tests/download-source.test.ts` | 13 | 0 | pending |  |
+| `tests/download-source.test.ts` | 13 | 13 | ported |  |
 | `tests/eve-agent.test.ts` | 12 | 0 | pending |  |
 | `tests/flagged-audits.test.ts` | 2 | 0 | pending |  |
 | `tests/git-caller-env.test.ts` | 9 | 0 | pending |  |
