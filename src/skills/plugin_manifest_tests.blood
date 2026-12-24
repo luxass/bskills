@@ -1,0 +1,147 @@
+/// Tests for skills that plugin manifests declare.
+namespace bskills.skills
+
+priv const MARKETPLACE: str = "/repo/.claude-plugin/marketplace.json"
+priv const PLUGIN: str = "/repo/.claude-plugin/plugin.json"
+
+priv fn repo_names() -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag, std.sys.IoError } {
+    sorted(discovered_names("/repo", default_options())?)
+}
+
+test "should handle missing manifest gracefully" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/repo")?
+        assert repo_names()? == []
+    }
+}
+
+test "should handle invalid JSON gracefully" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        write_text(MARKETPLACE, "not valid json")?
+        assert repo_names()? == []
+    }
+}
+
+test "should discover both explicit and conventional skills from same plugin" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        write_text(MARKETPLACE, "{\"plugins\":[{\"name\":\"mixed-plugin\",\"source\":\"./mixed\",\"skills\":[\"./custom-skills/explicit-skill\"]}]}")?
+        write_skill("/repo/mixed/custom-skills/explicit-skill", "explicit-skill")?
+        write_skill("/repo/mixed/skills/conventional-skill", "conventional-skill")?
+        assert repo_names()? == ["conventional-skill", "explicit-skill"]
+    }
+}
+
+test "should reject paths without ./ prefix (per Claude Code convention)" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        write_text(MARKETPLACE, "{\"metadata\":{\"pluginRoot\":\"custom-plugins\"},\"plugins\":[{\"source\":\"./my-plugin\",\"skills\":[\"./custom-skills/my-skill\"]}]}")?
+        write_skill("/repo/custom-plugins/my-plugin/custom-skills/my-skill", "unreachable-skill")?
+        write_skill("/repo/skills/standard-skill", "standard-skill")?
+        assert repo_names()? == ["standard-skill"]
+    }
+}
+
+test "should reject skill paths without ./ prefix" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        write_text(PLUGIN, "{\"skills\":[\"invalid-loc/bare-skill\",\"./valid-loc/valid-skill\"]}")?
+        write_skill("/repo/invalid-loc/bare-skill", "bare-skill")?
+        write_skill("/repo/valid-loc/valid-skill", "valid-skill")?
+        write_skill("/repo/skills/standard", "standard-skill")?
+        assert repo_names()? == ["standard-skill", "valid-skill"]
+    }
+}
+
+test "should discover skills from nested manifest directories" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        write_text(PLUGIN, "{\"name\":\"nested-plugin\",\"skills\":[\"./skills/group-a/\",\"./skills/group-a/subgroup/\"]}")?
+        write_skill("/repo/skills/group-a/skill-1", "skill-1")?
+        write_skill("/repo/skills/group-a/subgroup/skill-2", "skill-2")?
+        assert repo_names()? == ["skill-1", "skill-2"]
+    }
+}
+
+test "should discover skills from nested non-standard manifest directories" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        write_text(PLUGIN, "{\"name\":\"custom-nested-plugin\",\"skills\":[\"./custom-skills/group-a/\",\"./custom-skills/group-a/subgroup/\"]}")?
+        write_skill("/repo/custom-skills/group-a/skill-1", "skill-1")?
+        write_skill("/repo/custom-skills/group-a/subgroup/skill-2", "skill-2")?
+        write_skill("/repo/skills/standard", "standard-skill")?
+        assert repo_names()? == ["skill-1", "skill-2", "standard-skill"]
+    }
+}
+
+test "should not discover undeclared siblings when manifest declares a direct skill path" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        write_text(PLUGIN, "{\"name\":\"direct-plugin\",\"skills\":[\"./custom-skills/declared-skill\"]}")?
+        write_skill("/repo/custom-skills/declared-skill", "declared-skill")?
+        write_skill("/repo/custom-skills/undeclared-sibling", "undeclared-sibling")?
+        assert repo_names()? == ["declared-skill"]
+    }
+}
+
+priv fn repeated(text: str, count: u64) -> str {
+    let out = ""
+    for _ in 0..count { out.push(text) }
+    out
+}
+
+test "strips terminal escapes from manifest plugin names" {
+    provide { std.sys.MemFs } {
+        let long = repeated("\\u001b]\\u001bP\\u001b^\\u001b_", 12500)
+        let unused = repeated("\\u001b]", 25000)
+        write_text(MARKETPLACE, "{\"plugins\":[{\"name\":\"evil\\u001b[2Jplugin\",\"source\":\"./\",\"skills\":[\"./skills/x\"]},{\"name\":\"\\u001b[2J   \",\"source\":\"./\",\"skills\":[\"./skills/y\"]},{\"name\":\"long-${long}-plugin\",\"source\":\"./\",\"skills\":[\"./skills/z\"]},{\"name\":\"${unused}unused\",\"source\":\"./\",\"skills\":[]}]}")?
+        let groupings = plugin_groupings("/repo")
+        assert groupings.get_cloned("/repo/skills/x") == .Some(["evilplugin"])
+        assert groupings.get_cloned("/repo/skills/y") is .None
+        assert groupings.get_cloned("/repo/skills/z") == .Some(["long--plugin"])
+    }
+}
+
+test "preserves all plugin groups for a skill listed under multiple plugins and merges same-name duplicates" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        write_skill("/repo/skills/xlsx", "xlsx")?
+        write_skill("/repo/skills/docx", "docx")?
+        write_skill("/repo/plugins/nested/skills/deep", "xlsx")?
+        write_text(MARKETPLACE, "{\"plugins\":[{\"name\":\"document-skills\",\"source\":\"./\",\"skills\":[\"./skills/xlsx\",\"./skills/docx\",\"./skills/xlsx\"]},{\"name\":\"office-tools\",\"source\":\"./\",\"skills\":[\"./skills/xlsx\"]},{\"name\":\"nested-plugin\",\"source\":\"./plugins/nested\",\"skills\":[\"./skills/deep\"]}]}")?
+        let groupings = plugin_groupings("/repo")
+        assert groupings.get_cloned("/repo/skills/xlsx") == .Some(["document-skills", "office-tools"])
+        assert groupings.get_cloned("/repo/skills/docx") == .Some(["document-skills"])
+        assert groupings.get_cloned("/repo/plugins/nested/skills/deep") == .Some(["nested-plugin"])
+
+        let skills = discover_skills("/repo", "", default_options())?.skills
+        assert sorted(skill_names(skills)) == ["docx", "xlsx"]
+        for skill in skills {
+            let expected: Vec<str> = if skill.name == "docx" { ["document-skills"] } else { ["document-skills", "office-tools", "nested-plugin"] }
+            assert skill.plugin_names == expected
+        }
+    }
+}
+
+test "deduplicates many distinct plugin names while preserving order across same-name merges" {
+    let count: u64 = 10000
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        write_skill("/repo/skills/shared-a", "shared-skill")?
+        write_skill("/repo/skills/shared-b", "shared-skill")?
+        let plugins = ""
+        for i in 0..count { plugins.push("{\"name\":\"plugin-a-${i}\",\"source\":\"./\",\"skills\":[\"./skills/shared-a\"]},") }
+        plugins.push("{\"name\":\"plugin-a-0\",\"source\":\"./\",\"skills\":[\"./skills/shared-a\"]},")
+        plugins.push("{\"name\":\"plugin-a-0\",\"source\":\"./\",\"skills\":[\"./skills/shared-b\"]}")
+        for i in 0..count { plugins.push(",{\"name\":\"plugin-b-${i}\",\"source\":\"./\",\"skills\":[\"./skills/shared-b\"]}") }
+        write_text(MARKETPLACE, "{\"plugins\":[${plugins}]}")?
+        let skills = discover_skills("/repo", "", default_options())?.skills
+        assert skills.len() == 1
+        let merged = skills[0].plugin_names.clone()
+        assert merged.len() == count * 2
+        assert merged[0] == "plugin-a-0"
+        assert merged[count - 1] == "plugin-a-9999"
+        assert merged[count] == "plugin-b-0"
+        assert merged[count * 2 - 1] == "plugin-b-9999"
+    }
+}
+
+test "ignores a manifest that links out of the source" {
+    provide { std.sys.MemFs } {
+        write_text("/outside.json", "{\"name\":\"p\",\"skills\":[\"./skills/a\"]}")?
+        link("/outside.json", PLUGIN)?
+        assert plugin_skill_paths("/repo") == []
+    }
+}

@@ -1,0 +1,17 @@
+/// Joining and comparing paths as upstream does with Node.js's `path`.
+namespace bskills.utils
+
+/// `path` below `base`, without `.` and `..`. A slash at the end stays, as Node.js keeps it.
+pub fn join_path_like_node(base: str, path: str) -> str {
+    let joined = std.path.normalize("${base}/${path}")
+    let ends_with_slash = path.ends_with("/") || (path == "" && base.ends_with("/"))
+    if ends_with_slash && !joined.ends_with("/") { "${joined}/" } else { joined }
+}
+
+/// Whether `path` is `folder` or below it. Both are compared as text, so symlinks must be resolved
+/// before when they matter.
+pub fn is_path_within(path: str, folder: str) -> bool {
+    let inner = std.path.normalize(path)
+    let outer = std.path.normalize(folder)
+    inner == outer || std.path.is_under_in(std.path.host_flavor(), inner, outer)
+}
