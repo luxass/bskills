@@ -87,10 +87,16 @@ priv fn found_value<T>(move lookup: ApiLookup<T>) -> Option<T> {
     }
 }
 
+priv fn github_api_base(host: str) -> str {
+    if host == "github.com" { "https://api.github.com" } else { "https://$host/api/v3" }
+}
+
+priv fn github_headers() -> Vec<(str, str)> { [("Accept", "application/vnd.github.v3+json"), ("User-Agent", "skills-cli")] }
+
 /// Sends one request to the API of `host`, with `token` when it is given.
 priv fn send_github_request(host: str, endpoint: str, token: Option<str>) -> ApiAnswer needs { http.Client } {
-    let base: str = if host == "github.com" { "https://api.github.com" } else { "https://$host/api/v3" }
-    let headers: Vec<(str, str)> = [("Accept", "application/vnd.github.v3+json"), ("User-Agent", "skills-cli")]
+    let base: str = github_api_base(host)
+    let headers: Vec<(str, str)> = github_headers()
     if token is .Some(secret) { headers.push(("Authorization", "Bearer $secret")) }
     let response: http.ClientResponse = fetch_url("$base/$endpoint", headers, GITHUB_FETCH_TIMEOUT_MS, MAX_GITHUB_RESPONSE_BYTES) ?? return .Failed
     if response.is_ok() { return .Body { bytes: response.body } }
@@ -221,6 +227,31 @@ pub fn GitHubApi.fetch_repo_tree(mut api: GitHubApi, owner_repo: str, git_ref: O
         .Found { value } => value.clone(),
         _ => .None,
     }
+}
+
+/// The answer to one request without a login.
+pub struct AnonymousTree {
+    pub tree: Option<RepoTree> = .None,
+    /// GitHub refused the request or cut the list off, so nothing is known about the repository.
+    pub is_incomplete: bool = false,
+    /// How many more requests this address may send, when GitHub said.
+    pub remaining_requests: Option<u64> = .None,
+}
+
+/// All files of the repository at `git_ref`, asked for once and never with a login.
+pub fn fetch_anonymous_tree(owner_repo: str, git_ref: str, host: str, timeout_ms: u64) -> AnonymousTree needs { http.Client } {
+    if !is_github_full_name(owner_repo) { return AnonymousTree {} }
+    let url: str = "${github_api_base(host)}/repos/$owner_repo/git/trees/${encoded_component(git_ref)}?recursive=1"
+    let response: http.ClientResponse = fetch_url(url, github_headers(), timeout_ms, MAX_GITHUB_RESPONSE_BYTES) ?? return AnonymousTree {}
+    let remaining_requests: Option<u64> = match response.headers.get("x-ratelimit-remaining") {
+        .Some(text) => if text.trim() == "0" { .Some(0) } else { bskills.utils.parse_positive_integer(text.trim()) },
+        .None => .None,
+    }
+    if !response.is_ok() { return AnonymousTree { remaining_requests, is_incomplete: response.status == 403 || response.status == 429 } }
+    let listing: TreeResponse = std.json.decode_bytes<TreeResponse>(response.body.view_of()) ?? return AnonymousTree { remaining_requests }
+    if listing.truncated { return AnonymousTree { remaining_requests, is_incomplete: true } }
+    if listing.sha == "" { return AnonymousTree { remaining_requests } }
+    AnonymousTree { remaining_requests, tree: .Some(RepoTree { sha: listing.sha, branch: git_ref.clone(), entries: listing.tree }) }
 }
 
 /// Whether GitHub verified the signature on the commit `sha`. `None` when it did not say.

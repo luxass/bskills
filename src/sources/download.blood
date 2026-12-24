@@ -145,7 +145,7 @@ priv fn file_failure(kind: std.sys.IoKind) -> bskills.core.Diag {
 }
 
 /// Makes a new folder that only this user can open.
-priv fn make_temp_dir(prefix: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { bskills.core.Diag } {
+pub fn make_temp_dir(prefix: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { bskills.core.Diag } {
     let random: Vec<u8> = try { std.sys.Random.bytes(8)? } catch {
         std.os.Errno { .. } => fail bskills.core.diag("SKILLS_SOURCE_FETCH_FAILED", "Could not fetch the download: no random bytes"),
     }

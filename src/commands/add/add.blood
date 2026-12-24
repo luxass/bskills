@@ -1,6 +1,682 @@
-/// Adds skills from a source: `skills add`.
+/// Adds skills from a source: `skills add`. Mirrors upstream's `src/commands/add/add.ts`.
 namespace bskills.commands
 
-pub fn run_add(mut _ctx: Context, _args: Vec<str>) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
-    fail not_ported("add")
+/// Ends `add` with `status`. What went wrong is already printed.
+pub struct AddEnded {
+    priv status: u8,
+}
+
+/// One run of `add`.
+pub struct AddRun {
+    priv options: AddOptions,
+    /// The user accepted critical audit findings with `--yes`.
+    priv explicit_yes: bool,
+    /// Agents that the user or the config named. Their missing project folders are created.
+    priv named_agents: Vec<str> = [],
+    /// The `--json` output so far. It is printed also when the run fails.
+    priv rows: Vec<std.json.Value> = [],
+    /// Folders to remove at the end.
+    priv temp_dirs: Vec<str> = [],
+    priv shown_tip: bool = false,
+}
+
+/// What a finished run gives.
+pub struct AddOutcome {
+    priv status: u8 = 0,
+    /// The agents that got skills. `.None` when nothing was installed or `--json` is on, so that
+    /// there is no offer of the find-skills skill.
+    priv agents: Option<Vec<str>> = .None,
+}
+
+pub fn run_add(mut ctx: Context, args: Vec<str>) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    let parsed = parse_add_options(args)
+    if parsed.errors.len() > 0 {
+        for error in parsed.errors { print_error(ctx.console.palette, error) }
+        // Standard output stays one JSON value.
+        if parsed.options.json { ctx.console.print_result("[]")? }
+        return 1
+    }
+    if !parsed.options.json && !parsed.options.quiet { ctx.print_logo() }
+    ctx.load_config(args, parsed.options.audit)?
+    ctx.add_skills(if parsed.sources.len() > 0 { .Some(parsed.sources[0].clone()) } else { .None }, parsed.options)?
+}
+
+/// Installs skills from `source` and reports it. Returns the exit status.
+pub fn Context.add_skills(mut ctx: Context, source: Option<str>, options: AddOptions) -> u8 needs { CommandServices } fails { std.sys.IoError } {
+    let console = ctx.console.clone()
+    ctx.console.quiet = console.quiet || options.quiet
+    ctx.console.json = console.json || options.json
+    ctx.console.rail_warnings = true
+    let run = AddRun { explicit_yes: options.explicit_yes ?? options.yes, options: options.clone() }
+    let outcome = ctx.run_add_reporting_errors(mut run, source ?? "")
+    for dir in run.temp_dirs { ctx.release_temp_dir(dir) }
+    if options.json {
+        let rows: buf<std.json.Value> = std.buf.new()
+        for row in run.rows { rows.push(row.clone()) }
+        let all: std.json.Value = .List { items: move rows }
+        ctx.console.print_result(std.json.encode_pretty(all))?
+    }
+    let status = outcome.status
+    if outcome.agents is .Some(agents) { status = std.num.max(status, ctx.offer_find_skills(run.options, agents)) }
+    ctx.console.quiet = console.quiet
+    ctx.console.json = console.json
+    ctx.console.rail_warnings = console.rail_warnings
+    status
+}
+
+priv fn Context.run_add_reporting_errors(mut ctx: Context, mut run: AddRun, source: str) -> AddOutcome needs { CommandServices } {
+    try {
+        ctx.prepare_add_options(mut run, source)?
+        ctx.add_from_source(mut run, source)?
+    } catch {
+        AddEnded { status } => AddOutcome { status },
+        InstallCancelled { status } => AddOutcome { status },
+        std.sys.IoError { kind, path } => ctx.report_failed_add(mut run, source, io_diag(std.sys.IoError { kind, path })),
+        bskills.core.Diag { code, why, fix } => ctx.report_failed_add(mut run, source, bskills.core.Diag { code, why, fix }),
+    }
+}
+
+/// Adds the error row of `--json`, and prints it to standard error.
+priv fn AddRun.add_error_row(mut run: AddRun, text: str) needs { std.sys.Stdio } {
+    if !run.options.json { return }
+    std.sys.Stdio.eprintln(text)
+    let row = bskills.lock.empty_object()
+    bskills.lock.set_member(mut row, "status", bskills.lock.json_text("failed"))
+    bskills.lock.set_member(mut row, "error", bskills.lock.json_text(text))
+    run.rows.push(row)
+}
+
+/// Prints `error` and ends the run with status 1.
+pub fn Context.end_with_error(ctx: Context, mut run: AddRun, error: bskills.core.Diag, as_outro: bool = false) -> AddEnded needs { std.sys.Stdio } {
+    let text = ctx.console.palette.format_diag(error)
+    if as_outro { ctx.console.error_outro(ctx.console.palette.red(text)) } else { ctx.console.log_error(text) }
+    run.add_error_row(error.why)
+    AddEnded { status: 1 }
+}
+
+/// Ends the run with status 1 after a message that has no code.
+priv fn AddRun.end_with_text(mut run: AddRun, text: str) -> AddEnded needs { std.sys.Stdio } {
+    run.add_error_row(text)
+    AddEnded { status: 1 }
+}
+
+priv fn Context.show_non_interactive_tip(ctx: Context, mut run: AddRun) needs { std.sys.Stdio } {
+    if run.shown_tip { return }
+    ctx.console.log_message(ctx.console.palette.dim("Tip: use the --yes (-y) and --global (-g) flags to install without prompts."))
+    run.shown_tip = true
+}
+
+priv fn is_git_clone_error(error: bskills.core.Diag) -> bool {
+    ["SKILLS_UNSUPPORTED_GIT_TRANSPORT", "SKILLS_GIT_CLONE_TIMEOUT", "SKILLS_GIT_AUTH_FAILED", "SKILLS_GIT_SAML_SSO_BLOCKED", "SKILLS_GIT_CLONE_FAILED"].any({ code => error.code == code })
+}
+
+/// What may be wrong with the ref in `source`, or `""`.
+priv fn missing_ref_hint(source: str, error: bskills.core.Diag) -> str needs { std.sys.Env, std.sys.Fs } {
+    if error.code != "SKILLS_GIT_CLONE_FAILED" || !bskills.sources.is_missing_ref_error(error.why) { return "" }
+    if bskills.sources.has_github_root_fragment_ref(source) {
+        return "The URL fragment was treated as a Git ref. If you copied a README link, remove the #... part."
+    }
+    let has_slash: Option<bool> = try bskills.sources.may_have_unencoded_ref_slash(source)
+    if has_slash ?? false {
+        return "Only the first path segment after /tree/ was treated as the Git ref. If the branch or tag name contains slashes, write each one as %2F, for example /tree/feature%2Flogin."
+    }
+    ""
+}
+
+/// Reports an error that stopped the run after it started.
+priv fn Context.report_failed_add(ctx: Context, mut run: AddRun, source: str, error: bskills.core.Diag) -> AddOutcome needs { CommandServices } {
+    let palette = ctx.console.palette
+    let text = palette.format_diag(error)
+    let row = error.why.clone()
+    if is_git_clone_error(error) {
+        let hint = missing_ref_hint(source, error)
+        ctx.console.log_error(palette.red("Failed to clone repository"))
+        let lines: Vec<str> = [palette.dim(line) for line in text.split("\n")]
+        if hint != "" { lines.push(palette.dim(hint)) }
+        ctx.console.diagnostic_detail(std.text.join(lines, "\n"))
+        row = "Failed to clone repository\n${error.why}"
+        if hint != "" { row.push("\n${hint}") }
+    } else { ctx.console.log_error(text) }
+    ctx.show_non_interactive_tip(mut run)
+    ctx.console.outro(palette.red("Installation failed"))
+    run.add_error_row(row)
+    AddOutcome { status: 1 }
+}
+
+priv fn Context.report_missing_source(ctx: Context, mut run: AddRun) -> AddEnded needs { std.sys.Stdio } {
+    let palette = ctx.console.palette
+    if ctx.console.quiet {
+        let error = missing_argument("source")
+        if !run.options.json { ctx.console.log_error(palette.format_diag(error)) }
+        return run.end_with_text(palette.format_diag(error))
+    }
+    let banner = palette.bg_red(palette.white(palette.bold(" ERROR ")))
+    for line in [
+        "", "${banner} ${palette.red("Missing required argument: source")}", "",
+        palette.dim("  Usage:"),
+        "    ${palette.cyan("npx skills add")} ${palette.yellow("<source>")} ${palette.dim("[options]")}", "",
+        palette.dim("  Example:"),
+        "    ${palette.cyan("npx skills add")} ${palette.yellow("vercel-labs/agent-skills")}", "",
+    ] { ctx.console.print_line(line) }
+    run.end_with_text("Missing required argument: source")
+}
+
+/// Fills in what the config, `--all` and a running AI agent decide, and refuses options that do not
+/// go together.
+priv fn Context.prepare_add_options(ctx: Context, mut run: AddRun, source: str) needs { CommandServices } fails { AddEnded } {
+    if source == "" { fail ctx.report_missing_source(mut run) }
+    let options = run.options.clone()
+    if options.global is .None && ctx.config.scope is .Some(scope) { options.global = .Some(scope == .Global) }
+    if options.full_depth is .None { options.full_depth = ctx.config.full_depth }
+    let exclude: Vec<str> = ctx.config.exclude.clone() ?? []
+    for pattern in options.exclude { exclude.push(pattern.clone()) }
+    options.exclude = []
+    for pattern in exclude { if !options.exclude.contains(pattern) { options.exclude.push(pattern.clone()) } }
+
+    let is_for_all = (options.global == .Some(true) && options.all) || options.agents.contains("*")
+    if !is_for_all { run.named_agents = options.agents.clone() }
+    if options.subagents.len() > 0 {
+        for agent in bskills.agents.get_subagent_agents() { run.named_agents.push(agent.clone()) }
+    }
+    if options.all {
+        options.skills = ["*"]
+        options.agents = ["*"]
+        options.yes = true
+    }
+    let agents_config = ctx.config.agents.clone() ?? bskills.config.AgentsConfig { }
+    let defaults: Vec<str> = agents_config.default.clone() ?? []
+    if options.agents.len() == 0 && defaults.len() > 0 {
+        options.agents = ctx.allowed_agents(defaults)
+        if options.agents.len() == 0 { fail ctx.end_with_error(mut run, no_target_agents()) }
+        for agent in options.agents { run.named_agents.push(agent.clone()) }
+    }
+    if ctx.running_agent is .Some(name) {
+        options.yes = true
+        if options.agents.len() == 0 {
+            if bskills.agents.agent_id_of_running_agent(name) is .Some(agent) { options.agents = ctx.allowed_agents(ensure_universal_agents([agent.clone()])) }
+        }
+    }
+    run.options = options.clone()
+
+    if options.quiet && (options.json || options.list) {
+        let error = invalid_option_value("--quiet", "used without ${if options.json { "--json" } else { "--list" }}")
+        let text = ctx.console.palette.format_diag(error)
+        if !options.json { ctx.console.log_error(text) }
+        fail run.end_with_text(text)
+    }
+    if options.json && !options.yes { fail run.end_with_text("The --json flag requires --yes (or --all) to run non-interactively.") }
+    if options.json && options.list { fail run.end_with_text("The --json flag cannot be combined with --list.") }
+
+    ctx.console.print_line()
+    if ctx.running_agent is .Some(name) { ctx.console.agent_detected_note(name, "installing") } else {
+        ctx.console.intro(ctx.console.palette.bg_cyan(ctx.console.palette.black(" skills ")))
+        if !std.sys.Stdio.is_tty(0) { ctx.show_non_interactive_tip(mut run) }
+    }
+    // A wrong agent name fails before anything is fetched or asked.
+    if options.agents.len() > 0 && !options.agents.contains("*") {
+        ctx.validate_requested_agents(options.agents) catch { bskills.core.Diag { code, why, fix } => fail ctx.end_with_error(mut run, bskills.core.Diag { code, why, fix }) }
+    }
+}
+
+pub fn AddRun.writes_lock(run: AddRun, config: bskills.config.SkillsConfig) -> bool { run.options.lockfile ?? config.lockfile ?? true }
+
+pub fn AddRun.updates_gitignore(run: AddRun, config: bskills.config.SkillsConfig) -> bool { run.options.gitignore ?? (config.gitignore == .Some(.Always)) }
+
+/// The requested names. None when `*` asks for all.
+pub fn AddRun.requested_skills(run: AddRun) -> Vec<str> { if run.options.skills.contains("*") { [] } else { run.options.skills.clone() } }
+
+/// The agents, scope and mode of an installation.
+pub struct AddTargets {
+    priv final_targets: FinalTargets,
+    /// The user picked the agents in a prompt.
+    priv explicit: bool,
+    priv mode: bskills.agents.InstallMode,
+    priv lock_as_copied: bool,
+}
+
+/// Chooses where to install the skills `names`, and refuses names that cannot be installed together.
+/// `exclusive_prompt` is as in [[AgentRequest]].
+pub fn Context.choose_add_targets(mut ctx: Context, mut run: AddRun, names: Vec<str>, exclusive_prompt: str) -> AddTargets
+    needs { CommandServices } fails { AddEnded, InstallCancelled, bskills.core.Diag, std.sys.IoError } {
+    let options = run.options.clone()
+    let chosen = ctx.choose_target_agents(AgentRequest {
+        agents: options.agents.clone(), yes: options.yes, global: options.global, exclusive_prompt: exclusive_prompt.clone(), may_ask_exclusive: ctx.running_agent is .None,
+    })?
+    if chosen.agents.len() == 0 && options.subagents.len() == 0 { fail ctx.end_with_error(mut run, no_target_agents()) }
+    let final_targets = ctx.finalize_target_agents(chosen, options.subagents, run.named_agents, options.yes)?
+    let locked: Vec<str> = if run.writes_lock(ctx.config) { ctx.locked_skill_names(final_targets.global)? } else { [] }
+    bskills.agents.check_install_names(names, locked)?
+    let resolved = ctx.resolve_install_mode(final_targets.targets, final_targets.global, options.copy, options.symlink, options.yes)?
+    AddTargets { final_targets, explicit: chosen.explicit, mode: resolved.mode, lock_as_copied: resolved.lock_as_copied }
+}
+
+pub fn AddTargets.placement(targets: AddTargets, run: AddRun, plan: InstallPlan) -> InstallPlacement {
+    InstallPlacement {
+        global: targets.final_targets.global, targets: targets.final_targets.targets.clone(), mode: targets.mode,
+        create_all_roots: targets.explicit, create_roots_of: run.named_agents.clone(), skip: plan.blocked(),
+    }
+}
+
+/// Prints the results, and the notice about updates of other skills. `installed` names the skills
+/// that this run wrote.
+pub fn Context.finish_add(ctx: Context, results: Vec<TargetInstallResult>, targets: AddTargets, plan: InstallPlan, installed: Vec<str>) -> u8 needs { CommandServices } {
+    let status = ctx.report_install_results(results, targets.final_targets.agents, targets.final_targets.global)
+    warn_category_conflicts(ctx.console, plan)
+    ctx.finish_with_notice(targets, installed)
+    status
+}
+
+pub fn Context.finish_with_notice(ctx: Context, targets: AddTargets, installed: Vec<str>) needs { CommandServices } {
+    if !ctx.console.quiet {
+        if update_notice(targets.final_targets.global, ctx.host.cwd, installed) is .Some(notice) { ctx.console.log_info(notice) }
+    }
+    ctx.print_done()
+}
+
+pub fn Context.end_all_excluded(ctx: Context, what: str) -> AddEnded needs { std.sys.Stdio } {
+    ctx.console.outro("${what} skills were excluded; nothing was installed.")
+    AddEnded { status: 0 }
+}
+
+priv fn no_matching_skills(requested: Vec<str>, available: Vec<str>) -> bskills.core.Diag {
+    let fix: str = ""
+    if available.len() > 0 {
+        fix = "Available skills:"
+        for name in available { fix.push("\n  - ${name}") }
+    }
+    bskills.core.Diag { code: "SKILLS_NO_MATCHING_SKILLS", why: "No matching skills found for: ${std.text.join(requested, ", ")}", fix }
+}
+
+/// Text from a source without line breaks and terminal escapes.
+priv fn list_entry(label: str, description: str) -> SkillListEntry {
+    SkillListEntry { label: bskills.skills.sanitize_metadata(label), description: bskills.skills.sanitize_metadata(description) }
+}
+
+/// The source as the user should see it.
+priv fn source_text(palette: bskills.ui.Palette, parsed: bskills.core.ParsedSource) -> str {
+    // A URL can hold a token, which must not reach the terminal.
+    let url: str = if parsed.url.contains("@") && parsed.url.contains("://") { without_secrets(parsed.url) } else { parsed.url.clone() }
+    let text: str = if parsed.kind == .Local { parsed.local_path.clone() ?? parsed.url.clone() } else { url }
+    if parsed.git_ref is .Some(git_ref) { text.push(" @ ${palette.yellow(git_ref)}") }
+    if parsed.subpath is .Some(subpath) { if subpath != "" { text.push(" (${subpath})") } }
+    if parsed.skill_filter is .Some(filter) { text.push(" ${palette.dim("@")}${palette.cyan(filter)}") }
+    text
+}
+
+/// What GitHub says about the repository of `parsed`; `.None` for other sources and hidden ones.
+priv fn Context.repo_info_of(mut ctx: Context, parsed: bskills.core.ParsedSource) -> Option<bskills.sources.GitHubRepoInfo> needs { CommandServices } {
+    if parsed.kind != .Github { return .None }
+    let slug = bskills.sources.owner_repo_of(parsed) ?? return .None
+    if bskills.sources.parse_owner_repo(slug) is .None { return .None }
+    ctx.github.fetch_repo_info(slug)
+}
+
+/// `parsed` with the name that its repository has now.
+priv fn Context.follow_repo_rename(ctx: Context, parsed: bskills.core.ParsedSource, info: Option<bskills.sources.GitHubRepoInfo>) -> bskills.core.ParsedSource needs { std.sys.Stdio } {
+    let .Some(known) = info else { return parsed.clone() }
+    let moved = bskills.sources.with_canonical_github_repo(parsed, known.full_name)
+    let before = bskills.sources.owner_repo_of(parsed) ?? ""
+    let now = bskills.sources.owner_repo_of(moved) ?? ""
+    if std.text.lower(before) != std.text.lower(now) { ctx.console.log_info("${ctx.console.palette.cyan(before)} has moved to ${ctx.console.palette.cyan(now)}") }
+    moved
+}
+
+/// What was fetched from a source, and the skills to install from it.
+priv struct AddSource {
+    priv fetched: FetchedSource,
+    priv resolved: ResolvedSkills,
+    priv selected: Vec<SourceSkill>,
+    /// Requests that gave no skill, each with whether an exclusion is the reason.
+    priv skipped: Vec<(str, bool)>,
+    priv is_private: Option<bool>,
+    /// GitHub did not say whether the repository is public.
+    priv is_privacy_unknown: bool,
+    /// Skills from a download URL have no repository to name.
+    priv is_download: bool,
+}
+
+/// Prepares skills from Notion, if `source` is one. Gives the folder to install from instead.
+priv fn Context.prepare_notion_source(mut ctx: Context, mut run: AddRun, source: str) -> Option<PreparedNotionSource>
+    needs { CommandServices } fails { AddEnded, bskills.core.Diag } {
+    let prepared: PreparedNotionSource = if parse_notion_skill_url(source) is .Some(page_id) { ctx.prepare_notion_skill(page_id)? } else if is_notion_source(source) {
+        ctx.prepare_notion_packs(NotionPackRequest { yes: run.options.yes, list: run.options.list, names: run.options.skills.clone() })? ?? fail AddEnded { status: 0 }
+    } else { return .None }
+    run.temp_dirs.push(prepared.temp_dir.clone())
+    run.options.skills = ["*"]
+    .Some(prepared)
+}
+
+/// Fetches `source`, chooses skills and installs them.
+priv fn Context.add_from_source(mut ctx: Context, mut run: AddRun, source: str) -> AddOutcome
+    needs { CommandServices } fails { AddEnded, InstallCancelled, bskills.core.Diag, std.sys.IoError } {
+    let palette = ctx.console.palette
+    let notion = ctx.prepare_notion_source(mut run, source)?
+    let spinner = ctx.console.spinner()
+    spinner.start("Parsing source…")
+    let effective: str = if notion is .Some(prepared) { prepared.root_dir.clone() } else { source.clone() }
+    let parsed = bskills.sources.parse_add_source(effective)?
+    let label: str = if notion is .Some(prepared) {
+        if prepared.pack_count is .Some(count) { "${count} selected Notion ${bskills.ui.pluralize(count, "pack")}" } else { "Notion page" }
+    } else { source_text(palette, parsed) }
+    spinner.stop("Source: ${label}")
+
+    if parsed.skill_filter is .Some(filter) { if !run.options.skills.contains(filter) { run.options.skills.push(filter.clone()) } }
+    let is_download = parsed.kind == .Download || notion is .Some(_)
+    if parsed.kind == .WellKnown {
+        if run.options.json { fail run.end_with_text("--json is not yet supported for well-known skill sources.") }
+        if ctx.add_well_known_skills(mut run, parsed.url)? is .Some(outcome) { return AddOutcome { status: outcome.status, agents: outcome.agents.clone() } }
+        is_download = true
+    }
+    if parsed.kind == .Local {
+        let path = parsed.local_path.clone() ?? parsed.url.clone()
+        spinner.start("Validating local path…")
+        if !std.sys.Fs.exists(path)? {
+            spinner.stop(palette.red("Path not found"))
+            fail ctx.end_with_error(mut run, bskills.core.diag("SKILLS_LOCAL_PATH_NOT_FOUND", "Local path does not exist: ${path}"), true)
+        }
+        spinner.stop("Local path validated")
+    }
+    let added = ctx.fetch_and_select(mut run, parsed, notion, is_download)?
+    ctx.install_added(mut run, move added)?
+}
+
+priv fn Context.fetch_and_select(mut ctx: Context, mut run: AddRun, asked: bskills.core.ParsedSource, notion: Option<PreparedNotionSource>, is_download: bool) -> AddSource
+    needs { CommandServices } fails { AddEnded, InstallCancelled, bskills.core.Diag } {
+    let options = run.options.clone()
+    let info = ctx.repo_info_of(asked)
+    let include_internal = options.include_internal ?? (
+        includes_named_internal_skills(options.skills) || bskills.skills.should_install_internal_skills() || ctx.config.include_internal == .Some(true)
+    )
+    let has_exclusions = options.exclude.len() > 0
+    let resolved = ctx.resolve_skills(asked, ResolveOptions {
+        include_internal, full_depth: options.full_depth ?? false, requested_skills: options.skills.clone(), are_patterns: true,
+        exclude: options.exclude.clone(), names_only: options.list && has_exclusions, git: ctx.policy.git.clone(),
+    })?
+    if resolved.temp_dir is .Some(dir) { run.temp_dirs.push(dir.clone()) }
+    if notion is .Some(prepared) { resolved.downloads = .Some(prepared.downloads.clone()) }
+
+    let is_snapshot = resolved.blob_tree is .Some(_)
+    let is_chosen_from_snapshot = is_snapshot && has_exclusions
+    if resolved.skills.len() == 0 && !is_chosen_from_snapshot {
+        ctx.console.log_step(ctx.console.palette.red("No skills found"))
+        fail ctx.end_with_error(mut run, bskills.core.diag("SKILLS_NO_VALID_SKILLS", "No valid skills found. Skills require a SKILL.md with name and description."), true)
+    }
+    let requested = run.requested_skills()
+    let discovered: Vec<bskills.core.Skill> = if is_chosen_from_snapshot { resolved.blob_candidates.clone() } else { plain_skills(resolved.skills) }
+    let selection = select_add_skills(discovered, if options.list { [] } else { requested.clone() }, options.exclude)
+    if selection.available.len() == 0 && (options.list || requested.len() == 0) {
+        ctx.console.log_step("All discovered skills were excluded")
+        fail ctx.end_all_excluded("All discovered")
+    }
+    if !is_snapshot || is_chosen_from_snapshot {
+        ctx.console.log_step("Found ${ctx.console.palette.green("${selection.available.len()}")} ${bskills.ui.pluralize(selection.available.len(), "skill")}")
+    }
+    let parsed = ctx.follow_repo_rename(asked, info)
+
+    if options.list {
+        let entries: Vec<SkillListEntry> = [SkillListEntry {
+            plugin_names: skill.plugin_names.clone(), ..list_entry(bskills.skills.skill_display_name(skill), skill.description)
+        } for skill in selection.available]
+        show_skill_list(ctx.console, entries, "Use --skill <name> to install specific skills")
+        fail AddEnded { status: 0 }
+    }
+    let selected = if is_chosen_from_snapshot { resolved.skills.clone() } else { with_content(resolved.skills, selection.selected) }
+    let chosen = ctx.choose_skills(mut run, selected, selection)?
+    AddSource {
+        fetched: FetchedSource { parsed, resolved: .Some(resolved.clone()) }, resolved, selected: chosen, skipped: selection.skipped.clone(),
+        is_private: match info { .Some(known) => known.private, .None => .None },
+        is_privacy_unknown: match info { .Some(known) => known.private is .None, .None => false },
+        is_download,
+    }
+}
+
+/// The skills to install out of `selected`: all of them, or those that the user picks.
+priv fn Context.choose_skills(mut ctx: Context, mut run: AddRun, selected: Vec<SourceSkill>, selection: AddSelection) -> Vec<SourceSkill>
+    needs { CommandServices } fails { AddEnded, InstallCancelled } {
+    if run.requested_skills().len() > 0 {
+        if run.options.json {
+            for (name, is_excluded) in selection.skipped { run.rows.push(skipped_row(name, if is_excluded { "Excluded by --exclude" } else { "No matching skill found in source" })) }
+        }
+        if selected.len() == 0 {
+            let missing: Vec<str> = [name.clone() for (name, is_excluded) in selection.skipped if !is_excluded]
+            if missing.len() == 0 { fail ctx.end_all_excluded("All requested") }
+            let error = no_matching_skills(missing, [bskills.skills.skill_display_name(skill) for skill in selection.available])
+            ctx.console.log_error(ctx.console.palette.format_diag(error))
+            fail AddEnded { status: 1 }
+        }
+        let names: Vec<str> = [ctx.console.palette.cyan(bskills.skills.skill_display_name(source.skill)) for source in selected]
+        ctx.console.log_info("Selected ${selected.len()} ${bskills.ui.pluralize(selected.len(), "skill")}: ${std.text.join(names, ", ")}")
+        return selected.clone()
+    }
+    if run.options.skills.contains("*") || selected.len() == 1 || run.options.yes {
+        log_auto_selected_skills(ctx.console, [list_entry(bskills.skills.skill_display_name(source.skill), source.skill.description) for source in selected])
+        return selected.clone()
+    }
+    let answer = ctx.console.search_multiselect(bskills.ui.SearchOptions {
+        message: "Select skills to install", items: skill_prompt_items(plain_skills(selected)), required: true, max_visible: 20, searchable: true, show_detail: true,
+        show_selected_summary: false, select_groups: selected.any({ source => source.skill.plugin_names.len() > 0 }), select_all: true,
+    })
+    let .Some(places) = answer else { fail cancel_installation(ctx.console) }
+    [selected[i].clone() for i in 0..selected.len() if places.contains("${i}")]
+}
+
+/// One item per skill and plugin, grouped by plugin. The value is the place of the skill.
+priv fn skill_prompt_items(skills: Vec<bskills.core.Skill>) -> Vec<bskills.ui.SearchItem> {
+    let entries: Vec<(u64, str)> = []
+    for i in 0..skills.len() {
+        for plugin in skills[i].plugin_names { entries.push((i, plugin.clone())) }
+        if skills[i].plugin_names.len() == 0 { entries.push((i, "")) }
+    }
+    // Skills without a plugin come last.
+    entries.sort_by_key({ entry => "${if entry.1 == "" { "1" } else { "0" }}${std.text.lower(entry.1)}\n${std.text.lower(bskills.skills.skill_display_name(skills[entry.0]))}" })
+    let has_groups = entries.any({ entry => entry.1 != "" })
+    [bskills.ui.SearchItem {
+        value: "${at}", label: bskills.skills.skill_display_name(skills[at]), detail: skills[at].description.clone(),
+        group: if !has_groups { "" } else if plugin == "" { "Other" } else { bskills.ui.kebab_to_title(plugin) },
+    } for (at, plugin) in entries]
+}
+
+/// What the audits say about the selected skills.
+priv struct AddAudit {
+    priv data: Map<str, Map<str, bskills.security.PartnerAudit>>,
+    priv is_flagged: bool = false,
+    priv critical: Vec<SourceSkill> = [],
+}
+
+/// Fetches and shows the audits of a public repository. The skills go by their upstream names, never
+/// by the name of `--rename`. No answer is no failure.
+priv fn Context.audit_added(ctx: Context, run: AddRun, added: AddSource, selected: Vec<SourceSkill>) -> AddAudit needs { CommandServices } {
+    let audit = AddAudit { data: Map.new() }
+    let .Some(repo) = bskills.sources.owner_repo_of(added.fetched.parsed) else { return audit }
+    if run.options.bypass_audit || !bskills.security.is_audit_enabled(ctx.policy, ctx.telemetry) { return audit }
+    if added.is_privacy_unknown { ctx.console.log_warn(ctx.console.palette.format_diag(bskills.security.audit_skipped(repo))) }
+    if added.is_private != .Some(false) { return audit }
+    let slugs: Vec<str> = [source_skill_name(source.skill) for source in selected]
+    let answer = bskills.security.fetch_audit_data(repo, slugs, ctx.policy, ctx.telemetry, bskills.security.DEFAULT_AUDIT_TIMEOUT_MS)
+    let .Some(data) = answer else { return audit }
+    let audited: Vec<bskills.security.AuditedSkill> = [bskills.security.AuditedSkill {
+        slug: source_skill_name(source.skill), display_name: bskills.skills.skill_display_name(source.skill),
+    } for source in selected]
+    let lines = bskills.security.build_security_lines(ctx.console.palette, data, audited, repo)
+    if lines.len() > 0 { ctx.console.security_note(std.text.join(lines, "\n"), "Security Risk Assessments") }
+    AddAudit {
+        is_flagged: bskills.security.has_flagged_audits(data, slugs),
+        critical: [source.clone() for source in selected if bskills.security.has_critical_audits(data, [source_skill_name(source.skill)])],
+        data: data.clone(),
+    }
+}
+
+/// Critical findings need a person who agrees: an answer at the terminal, or `--yes`.
+priv fn Context.refuse_critical_skills(ctx: Context, mut run: AddRun, added: AddSource, audit: AddAudit) needs { std.sys.Stdio } fails { AddEnded } {
+    let can_ask = !run.options.yes && std.sys.Stdio.is_tty(0)
+    if audit.critical.len() == 0 || can_ask || run.explicit_yes { return }
+    let repo = bskills.sources.owner_repo_of(added.fetched.parsed) ?? return
+    let url = if audit.critical.len() == 1 { bskills.security.skill_audit_url(repo, source_skill_name(audit.critical[0].skill)) } else { bskills.security.source_audit_base_url(repo) }
+    let names: Vec<str> = [bskills.skills.sanitize_metadata(bskills.skills.skill_display_name(source.skill)) for source in audit.critical]
+    fail ctx.end_with_error(mut run, bskills.security.audits_blocked(names, url))
+}
+
+priv fn Context.install_added(mut ctx: Context, mut run: AddRun, move added: AddSource) -> AddOutcome
+    needs { CommandServices } fails { AddEnded, InstallCancelled, bskills.core.Diag, std.sys.IoError } {
+    let selected = apply_rename(added.selected, run.options.rename) catch { bskills.core.Diag { code, why, fix } => fail ctx.end_with_error(mut run, bskills.core.Diag { code, why, fix }) }
+    let names: Vec<str> = [bskills.skills.skill_display_name(source.skill) for source in selected]
+    let targets = ctx.choose_add_targets(mut run, names, project_exclusive_prompt(ctx.console.palette, "eve", plain_skills(selected)))?
+    let global = targets.final_targets.global
+    let items: Vec<SummaryItem> = [SummaryItem {
+        name: source.skill.name.clone(), plugin_name: if source.skill.plugin_names.len() > 0 { .Some(source.skill.plugin_names[0].clone()) } else { .None },
+    } for source in selected]
+    let plan = ctx.render_install_summary(items, SummaryOptions {
+        targets: targets.final_targets.targets.clone(), mode: targets.mode, global, interactive: !run.options.yes, by_plugin: true,
+    })?
+
+    let audit = ctx.audit_added(run, added, selected)
+    ctx.refuse_critical_skills(mut run, added, audit)?
+    ctx.confirm_proceed(run.options.yes, confirm_proceed_message(plan, audit.is_flagged), !audit.is_flagged)?
+
+    let spinner = ctx.console.spinner()
+    spinner.start("Installing skills…")
+    let results = ctx.install_to_targets(selected, targets.placement(run, plan))?
+    spinner.stop("Installation complete")
+
+    if !added.is_download {
+        ctx.track_source_install(added.fetched, selected, InstallReport {
+            agents: targets.final_targets.agents.clone(), global, metadata: run.options.metadata.clone(), is_private: .Some(added.is_private),
+        })
+    }
+    let hashes: Map<str, str> = if run.options.json || !global { ctx.hash_installed(selected, results) } else { Map.new() }
+    let status = ctx.lock_added(run, added, selected, targets, results, hashes)
+    if run.updates_gitignore(ctx.config) && !global { ctx.ignore_installed_skills(results) }
+
+    if run.options.json {
+        for source in selected { run.rows.push(added_row(added, source, targets, results, hashes, audit)) }
+        let has_failure = results.any({ r => !r.result.success }) || added.skipped.any({ entry => !entry.1 }) ||
+            names.any({ name => !(results.any({ r => r.skill == name })) })
+        return AddOutcome { status: if has_failure { 1 } else { status } }
+    }
+    let written: Vec<str> = [source.skill.name.clone() for source in selected]
+    AddOutcome { status: std.num.max(status, ctx.finish_add(results, targets, plan, written)), agents: .Some(targets.final_targets.agents.clone()) }
+}
+
+/// The hash of each skill that was installed, by name. One that cannot be read has none.
+priv fn Context.hash_installed(ctx: Context, selected: Vec<SourceSkill>, results: Vec<TargetInstallResult>) -> Map<str, str> needs { std.sys.Fs } {
+    let hashes: Map<str, str> = Map.new()
+    for source in selected {
+        let name = bskills.skills.skill_display_name(source.skill)
+        if !(results.any({ r => r.result.success && r.skill == name })) { continue }
+        let hash: Option<str> = try ctx.source_skill_hash(source)
+        if hash is .Some(known) { hashes.insert(name, known.clone()) }
+    }
+    hashes
+}
+
+/// Records what was installed. Returns 1 when the lock could not be written.
+priv fn Context.lock_added(
+    mut ctx: Context, run: AddRun, added: AddSource, selected: Vec<SourceSkill>, targets: AddTargets, results: Vec<TargetInstallResult>, hashes: Map<str, str>,
+) -> u8 needs { CommandServices } {
+    let successful: Vec<TargetInstallResult> = [r.clone() for r in results if r.result.success]
+    if !run.writes_lock(ctx.config) || successful.len() == 0 { return 0 }
+    if targets.final_targets.global {
+        let has_repo = !added.is_download && bskills.sources.owner_repo_of(added.fetched.parsed) is .Some(_)
+        if !has_repo && added.fetched.parsed.kind != .Local && added.resolved.downloads is .None { return 0 }
+        let installed: Vec<SourceSkill> = [source.clone() for source in selected if successful.any({ r => r.skill == bskills.skills.skill_display_name(source.skill) })]
+        return ctx.report_lock_write_failures(ctx.record_global_lock(added.fetched, installed, targets.lock_as_copied), bskills.lock.global_lock_path())
+    }
+    let installed: Vec<InstalledSource> = []
+    for source in selected {
+        let name = bskills.skills.skill_display_name(source.skill)
+        if hashes.lookup(name) is .Some(hash) { installed.push(InstalledSource { source: source.clone(), hash: hash.clone(), subagents: locked_subagents(successful, name) }) }
+    }
+    ctx.report_lock_write_failures(ctx.record_project_lock(added.fetched, installed, Map.new(), targets.lock_as_copied), bskills.lock.local_lock_path(ctx.host.cwd))
+}
+
+priv fn skipped_row(name: str, reason: str) -> std.json.Value {
+    let row = bskills.lock.empty_object()
+    bskills.lock.set_member(mut row, "name", bskills.lock.json_text(name))
+    bskills.lock.set_member(mut row, "status", bskills.lock.json_text("skipped"))
+    bskills.lock.set_member(mut row, "reason", bskills.lock.json_text(reason))
+    row
+}
+
+/// The `--json` element for one selected skill.
+priv fn added_row(added: AddSource, source: SourceSkill, targets: AddTargets, results: Vec<TargetInstallResult>, hashes: Map<str, str>, audit: AddAudit) -> std.json.Value {
+    let name = bskills.skills.skill_display_name(source.skill)
+    let own: Vec<TargetInstallResult> = [r.clone() for r in results if r.skill == name]
+    if own.len() == 0 { return skipped_row(name, "Conflicts with a category directory") }
+    let row = bskills.lock.empty_object()
+    bskills.lock.set_member(mut row, "name", bskills.lock.json_text(name))
+    if own.find_index({ r => !r.result.success }) is .Some(at) {
+        bskills.lock.set_member(mut row, "status", bskills.lock.json_text("failed"))
+        bskills.lock.set_member(mut row, "error", bskills.lock.json_text(own[at].result.error.clone() ?? "Installation failed"))
+        return row
+    }
+    let written = own[own.find_index({ r => !r.result.missing_agent_project_directory }) ?? 0].result.clone()
+    let parsed = added.fetched.parsed.clone()
+    let repo = bskills.sources.owner_repo_of(parsed)
+    let place: str = if !added.is_download && repo is .Some(slug) { slug.clone() } else if parsed.kind == .Local { parsed.local_path.clone() ?? parsed.url.clone() } else { parsed.url.clone() }
+    bskills.lock.set_member(mut row, "status", bskills.lock.json_text("installed"))
+    bskills.lock.set_member(mut row, "source", bskills.lock.json_text(place))
+    bskills.lock.set_member(mut row, "ref", json_text_or_null(parsed.git_ref))
+    bskills.lock.set_member(mut row, "hash", json_text_or_null(if hashes.lookup(name) is .Some(hash) { .Some(hash.clone()) } else { .None }))
+    bskills.lock.set_member(mut row, "path", bskills.lock.json_text(written.canonical_path.clone() ?? written.path.clone()))
+    bskills.lock.set_member(mut row, "scope", bskills.lock.json_text(if targets.final_targets.global { "global" } else { "project" }))
+    bskills.lock.set_member(mut row, "agents", json_texts([r.agent_name() for r in own if !r.result.skipped]))
+    bskills.lock.set_member(mut row, "mode", bskills.lock.json_text(written.mode.id()))
+    let security: std.json.Value = if bskills.security.build_json_security(audit.data, source_skill_name(source.skill), repo) is .Some(found) {
+        std.json.Value.parse(std.json.encode(found)) ?? .Null
+    } else { .Null }
+    bskills.lock.set_member(mut row, "security", security)
+    if added.resolved.blob_fallback is .Some(reason) {
+        let fallback = bskills.lock.empty_object()
+        bskills.lock.set_member(mut fallback, "reason", bskills.lock.json_text(match reason { .RateLimited => "rate-limited", .TreeUnavailable => "tree-unavailable" }))
+        bskills.lock.set_member(mut row, "fallback", fallback)
+    }
+    row
+}
+
+/// Offers the find-skills skill once, after an installation at a terminal. A failure to ask does not
+/// count against the installation. Returns the exit status.
+pub fn Context.offer_find_skills(mut ctx: Context, options: AddOptions, agents: Vec<str>) -> u8 needs { CommandServices } {
+    if !std.sys.Stdio.is_tty(0) || options.yes { return 0 }
+    try { ctx.ask_for_find_skills(options, agents)? } catch {
+        bskills.core.Diag { .. } => 0,
+        std.sys.IoError { .. } => 0,
+    }
+}
+
+priv fn Context.ask_for_find_skills(mut ctx: Context, options: AddOptions, agents: Vec<str>) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    let prompt = bskills.lock.FIND_SKILLS_PROMPT
+    if bskills.lock.is_prompt_dismissed(prompt)? { return 0 }
+    let has_find_skills = bskills.agents.is_skill_installed("find-skills", bskills.agents.get_agent(bskills.agents.UNIVERSAL_AGENT_ID) ?? return 0, true, ctx.host)
+    for id in agents {
+        if bskills.agents.get_agent(id) is .Some(spec) { if bskills.agents.is_skill_installed("find-skills", spec, true, ctx.host) { has_find_skills = true } }
+    }
+    if has_find_skills {
+        ctx.dismiss_find_skills()?
+        return 0
+    }
+    let palette = ctx.console.palette
+    ctx.console.print_line()
+    ctx.console.log_message(palette.dim("One-time prompt - you won't be asked again if you dismiss."))
+    let answer = ctx.console.confirm("Install the ${palette.cyan("find-skills")} skill? It helps your agent discover and suggest skills.")
+    ctx.dismiss_find_skills()?
+    let .Some(wants) = answer else { return 0 }
+    if !wants {
+        ctx.console.log_message(palette.dim("You can install it later with: npx skills add vercel-labs/skills@find-skills"))
+        return 0
+    }
+    let chosen: Vec<str> = [id.clone() for id in agents if !agent_has(id, { spec => spec.exclude_from_find_skills })]
+    if chosen.len() == 0 { return 0 }
+    ctx.console.print_line()
+    ctx.console.log_step("Installing find-skills skill…")
+    // The config of the first installation, such as its exclusions, does not apply to this one.
+    let config = ctx.config.clone()
+    ctx.config = bskills.config.SkillsConfig { }
+    defer ctx.config = config.clone()
+    ctx.add_skills(.Some("vercel-labs/skills"), AddOptions {
+        skills: ["find-skills"], global: .Some(true), yes: true, explicit_yes: .Some(false), bypass_audit: options.bypass_audit, agents: chosen,
+    })?
+}
+
+priv fn Context.dismiss_find_skills(ctx: Context) needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    if bskills.lock.dismiss_prompt(bskills.lock.FIND_SKILLS_PROMPT)? is .Some(warning) { ctx.console.warn(warning) }
 }
