@@ -259,3 +259,30 @@ pub fn migratable_legacy_skills_dirs(global: bool, host: Host) -> Vec<str> needs
 priv fn push_unique(mut items: Vec<str>, item: str) {
     if !items.contains(item) { items.push(item.clone()) }
 }
+
+/// The names of Eve's subagents in `cwd`, sorted. A project without them has none.
+pub fn get_eve_subagents(cwd: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(join_path(cwd, EVE_SUBAGENTS_DIR))? } catch { std.sys.IoError { .. } => return [] }
+    let names: Vec<str> = []
+    for entry in entries {
+        if entry.kind == .Dir { names.push(entry.name.clone()) }
+    }
+    names.sort()
+    names
+}
+
+/// The skills folder of an Eve subagent. The name is sanitized, so it cannot leave the project.
+pub fn get_eve_subagent_skills_dir(subagent: str, cwd: str) -> str {
+    join_path(cwd, "$EVE_SUBAGENTS_DIR/${bskills.skills.sanitize_name(subagent)}/skills")
+}
+
+/// Every existing subagent skills folder in `cwd`, with the agent it belongs to.
+pub fn get_all_subagent_skills_dirs(cwd: str) -> Vec<AgentDir> needs { std.sys.Fs } {
+    let dirs: Vec<AgentDir> = []
+    for agent in get_subagent_agents() {
+        for subagent in get_eve_subagents(cwd) {
+            dirs.push(AgentDir { agent: agent.clone(), dir: get_eve_subagent_skills_dir(subagent, cwd) })
+        }
+    }
+    dirs
+}

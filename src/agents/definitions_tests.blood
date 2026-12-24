@@ -239,3 +239,65 @@ test "a broken symlink does not make an agent detected" {
         assert !detect_installed_agents(test_host()).contains("cursor")
     }
 }
+
+test "exposes declarative agent capability helpers cleanly" {
+    assert spec_of("claude-code")?.supports_global_install()
+    assert !spec_of("eve")?.supports_global_install() && !spec_of("promptscript")?.supports_global_install()
+    assert get_subagent_agents() == ["eve"] && get_own_canonical_agents() == ["eve"]
+    assert get_use_supported_agents() == ["claude-code", "codex", "sarvam-code"]
+    assert spec_of("claude-code")?.use_command == .Some("claude")
+    assert spec_of("replit")?.exclude_from_find_skills
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let dirs = agent_skills_dirs(true, test_host())
+        assert dirs.contains(AgentDir { agent: "claude-code", dir: "/tmp/home/.claude/skills" })
+        assert !dirs.any({ entry => entry.agent == "eve" })
+        std.sys.Fs.make_dir_all("/tmp/project/agent/subagents/helper")?
+        assert get_all_subagent_skills_dirs("/tmp/project")
+            == [AgentDir { agent: "eve", dir: "/tmp/project/agent/subagents/helper/skills" }]
+    }
+}
+
+test "registers universal and XDG-backed agents with expected global and discovery paths" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let host = test_host()
+        let shared = "/tmp/home/.agents/skills"
+        for id in ["fx", "zencoder", "pi", "sarvam-code", "goose", "qoder-cn"] {
+            let spec = spec_of(id)?
+            assert spec.skills_dir == ".agents/skills" && spec.global_dir(host) == .Some(shared.clone())
+            assert spec.is_universal() && spec.reads_canonical_globally()
+        }
+        assert get_visible_universal_agents().contains("fx") && !get_visible_universal_agents().contains("qoder-cn")
+        assert get_universal_agents().contains("fx") && !get_non_universal_agents().contains("fx")
+        assert !is_valid_agent_id("kimi-cli")
+        for id in ["kimi-code-cli", "cline", "cursor", "antigravity-cli"] {
+            assert spec_of(id)?.global_dir(host) == .Some(shared.clone())
+        }
+        assert spec_of("antigravity")?.global_dir(host) == .Some("/tmp/home/.gemini/config/skills")
+        assert spec_of("universal")?.global_dir(host) == .Some("/tmp/home/.config/agents/skills")
+
+        for (id, project_dir) in [("forgecode", ".forge/skills"), ("jazz", ".jazz/skills")] {
+            let spec = spec_of(id)?
+            assert !spec.is_universal() && spec.reads_canonical_globally()
+            assert spec.base_dir(true, host) == shared && spec.base_dir(false, host) == "/tmp/project/$project_dir"
+        }
+        for id in ["cortex", "hermes-agent", "ona", "openclaw"] {
+            assert spec_of(id)?.is_universal() && !spec_of(id)?.reads_canonical_globally()
+        }
+        assert !spec_of("replit")?.supports_global_install() && !spec_of("replit")?.reads_canonical_globally()
+    }
+    let known = agent_project_skill_dirs()
+    for name in [
+        "augment", "autohand", "codestudio", "commandcode", "cortex", "crush", "devin", "goose", "grok", "hermes",
+        "junie", "kimchi", "kiro", "mcpjam", "minimax", "mux", "ona", "openhands", "pochi", "posit/assistant",
+        "qoder", "qwen", "reasonix", "roo", "rovodev", "tabnine/agent", "vibe", "windsurf", "zcode", "zencoder",
+    ] { assert known.contains(".$name/skills") }
+}
+
+test "does not read the canonical directory globally for standalone Antigravity IDE" {
+    assert !spec_of("antigravity")?.reads_canonical_globally()
+    for id in ["antigravity-cli", "codex", "github-copilot"] { assert spec_of(id)?.reads_canonical_globally() }
+}
+
+test "fixture agents still differ in global support" {
+    assert spec_of("claude-code")?.supports_global_install() && !spec_of("promptscript")?.supports_global_install()
+}

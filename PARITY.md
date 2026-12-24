@@ -14,7 +14,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `e2e/package.e2e.ts` | 8 | 0 | n/a | npm tarball |
 | `e2e/rename.e2e.ts` | 6 | 0 | pending |  |
 | `e2e/well-known.e2e.ts` | 3 | 0 | pending |  |
-| `src/agents/definitions.test.ts` | 14 | 11 | partial | capability helpers, path table and discovery cases need the installer and discovery |
+| `src/agents/definitions.test.ts` | 14 | 12 | partial | path table is ported except its `parseUseOptions` checks; the discovery case needs discovery |
 | `src/agents/detect.test.ts` | 4 | 4 | ported |  |
 | `src/api/search.test.ts` | 3 | 0 | pending |  |
 | `src/cli.test.ts` | 3 | 0 | pending |  |
@@ -44,8 +44,8 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `src/ui/search-multiselect.test.ts` | 11 | 0 | pending |  |
 | `src/utils/gitignore.test.ts` | 9 | 9 | ported | the time limit became large inputs without a clock |
 | `src/utils/test-utils.test.ts` | 7 | 0 | n/a | tests upstream's vitest helpers |
-| `tests/agent-profile-paths.test.ts` | 2 | 0 | pending |  |
-| `tests/antigravity-global-install.test.ts` | 14 | 0 | pending |  |
+| `tests/agent-profile-paths.test.ts` | 2 | 0 | partial | install and list parts are tested in `installer_tests.blood`; removal and the API are not ported |
+| `tests/antigravity-global-install.test.ts` | 14 | 1 | partial | the other cases run the `add` command |
 | `tests/api.test.ts` | 34 | 0 | pending |  |
 | `tests/blob-fallback-output.test.ts` | 5 | 0 | pending |  |
 | `tests/blob-fallback-reason.test.ts` | 1 | 0 | pending |  |
@@ -59,24 +59,24 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `tests/dist.test.ts` | 1 | 0 | n/a | npm build output |
 | `tests/download-lock.test.ts` | 6 | 0 | pending |  |
 | `tests/download-source.test.ts` | 13 | 0 | pending |  |
-| `tests/eve-agent.test.ts` | 12 | 0 | pending |  |
+| `tests/eve-agent.test.ts` | 12 | 12 | ported |  |
 | `tests/flagged-audits.test.ts` | 2 | 0 | pending |  |
 | `tests/git-caller-env.test.ts` | 9 | 0 | pending |  |
 | `tests/git-transport-allowlist.test.ts` | 7 | 0 | pending |  |
 | `tests/github-rename.test.ts` | 1 | 0 | pending |  |
 | `tests/github-repo-info.test.ts` | 2 | 0 | pending |  |
-| `tests/global-agent-skip.test.ts` | 8 | 0 | pending |  |
+| `tests/global-agent-skip.test.ts` | 8 | 1 | partial | the other cases need the `add` command |
 | `tests/install-from-lock.test.ts` | 23 | 0 | pending |  |
-| `tests/installer-symlink.test.ts` | 12 | 0 | pending |  |
+| `tests/installer-symlink.test.ts` | 12 | 11 | partial | the well-known copy case is ported except its hash check, which needs the `add` command |
 | `tests/license-checker-execution.test.ts` | 2 | 0 | n/a | npm licence tooling |
-| `tests/list-installed.test.ts` | 7 | 0 | pending |  |
+| `tests/list-installed.test.ts` | 7 | 7 | ported |  |
 | `tests/local-lock.test.ts` | 11 | 0 | pending |  |
 | `tests/lock-commit-pin.test.ts` | 11 | 0 | pending |  |
 | `tests/networking-perf.test.ts` | 4 | 0 | pending |  |
 | `tests/parallel-source-fetch.test.ts` | 6 | 0 | pending |  |
 | `tests/plugin-manifest-discovery.test.ts` | 11 | 0 | pending |  |
 | `tests/private-repo-add-security.test.ts` | 5 | 0 | pending |  |
-| `tests/reasonix-agent.test.ts` | 4 | 0 | pending |  |
+| `tests/reasonix-agent.test.ts` | 4 | 4 | ported |  |
 | `tests/remove-telemetry-source.test.ts` | 4 | 0 | pending |  |
 | `tests/rename-telemetry.test.ts` | 9 | 0 | pending |  |
 | `tests/rename.test.ts` | 3 | 0 | pending |  |
@@ -98,6 +98,6 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `tests/update-placement.test.ts` | 3 | 0 | pending |  |
 | `tests/update.test.ts` | 36 | 0 | pending |  |
 | `tests/use-security-audits.test.ts` | 7 | 0 | pending |  |
-| `tests/wellknown-eve.test.ts` | 5 | 0 | pending |  |
+| `tests/wellknown-eve.test.ts` | 5 | 0 | pending | every case runs the `add` or `update` command |
 | `tests/wellknown-provider.test.ts` | 33 | 0 | pending |  |
 | `tests/wellknown-update.test.ts` | 9 | 0 | pending |  |
