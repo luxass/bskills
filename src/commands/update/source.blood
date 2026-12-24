@@ -1,0 +1,249 @@
+/// Builds and compares the sources of locked skills. Mirrors upstream's
+/// `src/commands/update/source.ts`.
+namespace bskills.commands
+
+/// Where a lock entry says that a skill came from. An empty text is a missing field.
+@derive(Eq, Show)
+pub struct UpdateSource {
+    pub source: str,
+    pub source_url: str = "",
+    /// The page of a well-known source.
+    pub source_base_url: str = "",
+    pub source_type: str = "",
+    pub git_ref: Option<str> = .None,
+    pub skill_path: str = "",
+}
+
+pub fn UpdateSource.of_local(entry: bskills.lock.LocalLockEntry) -> UpdateSource {
+    UpdateSource {
+        source: entry.source.clone(), source_url: (entry.source_url ?? "").clone(), source_type: entry.source_type.clone(),
+        git_ref: entry.git_ref.clone(), skill_path: (entry.skill_path ?? "").clone(),
+    }
+}
+
+pub fn UpdateSource.of_global(entry: bskills.lock.GlobalLockEntry) -> UpdateSource {
+    UpdateSource {
+        source: entry.source.clone(), source_url: entry.source_url.clone(), source_base_url: (entry.source_base_url ?? "").clone(),
+        source_type: entry.source_type.clone(), git_ref: entry.git_ref.clone(), skill_path: (entry.skill_path ?? "").clone(),
+    }
+}
+
+priv fn is_bare_shorthand(source: str) -> bool {
+    !source.contains(":") && !source.starts_with(".") && !source.starts_with("/")
+}
+
+priv fn is_generic_git(source_type: str) -> bool { source_type == "git" || source_type == "gitlab" }
+
+/// The folder of a `SKILL.md` path; "" for the root.
+priv fn skill_folder_of(skill_path: str) -> str {
+    let path = normalize_skill_path(skill_path)
+    let lower = std.text.ascii_lower_str(path)
+    if lower == "skill.md" { return "" }
+    if lower.ends_with("/skill.md") { path = path[0..path.len - 9].clone() }
+    if path.ends_with("/") { path[0..path.len - 1].clone() } else { path }
+}
+
+/// Whether the parser can tell a folder at the end of `source` from the repository and the ref.
+priv fn supports_appended_subpath(source: str, skill_path: str) -> bool {
+    // A `#` would start a ref.
+    if skill_path.contains("#") { return false }
+    if source.starts_with("git@") || source.starts_with("ssh://") || source.ends_with(".git") { return false }
+    if source.starts_with("https://") || source.starts_with("http://") {
+        // GitLab reads more path parts as nested groups.
+        let url = std.url.parse(source) ?? return false
+        return url.host == "github.com"
+    }
+    true
+}
+
+/// `text` with `to` instead of a leading `prefix`, whose letter case does not matter.
+priv fn replace_prefix(text: str, prefix: str, to: str) -> str {
+    if !std.text.ascii_lower_str(text).starts_with(prefix) { return text.clone() }
+    "${to}${text[prefix.len..text.len]}"
+}
+
+/// The `owner/repo` on GitHub.com that `source` names, in lower case.
+priv fn github_repo_of(source: str, allow_shorthand: bool) -> Option<str> {
+    let address = replace_prefix(source, "git@github.com:", "ssh://git@github.com/")
+    address = replace_prefix(address, "www.github.com/", "https://github.com/")
+    address = replace_prefix(address, "github.com/", "https://github.com/")
+    let repo = source.clone()
+    match (try std.url.parse(address)) {
+        .Ok(url) => {
+            let host = std.text.ascii_lower_str(url.host)
+            let is_ssh_over_https = url.scheme == "ssh" && host == "ssh.github.com" && url.port == .Some(443)
+            let is_public = (host == "github.com" || host == "www.github.com") && (url.scheme == "http" || url.scheme == "https" || url.scheme == "ssh")
+                && (url.port is .None || (url.scheme == "ssh" && url.port == .Some(22)))
+            if (!is_public && !is_ssh_over_https) || (url.query ?? "") != "" || (url.fragment ?? "") != "" { return .None }
+            repo = if url.path.len > 0 { url.path[1..url.path.len].clone() } else { "" }
+        },
+        .Err(_) => { if !allow_shorthand { return .None } },
+    }
+    if repo.ends_with("/") { repo = repo[0..repo.len - 1].clone() }
+    if std.text.ascii_lower_str(repo).ends_with(".git") { repo = repo[0..repo.len - 4].clone() }
+    if bskills.sources.is_github_full_name(repo) { .Some(std.text.ascii_lower_str(repo)) } else { .None }
+}
+
+/// Whether `source`, as typed for `update --source`, names the source of `entry`.
+pub fn matches_update_source(entry: UpdateSource, source: str) -> bool needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
+    if source == "" { return false }
+    if source == entry.source_url || source == entry.source_base_url { return true }
+    // An old generic entry has only a short name, which would now mean GitHub.
+    if !(is_generic_git(entry.source_type) && is_bare_shorthand(source)) && source == entry.source { return true }
+    let entry_url = if entry.source_url != "" { entry.source_url.clone() } else { entry.source.clone() }
+    if (entry.source_type == "github" || entry.source_type == "git") && entry.source != "" {
+        if github_repo_of(entry_url, entry.source_type == "github") is .Some(repo) { return github_repo_of(source, true) == .Some(repo) }
+    }
+    let lower = std.text.ascii_lower_str(source)
+    if is_generic_git(entry.source_type) && (lower.starts_with("https://") || lower.starts_with("http://")) {
+        let parsed = bskills.sources.parse_source(source)?
+        return parsed.kind.id() == entry.source_type && parsed.git_ref is .None && parsed.subpath is .None && parsed.skill_filter is .None
+            && parsed.url == entry_url
+    }
+    false
+}
+
+pub fn format_source_input(source: str, git_ref: Option<str>) -> str {
+    let name = git_ref ?? ""
+    if name == "" { source.clone() } else { "${source}#${bskills.sources.encode_uri_component(name)}" }
+}
+
+/// The page on GitHub that shows what changed between two commits.
+pub fn github_compare_url(clone_source: str, installed: Option<str>, upstream: Option<str>) -> Option<str> {
+    let old = installed ?? ""
+    let new = upstream ?? ""
+    if old == new || !bskills.sources.is_commit_sha(old) || !bskills.sources.is_commit_sha(new) { return .None }
+    let repo = github_repo_of(clone_source, false) ?? return .None
+    .Some("https://github.com/${repo}/compare/${old}..${new}")
+}
+
+/// `.None` for an old generic Git entry with only a short name, which would lead to GitHub.
+priv fn UpdateSource.local_source(entry: UpdateSource) -> Option<str> {
+    if entry.source_url != "" { return .Some(entry.source_url.clone()) }
+    if entry.source == "" || (is_generic_git(entry.source_type) && is_bare_shorthand(entry.source)) { return .None }
+    .Some(entry.source.clone())
+}
+
+priv fn UpdateSource.global_source(entry: UpdateSource, prefer_url: bool) -> Option<str> {
+    if entry.source_type != "" && entry.source_type != "github" { return entry.local_source() }
+    if prefer_url && entry.source_url != "" { return .Some(entry.source_url.clone()) }
+    if entry.source == "" { .None } else { .Some(entry.source.clone()) }
+}
+
+priv fn UpdateSource.with_skill_folder(entry: UpdateSource, source: Option<str>) -> Option<str> {
+    let base = source ?? return .None
+    let folder = if entry.skill_path == "" || !supports_appended_subpath(base, entry.skill_path) { "" } else { skill_folder_of(entry.skill_path) }
+    .Some(format_source_input(if folder == "" { base } else { "${base}/${folder}" }, entry.git_ref))
+}
+
+/// What to clone for a project lock entry.
+pub fn UpdateSource.local_clone_source(entry: UpdateSource) -> Option<str> {
+    let source = entry.local_source() ?? return .None
+    if entry.source_type != "github" || !is_bare_shorthand(source) { return .Some(source) }
+    let repo = if source.ends_with(".git") { source[0..source.len - 4].clone() } else { source }
+    .Some("https://github.com/${repo}.git")
+}
+
+pub fn UpdateSource.uses_full_depth(entry: UpdateSource) -> bool {
+    if entry.skill_path == "" { return false }
+    let source = entry.global_source(false) ?? return false
+    !supports_appended_subpath(source, entry.skill_path)
+}
+
+/// The skill's folder, when the source text cannot hold it and the clone must be searched there.
+pub fn UpdateSource.locked_subpath(entry: UpdateSource) -> Option<str> {
+    if !entry.uses_full_depth() { return .None }
+    let folder = skill_folder_of(entry.skill_path)
+    if folder == "" { .None } else { .Some(folder) }
+}
+
+/// What to install from for a global lock entry.
+pub fn UpdateSource.global_install_source(entry: UpdateSource) -> Option<str> {
+    entry.with_skill_folder(entry.global_source(entry.skill_path == ""))
+}
+
+/// What to install from for a project lock entry.
+pub fn UpdateSource.local_install_source(entry: UpdateSource) -> Option<str> { entry.with_skill_folder(entry.local_source()) }
+
+/// `value` for a shell command that a person copies, or `.None` when no quoting is safe. Windows
+/// users may paste into cmd.exe or PowerShell, so there a value must be safe in both.
+pub fn shell_quote(value: str, shell: std.path.PathFlavor) -> Option<str> {
+    for c in ["\t", "\r", "\n", "\u{2028}", "\u{2029}"] { if value.contains(c) { return .None } }
+    let text = bskills.skills.strip_terminal_escapes(value)
+    if text == "" { return .None }
+    if is_safe_unquoted(text) { return .Some(text) }
+    if shell is .Posix { return .Some("'${text.replace("'", "'\\''")}'") }
+    if text.ends_with("\\") { return .None }
+    for c in text.chars() {
+        if !bskills.utils.is_letter_mark_or_number(c) && !" ._:/@+#'\\-".contains(std.text.from_scalar(c)) { return .None }
+    }
+    .Some("\"${text}\"")
+}
+
+priv fn is_safe_unquoted(text: str) -> bool {
+    for i in 0..text.len {
+        let b = text.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '_' || b == '.' || b == '/' { continue }
+        if i == 0 || !(b == ':' || b == '@' || b == '+' || b == '-') { return false }
+    }
+    true
+}
+
+/// A skill to name in a reinstall command.
+@derive(Eq, Show)
+pub struct ReinstallSkill {
+    pub name: str,
+    /// The source's name for a skill that was installed with `--rename`.
+    pub skill_name: Option<str> = .None,
+    pub is_copy: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct ReinstallCommands {
+    pub commands: Vec<str> = [],
+    /// Skills whose names cannot be written safely.
+    pub omitted: Vec<ReinstallSkill> = [],
+}
+
+priv fn quote_reinstall_arg(value: str, shell: std.path.PathFlavor) -> Option<str> {
+    let clean = bskills.skills.strip_terminal_escapes(value)
+    // These would be an option, or all skills.
+    if clean.starts_with("-") || clean == "*" { return .None }
+    shell_quote(value, shell)
+}
+
+/// The commands that install `skills` again.
+pub fn build_reinstall_commands(source: str, skills: Vec<ReinstallSkill>, is_global: bool, shell: std.path.PathFlavor) -> ReinstallCommands {
+    let quoted_source = quote_reinstall_arg(source, shell) ?? return ReinstallCommands { omitted: skills.clone() }
+    // `--rename` takes one skill, so each renamed skill has its own command.
+    let groups: Vec<Vec<ReinstallSkill>> = []
+    for skill in skills {
+        let at: Option<u64> = if (skill.skill_name ?? "") != "" { .None } else {
+            groups.find_index({ group => (group[0].skill_name ?? "") == "" && group[0].is_copy == skill.is_copy })
+        }
+        if at is .Some(i) { groups[i].push(skill.clone()) } else { groups.push([skill.clone()]) }
+    }
+    let result = ReinstallCommands {}
+    for group in groups {
+        let rename = ""
+        if (group[0].skill_name ?? "") != "" {
+            match quote_reinstall_arg(group[0].name, shell) {
+                .Some(name) => rename = " --rename ${name}",
+                .None => { result.omitted.push(group[0].clone()); continue },
+            }
+        }
+        let names: Vec<str> = []
+        for skill in group {
+            let original = skill.skill_name ?? ""
+            match quote_reinstall_arg(if original == "" { skill.name.clone() } else { original }, shell) {
+                .Some(name) => names.push(name),
+                .None => result.omitted.push(skill.clone()),
+            }
+        }
+        if names.len() == 0 { continue }
+        let copy = if group[0].is_copy { " --copy" } else { "" }
+        let scope = if is_global { " -g" } else { "" }
+        result.commands.push("npx skills add ${quoted_source} --skill ${std.text.join(names, " ")}${rename}${copy}${scope} -y")
+    }
+    result
+}
