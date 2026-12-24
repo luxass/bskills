@@ -1,0 +1,77 @@
+/// Colours and the few cursor controls. No other file writes a raw terminal escape for output.
+namespace bskills.ui
+
+/// Whether output has colours. Follows https://no-color.org; `args` are the command's arguments.
+pub fn color_enabled(args: Vec<str>) -> bool needs { std.sys.Env, std.sys.Stdio } {
+    if env_is_set("NO_COLOR") || args.contains("--no-color") { return false }
+    if env_is_set("FORCE_COLOR") || args.contains("--color") || env_is_set("CI") { return true }
+    std.sys.Stdio.is_tty(1) && (std.sys.Env.var("TERM") ?? "") != "dumb"
+}
+
+priv fn env_is_set(name: str) -> bool needs { std.sys.Env } { (std.sys.Env.var(name) ?? "") != "" }
+
+/// Styles text, or leaves it alone when colours are off.
+@derive(Eq, Show, Copy)
+pub struct Palette {
+    pub enabled: bool,
+}
+
+/// `text` between the codes `open` and `close`. A `close` inside `text` ends an inner style that
+/// shares it, so `reopen` follows it.
+priv fn Palette.styled(palette: Palette, open: str, close: str, reopen: str, text: str) -> str {
+    if !palette.enabled { return text.clone() }
+    let end = "\x1b[${close}m"
+    let inner = if text.contains(end) { text.replace(end, "${reopen}") } else { text.clone() }
+    "\x1b[${open}m${inner}${end}"
+}
+
+priv fn Palette.colored(palette: Palette, code: str, text: str) -> str { palette.styled(code, "39", "\x1b[${code}m", text) }
+
+pub fn Palette.bold(palette: Palette, text: str) -> str { palette.styled("1", "22", "\x1b[22m\x1b[1m", text) }
+pub fn Palette.dim(palette: Palette, text: str) -> str { palette.styled("2", "22", "\x1b[22m\x1b[2m", text) }
+pub fn Palette.underline(palette: Palette, text: str) -> str { palette.styled("4", "24", "\x1b[4m", text) }
+pub fn Palette.inverse(palette: Palette, text: str) -> str { palette.styled("7", "27", "\x1b[7m", text) }
+pub fn Palette.strikethrough(palette: Palette, text: str) -> str { palette.styled("9", "29", "\x1b[9m", text) }
+pub fn Palette.black(palette: Palette, text: str) -> str { palette.colored("30", text) }
+pub fn Palette.red(palette: Palette, text: str) -> str { palette.colored("31", text) }
+pub fn Palette.green(palette: Palette, text: str) -> str { palette.colored("32", text) }
+pub fn Palette.yellow(palette: Palette, text: str) -> str { palette.colored("33", text) }
+pub fn Palette.blue(palette: Palette, text: str) -> str { palette.colored("34", text) }
+pub fn Palette.magenta(palette: Palette, text: str) -> str { palette.colored("35", text) }
+pub fn Palette.cyan(palette: Palette, text: str) -> str { palette.colored("36", text) }
+pub fn Palette.gray(palette: Palette, text: str) -> str { palette.colored("90", text) }
+pub fn Palette.bg_cyan(palette: Palette, text: str) -> str { palette.styled("46", "49", "\x1b[46m", text) }
+
+/// The code that starts the style `code`, for text that ends with `Palette.reset`; "" without colours.
+priv fn Palette.start(palette: Palette, code: str) -> str { if palette.enabled { "\x1b[${code}m" } else { "" } }
+
+pub fn Palette.reset(palette: Palette) -> str { palette.start("0") }
+pub fn Palette.start_bold(palette: Palette) -> str { palette.start("1") }
+
+/// A grey that shows on light and dark backgrounds, for less important text.
+pub fn Palette.start_dim(palette: Palette) -> str { palette.start("38;5;102") }
+
+/// A lighter grey, for ordinary text.
+pub fn Palette.start_text(palette: Palette) -> str { palette.start("38;5;145") }
+pub fn Palette.start_cyan(palette: Palette) -> str { palette.start("36") }
+pub fn Palette.start_yellow(palette: Palette) -> str { palette.start("33") }
+
+/// The six greys of the logo, light to dark.
+pub fn Palette.logo_grays(palette: Palette) -> Vec<str> {
+    [palette.start("38;5;${code}") for code in [250u64, 248, 245, 243, 240, 238]]
+}
+
+/// Moves the cursor to the start of the line and erases it; "" when standard output is no terminal.
+pub fn clear_line() -> str needs { std.sys.Stdio } { if std.sys.Stdio.is_tty(1) { "\r\x1b[K" } else { "" } }
+
+/// Goes up `rows` rows and erases from there on; "" for no rows.
+priv fn erase_rows(rows: u64) -> str { if rows == 0 { "" } else { "\x1b[${rows}A\x1b[J" } }
+
+priv const HIDE_CURSOR: str = "\x1b[?25l"
+priv const SHOW_CURSOR: str = "\x1b[?25h"
+
+/// A diagnostic with its code, and its fix below: upstream's `formatError`.
+pub fn Palette.format_diag(palette: Palette, d: bskills.core.Diag) -> str {
+    let head = "${palette.bold(palette.red("[${d.code}]"))} ${d.why}"
+    if d.fix == "" { head } else { "${head}\n${palette.dim("╰▶")} ${palette.dim("fix:")} ${d.fix}" }
+}

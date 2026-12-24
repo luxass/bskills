@@ -13,10 +13,6 @@ pub enum Scope { Project, Global }
 @derive(Eq, Show, Copy)
 pub enum PlacementMode { Auto, Symlink, Copy }
 
-/// When `.gitignore` entries are kept for project skills.
-@derive(Eq, Show, Copy)
-pub enum GitignoreMode { Auto, Always, Never }
-
 /// What happens when a source has two skills of one name.
 @derive(Eq, Show, Copy)
 pub enum DuplicatesPolicy { First, Error }
@@ -59,7 +55,7 @@ pub struct SkillsConfig {
     pub telemetry: Option<bool> = .None,
     pub mode: Option<PlacementMode> = .None,
     pub lockfile: Option<bool> = .None,
-    pub gitignore: Option<GitignoreMode> = .None,
+    pub gitignore: Option<bskills.utils.GitignoreMode> = .None,
     pub audit: Option<AuditConfig> = .None,
     pub full_depth: Option<bool> = .None,
     pub include_internal: Option<bool> = .None,

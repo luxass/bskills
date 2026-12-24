@@ -1,0 +1,232 @@
+namespace bskills.ui
+
+priv fn item(value: str, group: str) -> SearchItem { SearchItem { value: value.clone(), label: value.clone(), group: group.clone() } }
+
+priv fn labelled(value: str, label: str) -> SearchItem { SearchItem { value: value.clone(), label: label.clone() } }
+
+priv fn skill_items() -> Vec<SearchItem> {
+    [
+        item("ask-matt", "Engineering"),
+        item("tdd", "Engineering"),
+        item("kmp-module-setup", "Team Mobile"),
+        item("kmp-test-seams", "Team Mobile"),
+        item("loose-skill", ""),
+    ]
+}
+
+priv fn grouped_prompt(select_all: bool = false) -> SearchPrompt {
+    let items: Vec<SearchItem> = [skill.clone() for skill in skill_items() if skill.group != ""]
+    new_search_prompt(SearchOptions { message: "Select skills", items, select_groups: true, select_all })
+}
+
+/// The prompt as text without colours, on a terminal that does not tell its height.
+priv fn frame_text(prompt: SearchPrompt) -> str {
+    std.text.join(search_frame(prompt, Palette { enabled: false }, ScreenSize {}), "\n")
+}
+
+priv fn type_text(mut prompt: SearchPrompt, text: str) {
+    for c in text.chars() {
+        let one = ""
+        one.push_char(c)
+        let _ = press_search_key(mut prompt, .Text { text: one })
+    }
+}
+
+priv fn press_all(mut prompt: SearchPrompt, keys: Vec<Key>) {
+    for key in keys { let _ = press_search_key(mut prompt, key) }
+}
+
+priv fn all_indexes(items: Vec<SearchItem>) -> Vec<u64> { [i for i in 0..items.len()] }
+
+test "grouped search helpers: groups items and keeps ungrouped items as plain rows" {
+    let entries = build_search_entries(skill_items(), all_indexes(skill_items()), true, [])
+    assert entries == [
+        .Group { name: "Engineering", items: [0, 1], collapsed: false },
+        .Item { index: 0 },
+        .Item { index: 1 },
+        .Group { name: "Team Mobile", items: [2, 3], collapsed: false },
+        .Item { index: 2 },
+        .Item { index: 3 },
+        .Item { index: 4 },
+    ]
+}
+
+test "grouped search helpers: deselects a group only when every shown item is already selected" {
+    let selected: Vec<str> = ["ask-matt"]
+    toggle_items(mut selected, skill_items(), [0, 1])
+    assert selected == ["ask-matt", "tdd"]
+    toggle_items(mut selected, skill_items(), [0, 1])
+    assert selected == []
+}
+
+test "searchMultiselect with groups and search: collapses and expands with ←/→ when no query is active and toggles the hint while filtering" {
+    let prompt = grouped_prompt()
+    assert frame_text(prompt).contains("←→ collapse/expand")
+    press_all(mut prompt, [.Left])
+    assert !frame_text(prompt).contains("ask-matt")
+    press_all(mut prompt, [.Right])
+    assert frame_text(prompt).contains("ask-matt")
+    type_text(mut prompt, "k")
+    assert !frame_text(prompt).contains("←→ collapse/expand")
+    press_all(mut prompt, [.Backspace])
+    assert frame_text(prompt).contains("←→ collapse/expand")
+    press_all(mut prompt, [.Escape])
+    assert prompt.status is .Cancelled
+}
+
+test "searchMultiselect with groups and search: makes ← and → genuine no-ops while filtering" {
+    let prompt = grouped_prompt()
+    type_text(mut prompt, "k")
+    assert !press_search_key(mut prompt, .Left)
+    assert !press_search_key(mut prompt, .Right)
+    press_all(mut prompt, [.Backspace])
+    assert frame_text(prompt).contains("kmp-module-setup")
+    assert frame_text(prompt).contains("tdd")
+}
+
+test "searchMultiselect with groups and search: clamps cursor at 0 when pressing down on an empty filter result" {
+    let prompt = grouped_prompt()
+    type_text(mut prompt, "zzzz")
+    press_all(mut prompt, [.Down, .Down])
+    assert prompt.cursor == 0
+    press_all(mut prompt, [.Backspace, .Backspace, .Backspace, .Backspace, .Space, .Enter])
+    assert prompt.status is .Submitted
+    assert search_answer(prompt) == ["ask-matt", "tdd"]
+}
+
+test "searchMultiselect with groups and search: accepts astral characters, ignores non-printable sequences, and backspaces whole code points" {
+    provide { std.sys.Stdio.Capture, FixedTty(80, 24) } {
+        // The ignored ones: an unused sequence, C1 controls, and the line and paragraph separators.
+        std.sys.Stdio.Capture.feed_text("😀𠮷\x1b[3~\u{9b}\u{2028}\u{2029}")
+        let console = plain_console()
+        let prompt = grouped_prompt()
+        for _ in 0..6 { let _ = press_search_key(mut prompt, next_key(mut console)) }
+        assert frame_text(prompt).contains("Search: 😀𠮷 \n")
+        press_all(mut prompt, [.Backspace])
+        assert frame_text(prompt).contains("Search: 😀 \n")
+        press_all(mut prompt, [.Backspace])
+        assert !frame_text(prompt).contains("😀")
+    }
+}
+
+test "searchMultiselect keyboard navigation: supports Ctrl+P/Ctrl+N and clamps at list boundaries" {
+    for searchable in [true, false] {
+        provide { std.sys.Stdio.Capture, FixedTty(80, 24) } {
+            std.sys.Stdio.Capture.feed_text("${KEY_CTRL_P} ${KEY_CTRL_N}${KEY_CTRL_N}${KEY_CTRL_N} ${KEY_CTRL_P} ${KEY_ENTER}")
+            let items: Vec<SearchItem> = [item("one", ""), item("two", ""), item("three", "")]
+            let console = plain_console()
+            assert console.search_multiselect(SearchOptions { message: "Select skills", items, searchable }) == .Some(["one", "three", "two"])
+        }
+    }
+}
+
+test "searchMultiselect keyboard navigation: measures CJK width, wraps detail lines, and toggles Select All items" {
+    assert text_width("中") == 2
+    assert text_width("中文") == 4
+    let lines = detail_lines("One two three four five six seven eight nine", 16, 2)
+    assert lines.len() == 2
+    assert lines[1].ends_with("…")
+    for line in lines { assert text_width(line) <= 16 }
+    let items: Vec<SearchItem> = [labelled("review", "code-review"), labelled("design", "codebase-design")]
+    let selected: Vec<str> = []
+    toggle_items(mut selected, items, [0, 1])
+    assert selected == ["review", "design"]
+    toggle_items(mut selected, items, [0, 1])
+    assert selected == []
+}
+
+test "searchMultiselect keyboard navigation: redraws in one write, reports locked agent matches, and updates Select All count" {
+    provide { std.sys.Stdio.Capture, FixedTty(80, 24) } {
+        // Each redraw starts with the erase of the frame before it, in the same write.
+        let console = plain_console()
+        let screen = open_screen()
+        draw_screen(console, mut screen, ["a", "b"])
+        std.sys.Stdio.Capture.clear_stdout()
+        draw_screen(console, mut screen, ["c"])
+        assert std.sys.Stdio.Capture.stdout_text()? == "\x1b[2A\x1b[Jc\n"
+    }
+
+    let agents: Vec<SearchItem> = [labelled("codex", "Codex"), labelled("opencode", "OpenCode")]
+    let locked = new_search_prompt(SearchOptions {
+        message: "Select agents",
+        items: [labelled("cursor", "Cursor")],
+        locked: .Some(LockedSection { title: "Universal (.agents/skills)", items: agents }),
+    })
+    type_text(mut locked, "codex")
+    assert frame_text(locked).contains("Already included: Codex")
+    assert !frame_text(locked).contains("No matches found")
+    type_text(mut locked, "zz")
+    assert frame_text(locked).contains("No matches found")
+    press_all(mut locked, [.Enter])
+    assert search_answer(locked) == ["codex", "opencode"]
+
+    let all = new_search_prompt(SearchOptions { message: "Select skills", items: [item("one", ""), item("two", "")], select_all: true, required: true })
+    assert frame_text(all).contains("Select All (0/2)\n│   ───")
+    press_all(mut all, [.Space])
+    assert frame_text(all).contains("Select All (2/2)")
+    press_all(mut all, [.Down, .Space])
+    assert frame_text(all).contains("Select All (1/2)")
+
+    // A value under two groups counts once.
+    let shared = new_search_prompt(SearchOptions {
+        message: "Select skills",
+        items: [item("shared", "Alpha"), item("one", "Alpha"), item("shared", "Beta")],
+        select_all: true,
+        searchable: false,
+        show_detail: true,
+    })
+    assert frame_text(shared).contains("Select All (0/2)")
+    assert frame_text(shared).contains("Select or clear all 2 skills.")
+    press_all(mut shared, [.Space])
+    assert frame_text(shared).contains("Select All (2/2)")
+    assert frame_text(shared).contains("Selected: shared, one")
+    press_all(mut shared, [.Enter])
+    assert search_answer(shared) == ["shared", "one"]
+    assert frame_text(shared).ends_with("│  shared, one")
+}
+
+test "searchMultiselect keyboard navigation: keeps the full prompt inside a short terminal viewport" {
+    let items: Vec<SearchItem> = []
+    for i in 1..21 {
+        items.push(SearchItem { value: "skill-${i}", label: "skill-${i}", group: "Example Skills", detail: "Description for skill ${i}" })
+    }
+    let prompt = new_search_prompt(SearchOptions {
+        message: "Select skills",
+        items,
+        select_all: true,
+        select_groups: true,
+        searchable: false,
+        show_detail: true,
+        show_selected_summary: false,
+        max_visible: 20,
+    })
+    let lines = search_frame(prompt, Palette { enabled: false }, ScreenSize { columns: 80, rows: .Some(12) })
+    let text = std.text.join(lines, "\n")
+    assert text.contains("Select All (0/20)")
+    assert text.contains("↓")
+    assert !text.contains("Description")
+    assert lines.len() == 11
+}
+
+test "searchMultiselect keyboard navigation: shows inline validation when required and summarizes locked counts accurately" {
+    let prompt = new_search_prompt(SearchOptions { message: "Select skills", items: [labelled("a", "alpha")], required: true })
+    press_all(mut prompt, [.Enter])
+    assert prompt.status is .Active
+    assert frame_text(prompt).contains("Select at least one option")
+    press_all(mut prompt, [.Space])
+    assert !frame_text(prompt).contains("Select at least one option")
+    press_all(mut prompt, [.Enter])
+    assert search_answer(prompt) == ["a"]
+
+    let agents: Vec<SearchItem> = [labelled("codex", "Codex"), labelled("cursor", "Cursor")]
+    let locked = new_search_prompt(SearchOptions {
+        message: "Select agents",
+        items: [labelled("claude-code", "Claude Code"), labelled("windsurf", "Windsurf")],
+        initial_selected: ["claude-code"],
+        locked: .Some(LockedSection { title: "Universal (.agents/skills)", items: agents, hidden_count: 5 }),
+    })
+    assert frame_text(locked).contains("7 universal + 1 selected")
+    press_all(mut locked, [.Enter])
+    assert search_answer(locked) == ["codex", "cursor", "claude-code"]
+    assert frame_text(locked).contains("Universal (7) + Claude Code")
+}

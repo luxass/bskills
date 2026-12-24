@@ -267,3 +267,27 @@ test "the reasons for refusing a frozen install" {
     assert lock_change_reason(lock, "a", "x", .None) == .Some("a has changed since skills-lock.json was written")
     assert lock_change_reason(lock, "a", "hash-a", .Some("2")) == .Some("a comes from version 2, skills-lock.json has unknown")
 }
+
+test "computeSkillFolderHash: includes nested files in subdirectories" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/my-skill/sub")?
+        std.sys.Fs.write("/my-skill/SKILL.md", std.bytes.of_str("root"))?
+        std.sys.Fs.write("/my-skill/sub/helper.md", std.bytes.of_str("nested"))?
+        let before = bskills.skills.compute_skill_folder_hash("/my-skill", bskills.sources.CloneRoots.new())?
+        std.sys.Fs.write("/my-skill/sub/helper.md", std.bytes.of_str("changed"))?
+        assert bskills.skills.compute_skill_folder_hash("/my-skill", bskills.sources.CloneRoots.new())? != before
+    }
+}
+
+test "computeSkillFolderHash: ignores the files the installer leaves out" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/my-skill/.git")?
+        std.sys.Fs.make_dir_all("/my-skill/__pycache__")?
+        std.sys.Fs.write("/my-skill/SKILL.md", std.bytes.of_str("content"))?
+        let before = bskills.skills.compute_skill_folder_hash("/my-skill", bskills.sources.CloneRoots.new())?
+        std.sys.Fs.write("/my-skill/.git/HEAD", std.bytes.of_str("ref: refs/heads/main"))?
+        std.sys.Fs.write("/my-skill/__pycache__/x.pyc", std.bytes.of_str("noop"))?
+        std.sys.Fs.write("/my-skill/metadata.json", std.bytes.of_str("{}"))?
+        assert bskills.skills.compute_skill_folder_hash("/my-skill", bskills.sources.CloneRoots.new())? == before
+    }
+}
