@@ -1,0 +1,128 @@
+namespace bskills.skills
+
+/// `raw` parsed, as its data in JSON and its content.
+priv fn parsed(raw: str) -> (str, str) fails { yaml.Error } {
+    let f = parse_frontmatter(raw)?
+    (std.json.encode(f.data), f.content.clone())
+}
+
+test "tolerates %s before frontmatter" {
+    let prefixes = [
+        "<!-- Absorbed from upstream/repo (MIT). -->\n",
+        "<!--\n  Provenance header.\n-->\n",
+        "<!-- A -->\n<!-- B -->\n\n",
+        "\u{feff}<!-- License -->\r\n",
+        "\n\n\n",
+    ]
+    for prefix in prefixes {
+        let (data, content) = parsed("${prefix}---\nname: my-skill\ndescription: A skill.\n---\n# Body\n")?
+        assert data == "{\"name\":\"my-skill\",\"description\":\"A skill.\"}"
+        assert content == "# Body\n"
+    }
+}
+
+test "rejects indented or same-line delimiters and unclosed comments in linear time" {
+    let documents = [
+        "  ---\nname: indented\n---\n",
+        "<!-- comment -->---\nname: inline\n---\n",
+        "<!-- unclosed\n---\nname: hidden\n---\n",
+        "${" ".repeat(50_000)}<!-- unclosed",
+    ]
+    for raw in documents {
+        let (data, content) = parsed(raw)?
+        assert data == "{}"
+        assert content == raw
+    }
+}
+
+test "a language after the opening delimiter is not frontmatter" {
+    let raw = "---js\nmodule.exports = {}\n---\n"
+    let (data, content) = parsed(raw)?
+    assert data == "{}"
+    assert content == raw
+}
+
+test "fast-paths simple flat and 1-level nested frontmatter" {
+    let yaml_body = "name: my-skill\ndescription: \"Use React's hooks safely\"\nlicense: 'MIT'\nmetadata:\n  author: vercel\n  internal: true\n  draft: false"
+    let expected = "{\"name\":\"my-skill\",\"description\":\"Use React's hooks safely\",\"license\":\"MIT\",\"metadata\":{\"author\":\"vercel\",\"internal\":true,\"draft\":false}}"
+    let .Some(simple) = parse_simple_yaml(yaml_body) else { assert false; return }
+    assert std.json.encode(simple) == expected
+    let (data, content) = parsed("---\n${yaml_body}\n---\n# Body\n")?
+    assert data == expected
+    assert content == "# Body\n"
+}
+
+test "falls back to full yaml parser for %s" {
+    let cases = [
+        ("name: example\ndescription: >\n  hello\n  world", "{\"name\":\"example\",\"description\":\"hello world\\n\"}"),
+        ("name: example # inline comment\ndescription: test", "{\"name\":\"example\",\"description\":\"test\"}"),
+        ("name: 123\nversion: 1.5\nempty: null", "{\"name\":123,\"version\":1.5,\"empty\":null}"),
+        ("name: \"line1\\nline2\"\ndescription: ok", "{\"name\":\"line1\\nline2\",\"description\":\"ok\"}"),
+        ("name: example\ntags:\n  - a\n  - b", "{\"name\":\"example\",\"tags\":[\"a\",\"b\"]}"),
+        ("name: example\nmetadata: { internal: true }", "{\"name\":\"example\",\"metadata\":{\"internal\":true}}"),
+        ("name:\ndescription: ok", "{\"name\":null,\"description\":\"ok\"}"),
+    ]
+    for (yaml_body, expected) in cases {
+        assert parse_simple_yaml(yaml_body) is .None
+        let (data, content) = parsed("---\n${yaml_body}\n---\n# Body\n")?
+        assert data == expected
+        assert content == "# Body\n"
+    }
+}
+
+test "bails out in linear time on long whitespace followed by %s" {
+    for separator in ["\r", "\u{2028}", "\u{2029}"] {
+        assert parse_simple_yaml("name:${" ".repeat(4000)}${separator}evil") is .None
+        assert parse_simple_yaml("name:${" ".repeat(100_000)}${separator}evil") is .None
+    }
+}
+
+test "duplicate keys and endless aliases fail" {
+    for yaml_body in ["name: a\nname: b", "a: &a [x, x, x, x, x, x, x, x, x, x]\nb: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a, *a]\nc: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b, *b]\nd: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c, *c]\ne: [*d, *d, *d, *d]"] {
+        let failed = try {
+            let _ = parsed("---\n${yaml_body}\n---\n")?
+            false
+        } catch { yaml.Error { .. } => true }
+        assert failed
+    }
+}
+
+test "renames a skill whose closing delimiter has trailing whitespace" {
+    let renamed = set_frontmatter_name("---\r\nname: alpha\r\ndescription: d\r\n---  \t\r\n# Body\r\n", "beta")
+    assert renamed == "---\r\nname: beta\r\ndescription: d\r\n---  \t\r\n# Body\r\n"
+    let (data, content) = parsed(renamed)?
+    assert data == "{\"name\":\"beta\",\"description\":\"d\"}"
+    assert content == "# Body\r\n"
+}
+
+test "updates a quoted name key without touching comments, nested names or the body" {
+    let renamed = set_frontmatter_name("---\r\n\"name\": alpha # original\r\nmetadata:\r\n  name: nested\r\n---\r\n# Body\r\n", "beta")
+    assert renamed == "---\r\n\"name\": beta # original\r\nmetadata:\r\n  name: nested\r\n---\r\n# Body\r\n"
+    assert (parse_frontmatter(renamed)?.text("name") ?? "") == "beta"
+}
+
+test "keeps the next key on its own line when replacing a folded name" {
+    let (data, _) = parsed(set_frontmatter_name("---\n  name: >-\n    alpha\n  description: d\n---\n", "true"))?
+    assert data == "{\"name\":\"true\",\"description\":\"d\"}"
+}
+
+test "fills an empty name before its inline comment" {
+    assert set_frontmatter_name("---\nname: # placeholder\n---\n", "beta") == "---\nname: beta # placeholder\n---\n"
+}
+
+test "keeps long space-separated names on a single line" {
+    let long_name = "${"word ".repeat(24)}word"
+    let renamed = set_frontmatter_name("---\nname: alpha\ndescription: d\n---\n", long_name)
+    assert renamed == "---\nname: ${long_name}\ndescription: d\n---\n"
+}
+
+test "adds a missing name first" {
+    assert set_frontmatter_name("---\ndescription: d\n---\n", "beta") == "---\nname: beta\ndescription: d\n---\n"
+}
+
+test "a new name stays a string in YAML" {
+    for name in ["12", "null", "~", "- x", "a: b", "a #b", "it's", "\"q\"", "%a", "", "\x1bx", "1e5"] {
+        let renamed = set_frontmatter_name("---\nname: alpha\n---\n", name)
+        assert (parse_frontmatter(renamed)?.text("name") ?? "missing") == name
+    }
+}
