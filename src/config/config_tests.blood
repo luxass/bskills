@@ -1,0 +1,382 @@
+namespace bskills.config
+
+priv const GLOBAL_FILE: str = "/home/.config/skills/config.yaml"
+priv const LOCAL_FILE: str = "/project/skills.config.yaml"
+
+priv fn known_agents() -> Vec<str> { ["claude-code", "codex", "cursor", "windsurf"] }
+
+priv fn home_env() -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.from([("HOME", "/home"), ("XDG_CONFIG_HOME", "/home/.config")])?
+}
+
+priv fn write_config(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/project")?
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.write_text(path, text)?
+}
+
+priv fn load() -> LoadedConfig needs { std.sys.Fs, std.sys.Env } fails { bskills.core.Diag, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/project")?
+    load_config_layers(LoadConfigOptions { cwd: "/project", agent_ids: known_agents() })?
+}
+
+priv fn count_code(warnings: Vec<bskills.core.Diag>, code: str) -> u64 {
+    let count: u64 = 0
+    for warning in warnings {
+        if warning.code == code { count += 1 }
+    }
+    count
+}
+
+/// Sets `key` and answers the value as JSON, or the code of the failure.
+priv fn set(path: str, key: str, values: Vec<str>) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let scope: Scope = if path == GLOBAL_FILE { .Global } else { .Project }
+    std.sys.Fs.make_dir_all("/project")?
+    try {
+        bskills.lock.stringify_lock(set_config_value(path, key, values, scope, known_agents())?)
+    } catch {
+        bskills.core.Diag { code, .. } => code.clone(),
+        _ => ?,
+    }
+}
+
+priv fn value_text(value: Option<std.json.Value>) -> str {
+    if value is .Some(found) { bskills.lock.stringify_lock(found) } else { "" }
+}
+
+test "uses $$XDG_CONFIG_HOME/skills/config.yaml when set, falling back to ~/.config/skills/config.yaml" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("XDG_CONFIG_HOME", "/tmp/xdg"), ("HOME", "/tmp/h")])?) } {
+        assert global_config_path() == "/tmp/xdg/skills/config.yaml"
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/tmp/h")])?) } {
+        assert global_config_path() == "/tmp/h/.config/skills/config.yaml"
+    }
+    assert local_config_path("/project") == LOCAL_FILE
+}
+
+test "accepts .yml alias on read and warns when both .yaml and .yml exist" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home_env()?) } {
+        write_config("/project/skills.config.yml", "mode: copy\n")?
+        let from_yml = load()?
+        assert from_yml.config.mode == .Some(.Copy)
+        assert from_yml.local_file == .Some("/project/skills.config.yml")
+        assert from_yml.warnings.len() == 0
+
+        write_config(LOCAL_FILE, "mode: symlink\n")?
+        let from_both = load()?
+        assert from_both.config.mode == .Some(.Symlink)
+        assert from_both.local_file == .Some(LOCAL_FILE)
+        assert count_code(from_both.warnings, "SKILLS_CONFIG_DUPLICATE_FILE") == 1
+    }
+}
+
+test "merges global -> local -> curated env with per-subkey merging for agents and audit" {
+    let vars = std.sys.EnvMap.from([("HOME", "/home"), ("XDG_CONFIG_HOME", "/home/.config"), ("DISABLE_TELEMETRY", "1"), ("INSTALL_INTERNAL_SKILLS", "1")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(vars) } {
+        write_config(GLOBAL_FILE, "scope: global\ntelemetry: true\nmode: symlink\ngitignore: true\naudit:\n  enabled: true\n  exclude:\n    - global-org/skills\nagents:\n  exclude:\n    - windsurf\n  default:\n    - codex\nexclude:\n  - global-skip")?
+        write_config(LOCAL_FILE, "mode: copy\ngitignore: always\nexclude:\n  - local-skip\n  - legacy-*\nagents:\n  default:\n    - claude-code")?
+        let loaded = load()?
+        let expected = SkillsConfig {
+            scope: .Some(.Global),
+            telemetry: .Some(false),
+            mode: .Some(.Copy),
+            gitignore: .Some(.Always),
+            include_internal: .Some(true),
+            exclude: .Some(["local-skip", "legacy-*"]),
+            audit: .Some(AuditConfig { enabled: .Some(true), exclude: .Some(["global-org/skills"]) }),
+            agents: .Some(AgentsConfig { exclude: .Some(["windsurf"]), default: .Some(["claude-code"]) }),
+        }
+        assert loaded.config == expected
+        assert loaded.origin("scope") == .Global
+        assert loaded.origin("mode") == .Local
+        assert loaded.origin("telemetry") == .Env
+        assert loaded.origin("includeInternal") == .Env
+        assert loaded.origin("exclude") == .Local
+        assert loaded.origin("agents.exclude") == .Global
+        assert loaded.origin("agents.default") == .Local
+        assert loaded.origin("audit.enabled") == .Global
+        assert loaded.origin("audit.exclude") == .Global
+    }
+}
+
+test "allows exclude in both global and local config and lets local override global per key" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home_env()?) } {
+        write_config(GLOBAL_FILE, "exclude:\n  - alpha\n  - beta\n")?
+        let global_only = load()?
+        assert global_only.config.exclude == .Some(["alpha", "beta"])
+        assert global_only.origin("exclude") == .Global
+        assert global_only.warnings.len() == 0
+
+        write_config(LOCAL_FILE, "exclude: []\n")?
+        let overridden = load()?
+        assert overridden.config.exclude == .Some([])
+        assert overridden.origin("exclude") == .Local
+        assert overridden.warnings.len() == 0
+    }
+}
+
+test "ignores global-only keys (scope, telemetry, audit, git) in local config with a warning" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home_env()?) } {
+        write_config(GLOBAL_FILE, "scope: project\ntelemetry: false\naudit: true\ngit:\n  submodules: same-host\n")?
+        write_config(LOCAL_FILE, "scope: global\ntelemetry: true\naudit: false\ngit:\n  submodules: all\nmode: copy\n")?
+        let loaded = load()?
+        assert loaded.config.scope == .Some(.Project)
+        assert loaded.config.telemetry == .Some(false)
+        assert loaded.config.audit == .Some(AuditConfig { enabled: .Some(true) })
+        assert loaded.config.git == .Some(GitConfig { submodules: .Some(.SameHost) })
+        assert loaded.config.mode == .Some(.Copy)
+        assert count_code(loaded.warnings, "SKILLS_CONFIG_LOCAL_KEY_IGNORED") == 4
+    }
+}
+
+test "loads git.submodules: all from global config and applies/resets runtime policy" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home_env()?) } {
+        write_config(GLOBAL_FILE, "git:\n  submodules: all\n")?
+        let loaded = load()?
+        assert loaded.config.git == .Some(GitConfig { submodules: .Some(.All) })
+        assert loaded.origin("git.submodules") == .Global
+        assert runtime_policy(loaded.config, false, .None).submodules == .All
+
+        let disabled = load_config_layers(LoadConfigOptions { cwd: "/project", agent_ids: known_agents(), disable_files: true })?
+        assert runtime_policy(disabled.config, false, .None).submodules == .SameHost
+    }
+}
+
+test "warns and ignores invalid git values or unknown git subkeys in global config" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home_env()?) } {
+        write_config(GLOBAL_FILE, "git:\n  submodules: always\n  unknownSubkey: true\n")?
+        let invalid_subkey = load()?
+        assert invalid_subkey.config.git is .None
+        assert count_code(invalid_subkey.warnings, "SKILLS_CONFIG_INVALID_VALUE") == 1
+        assert count_code(invalid_subkey.warnings, "SKILLS_CONFIG_UNKNOWN_KEY") == 1
+
+        write_config(GLOBAL_FILE, "git: all\n")?
+        let non_object = load()?
+        assert non_object.config.git is .None
+        assert count_code(non_object.warnings, "SKILLS_CONFIG_INVALID_VALUE") == 1
+    }
+}
+
+priv fn internal_only() -> SkillsConfig { SkillsConfig { include_internal: .Some(true) } }
+
+test "honors SKILLS_NO_CONFIG=1 and SKILLS_CONFIG=<path>" {
+    provide { std.sys.MemFs } {
+        write_config(LOCAL_FILE, "mode: copy\n")?
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home"), ("SKILLS_NO_CONFIG", "1")])?) } {
+            let disabled = load()?
+            assert disabled.config == (SkillsConfig { })
+            assert disabled.local_file is .None
+        }
+        write_config("/custom.yaml", "scope: global\nmode: symlink\n")?
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home"), ("SKILLS_CONFIG", "/custom.yaml")])?) } {
+            let explicit = load()?
+            assert explicit.config == (SkillsConfig { scope: .Some(.Global), mode: .Some(.Symlink) })
+            assert explicit.explicit_file == .Some("/custom.yaml")
+            assert explicit.local_file is .None
+            assert explicit.origin("scope") == .File
+        }
+        write_config("/custom.yaml", "mode: [\n")?
+        let both = std.sys.EnvMap.from([("HOME", "/home"), ("SKILLS_CONFIG", "/custom.yaml"), ("SKILLS_NO_CONFIG", "1"), ("INSTALL_INTERNAL_SKILLS", "1")])?
+        provide { std.sys.Env.Fixed(both) } {
+            let disabled = load()?
+            assert disabled.explicit_file is .None
+            assert disabled.config == internal_only()
+        }
+        let broken = std.sys.EnvMap.from([("HOME", "/home"), ("SKILLS_CONFIG", "/custom.yaml"), ("INSTALL_INTERNAL_SKILLS", "1")])?
+        provide { std.sys.Env.Fixed(broken) } {
+            let disabled = load_config_layers(LoadConfigOptions { cwd: "/project", agent_ids: known_agents(), disable_files: true })?
+            assert disabled.explicit_file is .None
+            assert disabled.config == internal_only()
+        }
+    }
+}
+
+test "warns and ignores unknown keys, invalid values, and unknown agent IDs while preserving valid fields" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home_env()?) } {
+        write_config(LOCAL_FILE, "mod: copy\nmode: invalid-mode\nlockfile: \"yes\"\nduplicates: error\nagents:\n  default: [claude]\n  exclude: [cursor]")?
+        let loaded = load()?
+        assert loaded.config == (SkillsConfig { duplicates: .Some(.Error), agents: .Some(AgentsConfig { exclude: .Some(["cursor"]) }) })
+        assert count_code(loaded.warnings, "SKILLS_CONFIG_UNKNOWN_KEY") == 1
+        assert count_code(loaded.warnings, "SKILLS_CONFIG_INVALID_VALUE") == 2
+        assert count_code(loaded.warnings, "SKILLS_CONFIG_INVALID_AGENTS") == 1
+    }
+}
+
+test "warns and ignores invalid exclude values" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home_env()?) } {
+        for text in ["exclude: \"not-an-array\"\n", "exclude:\n  - alpha\n  - \"  \"\n"] {
+            write_config(LOCAL_FILE, text)?
+            let loaded = load()?
+            assert loaded.config.exclude is .None
+            assert count_code(loaded.warnings, "SKILLS_CONFIG_INVALID_VALUE") == 1
+        }
+    }
+}
+
+test "matches audit.exclude entries by owner/repo, owner/repo@skill, and owner/repo@*" {
+    assert is_audit_excluded(["Acme/Skills"], "acme/skills", .Some("foo"))
+    assert is_audit_excluded(["acme/skills@foo"], "acme/skills", .Some("foo"))
+    assert !is_audit_excluded(["acme/skills@foo"], "acme/skills", .Some("bar"))
+    assert is_audit_excluded(["acme/skills@*"], "acme/skills", .Some("anything"))
+    assert !is_audit_excluded(["other/repo"], "acme/skills", .Some("foo"))
+}
+
+test "preserves comments when setting and unsetting keys" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let before = "# yaml-language-server: $$schema=${CONFIG_SCHEMA_URL}\n# Team defaults\nmode: symlink # keep this comment\n\nagents:\n  # Only supported editors\n  default:\n    - claude-code\n"
+        write_config(LOCAL_FILE, before)?
+        let _ = set(LOCAL_FILE, "mode", ["copy"])?
+        let _ = set(LOCAL_FILE, "agents.exclude", ["windsurf"])?
+        let after_set = std.sys.Fs.read_text(LOCAL_FILE)?
+        assert after_set == "${before.replace("mode: symlink", "mode: copy")}  exclude:\n    - windsurf\n"
+        assert unset_config_value(LOCAL_FILE, "agents.exclude", .Project)?
+        assert std.sys.Fs.read_text(LOCAL_FILE)? == before.replace("mode: symlink", "mode: copy")
+    }
+}
+
+test "sets and unsets exclude in both local and global config while preserving glob syntax" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Fixed(home_env()?) } {
+        let _ = set(GLOBAL_FILE, "exclude", ["global-one,global-two"])?
+        let _ = set(LOCAL_FILE, "exclude", ["draft-{one,two}", "beta", "beta"])?
+        let loaded = load()?
+        assert loaded.config.exclude == .Some(["draft-{one,two}", "beta"])
+        assert loaded.origin("exclude") == .Local
+        assert unset_config_value(LOCAL_FILE, "exclude", .Project)?
+        let after_unset = load()?
+        assert after_unset.config.exclude == .Some(["global-one", "global-two"])
+        assert after_unset.origin("exclude") == .Global
+        assert set(LOCAL_FILE, "exclude", [" , "])? == "SKILLS_INVALID_OPTION_VALUE"
+    }
+}
+
+test "expands scalar audit: false when setting audit.exclude in global config" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Fixed(home_env()?) } {
+        let _ = set(GLOBAL_FILE, "audit", ["false"])?
+        let _ = set(GLOBAL_FILE, "audit.exclude", ["acme/skills"])?
+        assert load()?.config.audit == .Some(AuditConfig { enabled: .Some(false), exclude: .Some(["acme/skills"]) })
+    }
+}
+
+test "keeps the Git age policy global and distinguishes omitted verification from false" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Fixed(home_env()?) } {
+        let verified = "git.verifiedOnly"
+        assert value_text(effective_config_value(load()?.config, verified)) == "false"
+        assert set(GLOBAL_FILE, "git.minimumAge", ["60"])? == "60"
+        write_config(LOCAL_FILE, "git:\n  verifiedOnly: false\n  minimumAge: 0\n")?
+        assert value_text(effective_config_value(load()?.config, verified)) == "true"
+        let _ = set(GLOBAL_FILE, verified, ["false"])?
+        assert load()?.config.git == .Some(GitConfig { minimum_age: .Some(60), verified_only: .Some(false) })
+        assert unset_config_value(GLOBAL_FILE, verified, .Global)?
+        assert value_text(effective_config_value(load()?.config, verified)) == "true"
+        for value in ["-1", "1.5", "1d", "9007199254740992"] {
+            assert set(GLOBAL_FILE, "git.minimumAge", [value.clone()])? == "SKILLS_INVALID_OPTION_VALUE"
+        }
+    }
+}
+
+test "sets, unsets, and validates global-only git.submodules" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        assert set(LOCAL_FILE, "git.submodules", ["all"])? == "SKILLS_CONFIG_KEY_GLOBAL_ONLY"
+        assert !(std.sys.Fs.exists(LOCAL_FILE)?)
+        assert set(GLOBAL_FILE, "git.submodules", ["all"])? == "\"all\""
+        assert unset_config_value(GLOBAL_FILE, "git.submodules", .Global)?
+        assert !std.sys.Fs.read_text(GLOBAL_FILE)?.contains("git:")
+        assert set(GLOBAL_FILE, "git.submodules", ["invalid"])? == "SKILLS_INVALID_OPTION_VALUE"
+    }
+}
+
+test "supports local and global config with local overriding global, and ignores SKILLS_MAX_INDEX_SIZE env var" {
+    let vars = std.sys.EnvMap.from([("HOME", "/home"), ("XDG_CONFIG_HOME", "/home/.config"), ("SKILLS_MAX_INDEX_SIZE", "32MiB")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(vars) } {
+        write_config(GLOBAL_FILE, "wellKnown:\n  maxIndexSize: 4MiB\n")?
+        let from_global = load()?
+        assert value_text(from_global.config.max_index_size) == "\"4MiB\""
+        assert from_global.origin("wellKnown.maxIndexSize") == .Global
+        assert value_text(effective_config_value(from_global.config, "wellKnown.maxIndexSize")) == "\"4MiB\""
+        write_config(LOCAL_FILE, "wellKnown:\n  maxIndexSize: 2097152\n")?
+        let from_local = load()?
+        assert value_text(from_local.config.max_index_size) == "2097152"
+        assert from_local.origin("wellKnown.maxIndexSize") == .Local
+    }
+}
+
+test "accepts valid string units up to 64MiB and defaults to 1MiB when unset" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home_env()?) } {
+        let empty = load()?
+        assert empty.origin("wellKnown.maxIndexSize") == .Default
+        assert value_text(effective_config_value(empty.config, "wellKnown.maxIndexSize")) == "\"1MiB\""
+        for (value, expected) in [("512KiB", "\"512KiB\""), ("8MiB", "\"8MiB\""), ("64MiB", "\"64MiB\""), ("67108864", "67108864")] {
+            write_config(LOCAL_FILE, "wellKnown:\n  maxIndexSize: ${value}\n")?
+            let loaded = load()?
+            assert loaded.warnings.len() == 0
+            assert value_text(loaded.config.max_index_size) == expected
+        }
+    }
+}
+
+test "warns and ignores over-cap (> 64MiB), malformed, non-positive, and prototype-key values" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home_env()?) } {
+        for value in ["65MiB", "67108865", "1GiB", "0", "-1", "1.5", "\"not-a-size\"", "\"8XiB\"", "\"8constructor\"", "\"8__proto__\"", "true", "null"] {
+            write_config(LOCAL_FILE, "wellKnown:\n  maxIndexSize: ${value}\n")?
+            let loaded = load()?
+            assert loaded.config.max_index_size is .None
+            assert count_code(loaded.warnings, "SKILLS_CONFIG_INVALID_VALUE") == 1
+        }
+        write_config(LOCAL_FILE, "wellKnown:\n  constructor: 1\n  unknownKey: 2\n  maxIndexSize: 8MiB\n")?
+        let loaded = load()?
+        assert value_text(loaded.config.max_index_size) == "\"8MiB\""
+        assert count_code(loaded.warnings, "SKILLS_CONFIG_UNKNOWN_KEY") == 2
+    }
+}
+
+test "supports setConfigValue and unsetConfigValue in both local and global config" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Fixed(home_env()?) } {
+        let key = "wellKnown.maxIndexSize"
+        assert set(LOCAL_FILE, key, ["8MiB"])? == "\"8MiB\""
+        assert set(GLOBAL_FILE, key, ["2097152"])? == "2097152"
+        assert value_text(load()?.config.max_index_size) == "\"8MiB\""
+        assert set(LOCAL_FILE, key, ["65MiB"])? == "SKILLS_INVALID_OPTION_VALUE"
+        assert set(LOCAL_FILE, key, ["8constructor"])? == "SKILLS_INVALID_OPTION_VALUE"
+        assert unset_config_value(LOCAL_FILE, key, .Project)?
+        let after_unset = load()?
+        assert value_text(after_unset.config.max_index_size) == "2097152"
+        assert after_unset.origin(key) == .Global
+    }
+}
+
+test "applies local and explicit wellKnown.maxIndexSize via loadCliConfig and resets to 1MiB on --no-config" {
+    provide { std.sys.MemFs } {
+        for (path, variable) in [(LOCAL_FILE, "UNUSED"), ("/custom.yaml", "SKILLS_CONFIG")] {
+            write_config(path, "wellKnown:\n  maxIndexSize: 8MiB\n")?
+            provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home"), ("INSTALL_INTERNAL_SKILLS", "1"), (variable.clone(), path.clone())])?) } {
+                assert runtime_policy(load()?.config, false, .None).max_index_bytes == 8_388_608
+                let disabled = load_config_layers(LoadConfigOptions { cwd: "/project", agent_ids: known_agents(), disable_files: true })?
+                assert disabled.local_file is .None && disabled.explicit_file is .None
+                assert disabled.config.include_internal == .Some(true)
+                assert disabled.origin("includeInternal") == .Env
+                assert runtime_policy(disabled.config, false, .None).max_index_bytes == DEFAULT_MAX_INDEX_BYTES
+            }
+        }
+    }
+}
+
+priv fn sets_on_disk(path: str, key: str, value: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let _ = set_config_value(path, key, [value.clone()], .Project, [])?
+        true
+    } catch { bskills.core.Diag { .. } | std.sys.IoError { .. } => false }
+}
+
+test "preserves every key across concurrent setConfigValue calls" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("skills-config-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cwd = dir.path()
+        let path = local_config_path(cwd)
+        let changes = [("mode", "copy"), ("lockfile", "false"), ("fullDepth", "true"), ("duplicates", "error")]
+        let wrote = provide { std.tasks.PoolTasks } { std.tasks.par_map(changes, { change => sets_on_disk(path, change.0, change.1) }) }
+        assert !wrote.contains(false)
+        let loaded = read_config_file(path, .Local, cwd, [])?
+        assert loaded.config == (SkillsConfig { mode: .Some(.Copy), lockfile: .Some(false), full_depth: .Some(true), duplicates: .Some(.Error) })
+    }
+}

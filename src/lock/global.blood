@@ -216,7 +216,7 @@ priv fn save_preference(key: str, value: std.json.Value) -> Option<bskills.core.
 }
 
 /// `at` as JavaScript's `toISOString` prints it: `2026-01-02T03:04:05.006Z`.
-priv fn iso_timestamp(at: std.time.Timestamp) -> str {
+pub fn iso_timestamp(at: std.time.Timestamp) -> str {
     let ms = at.ns / 1_000_000
     let whole = std.time.format_rfc3339(std.time.Timestamp { ns: ms / 1000 * 1_000_000_000 })
     let fraction = "${1000 + ms % 1000}"

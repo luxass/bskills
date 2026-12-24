@@ -32,10 +32,10 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `src/commands/update/relocation.test.ts` | 2 | 0 | pending |  |
 | `src/commands/update/source.test.ts` | 12 | 0 | pending |  |
 | `src/commands/use.test.ts` | 9 | 0 | pending |  |
-| `src/config/config.test.ts` | 22 | 0 | pending |  |
+| `src/config/config.test.ts` | 22 | 22 | ported |  |
 | `src/lock/global.test.ts` | 9 | 9 | ported |  |
 | `src/security/audit.test.ts` | 8 | 0 | pending |  |
-| `src/security/commit-policy.test.ts` | 4 | 0 | pending |  |
+| `src/security/commit-policy.test.ts` | 4 | 4 | ported |  |
 | `src/skills/frontmatter.test.ts` | 11 | 11 | ported | time limits became large inputs without a clock |
 | `src/sources/git.test.ts` | 63 | 0 | pending |  |
 | `src/sources/parser.test.ts` | 7 | 0 | pending |  |
@@ -82,7 +82,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `tests/rename.test.ts` | 3 | 0 | pending |  |
 | `tests/sanitize-terminal.test.ts` | 9 | 8 | partial | the archive path diagnostic belongs to the download source |
 | `tests/skill-discovery.test.ts` | 10 | 0 | pending |  |
-| `tests/skill-hash.test.ts` | 4 | 2 | partial | the two lock v2 cases belong to `lock` |
+| `tests/skill-hash.test.ts` | 4 | 4 | ported |  |
 | `tests/skill-matching.test.ts` | 4 | 0 | pending |  |
 | `tests/skills-field.test.ts` | 3 | 0 | pending |  |
 | `tests/source-parser.test.ts` | 16 | 0 | pending |  |

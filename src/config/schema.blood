@@ -1,0 +1,326 @@
+/// The settings a config file may hold, and their validation.
+namespace bskills.config
+
+/// Which config file a setting is read from. An explicit file may hold every key.
+@derive(Eq, Show, Copy)
+pub enum ConfigLayer { Local, Global, File }
+
+/// Where commands act by default.
+@derive(Eq, Show, Copy)
+pub enum Scope { Project, Global }
+
+/// How skills are placed. `Auto` links to one shared copy when agents use several folders.
+@derive(Eq, Show, Copy)
+pub enum PlacementMode { Auto, Symlink, Copy }
+
+/// When `.gitignore` entries are kept for project skills.
+@derive(Eq, Show, Copy)
+pub enum GitignoreMode { Auto, Always, Never }
+
+/// What happens when a source has two skills of one name.
+@derive(Eq, Show, Copy)
+pub enum DuplicatesPolicy { First, Error }
+
+/// What happens with symlinks inside a skill.
+@derive(Eq, Show, Copy)
+pub enum SymlinksPolicy { Follow, Reject }
+
+/// Which submodules a clone fetches.
+@derive(Eq, Show, Copy)
+pub enum SubmodulesPolicy { SameHost, All }
+
+@derive(Eq)
+pub struct AuditConfig {
+    pub enabled: Option<bool> = .None,
+    /// Sources, `owner/repo` or `owner/repo@skill`, that need no audit.
+    pub exclude: Option<Vec<str>> = .None,
+}
+
+@derive(Eq)
+pub struct GitConfig {
+    pub submodules: Option<SubmodulesPolicy> = .None,
+    /// The least age of a commit, in minutes.
+    pub minimum_age: Option<u64> = .None,
+    pub verified_only: Option<bool> = .None,
+}
+
+@derive(Eq)
+pub struct AgentsConfig {
+    pub include: Option<Vec<str>> = .None,
+    pub exclude: Option<Vec<str>> = .None,
+    /// The targets when a command names none.
+    pub default: Option<Vec<str>> = .None,
+}
+
+/// The settings of one config file, or of all layers merged. `.None` means not set.
+@derive(Eq)
+pub struct SkillsConfig {
+    pub scope: Option<Scope> = .None,
+    pub telemetry: Option<bool> = .None,
+    pub mode: Option<PlacementMode> = .None,
+    pub lockfile: Option<bool> = .None,
+    pub gitignore: Option<GitignoreMode> = .None,
+    pub audit: Option<AuditConfig> = .None,
+    pub full_depth: Option<bool> = .None,
+    pub include_internal: Option<bool> = .None,
+    pub exclude: Option<Vec<str>> = .None,
+    pub duplicates: Option<DuplicatesPolicy> = .None,
+    pub symlinks: Option<SymlinksPolicy> = .None,
+    pub git: Option<GitConfig> = .None,
+    pub agents: Option<AgentsConfig> = .None,
+    /// `wellKnown.maxIndexSize` as written: a number of bytes, or a text such as `8MiB`.
+    pub max_index_size: Option<std.json.Value> = .None,
+}
+
+priv const TOP_LEVEL_KEYS: [str; 14] = [
+    "scope", "telemetry", "mode", "lockfile", "gitignore", "audit", "fullDepth", "includeInternal",
+    "exclude", "duplicates", "symlinks", "git", "agents", "wellKnown",
+]
+
+priv const CONFIG_KEY_PATHS: [str; 20] = [
+    "scope", "telemetry", "mode", "lockfile", "gitignore", "audit", "audit.enabled", "audit.exclude",
+    "fullDepth", "includeInternal", "exclude", "duplicates", "symlinks", "git.submodules",
+    "git.minimumAge", "git.verifiedOnly", "agents.include", "agents.exclude", "agents.default",
+    "wellKnown.maxIndexSize",
+]
+
+priv fn top_level_keys() -> Vec<str> { [key.clone() for key in TOP_LEVEL_KEYS] }
+
+/// The keys that `skills config` accepts, with a dot before a nested key.
+pub fn config_key_paths() -> Vec<str> { [key.clone() for key in CONFIG_KEY_PATHS] }
+
+/// Whether only the global config may set `key`, so that a cloned project cannot.
+pub fn is_global_only_key(key: str) -> bool {
+    let top = first_part(key)
+    top == "scope" || top == "telemetry" || top == "audit" || top == "git"
+}
+
+priv fn first_part(key: str) -> str {
+    for part in key.split(".") { return part.clone() }
+    ""
+}
+
+/// Whether commits need GitHub's verification. A minimum age asks for it unless `verifiedOnly`
+/// is set to false, because the committer chooses a commit's date.
+pub fn requires_verified_commit(git: GitConfig) -> bool {
+    git.verified_only ?? ((git.minimum_age ?? 0) > 0)
+}
+
+/// Checks the content of one config file. Collects a warning for each setting it ignores.
+priv struct ConfigChecker {
+    path: str,
+    agent_ids: Vec<str>,
+    warnings: Vec<bskills.core.Diag>,
+}
+
+priv fn ConfigChecker.reject<T>(mut checker: ConfigChecker, key: str, expected: str) -> Option<T> {
+    checker.warnings.push(invalid_value(checker.path, key, expected))
+    .None
+}
+
+priv fn ConfigChecker.boolean(mut checker: ConfigChecker, key: str, value: std.json.Value, expected: str = "a boolean (true or false)") -> Option<bool> {
+    if value is .Bool { value: on } { .Some(on) } else { checker.reject(key, expected) }
+}
+
+priv fn ConfigChecker.texts(mut checker: ConfigChecker, key: str, value: std.json.Value) -> Option<Vec<str>> {
+    if value is .List { items } {
+        let texts: Vec<str> = []
+        for i in 0..items.len() {
+            if items[i] is .Str { value: text } && std.text.trim(text) != "" { texts.push(std.text.trim(text).clone()) }
+        }
+        if texts.len() == items.len() { return .Some(move texts) }
+    }
+    checker.reject(key, "an array of non-empty strings")
+}
+
+priv fn ConfigChecker.agents(mut checker: ConfigChecker, key: str, value: std.json.Value) -> Option<Vec<str>> {
+    let .Some(ids) = checker.texts(key, value) else { return .None }
+    let known: Vec<str> = []
+    let invalid: Vec<str> = []
+    for id in ids {
+        if !checker.agent_ids.contains(id) { invalid.push(bskills.skills.sanitize_metadata(id)) } else if !known.contains(id) { known.push(id.clone()) }
+    }
+    if invalid.len() == 0 { return .Some(move known) }
+    checker.warnings.push(invalid_config_agents(checker.path, key, invalid, checker.agent_ids))
+    .None
+}
+
+/// The members of the mapping `value` whose keys are in `valid`; warns about the others.
+priv fn ConfigChecker.known_members(mut checker: ConfigChecker, parent: str, value: std.json.Value, valid: Vec<str>) -> Vec<str> {
+    let known: Vec<str> = []
+    for key in bskills.lock.member_names(value) {
+        if valid.contains(key) {
+            known.push(key.clone())
+        } else {
+            let paths: Vec<str> = ["${parent}.${name}" for name in valid]
+            checker.warnings.push(unknown_key(checker.path, "${parent}.${bskills.skills.sanitize_metadata(key)}", paths))
+        }
+    }
+    known
+}
+
+priv fn ConfigChecker.audit(mut checker: ConfigChecker, value: std.json.Value) -> Option<AuditConfig> {
+    if value is .Bool { value: on } { return .Some(AuditConfig { enabled: .Some(on) }) }
+    if !bskills.lock.is_object(value) {
+        return checker.reject("audit", "a boolean or { enabled?: boolean, exclude?: string[] }")
+    }
+    let audit = AuditConfig { }
+    for key in checker.known_members("audit", value, ["enabled", "exclude"]) {
+        let item = bskills.lock.member(value, key) ?? .Null
+        if key == "enabled" { audit.enabled = checker.boolean("audit.enabled", item) } else { audit.exclude = checker.texts("audit.exclude", item) }
+    }
+    if audit == (AuditConfig { }) { .None } else { .Some(move audit) }
+}
+
+priv fn ConfigChecker.git(mut checker: ConfigChecker, value: std.json.Value) -> Option<GitConfig> {
+    if !bskills.lock.is_object(value) {
+        return checker.reject("git", "a mapping with git settings (e.g. { submodules: 'same-host' | 'all' })")
+    }
+    let git = GitConfig { }
+    for key in checker.known_members("git", value, ["submodules", "minimumAge", "verifiedOnly"]) {
+        let item = bskills.lock.member(value, key) ?? .Null
+        match key {
+            "submodules" => git.submodules = match plain_text(item) {
+                "same-host" => .Some(.SameHost),
+                "all" => .Some(.All),
+                _ => checker.reject("git.submodules", "'same-host' or 'all'"),
+            },
+            "minimumAge" => git.minimum_age = if item is .Number { value: number } && whole_minutes(number.text) is .Some(minutes) { .Some(minutes) } else {
+                checker.reject("git.minimumAge", "a non-negative integer in minutes")
+            },
+            _ => git.verified_only = checker.boolean("git.verifiedOnly", item, "true or false"),
+        }
+    }
+    if git == (GitConfig { }) { .None } else { .Some(move git) }
+}
+
+/// The largest integer that JavaScript counts exactly, `Number.MAX_SAFE_INTEGER`.
+priv const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0
+
+priv fn whole_minutes(text: str) -> Option<u64> {
+    let minutes = std.num.parse_f64(text) ?? -1.0
+    if !(minutes >= 0.0 && minutes <= MAX_SAFE_INTEGER) || minutes.to_u64().to_f64() != minutes { return .None }
+    .Some(minutes.to_u64())
+}
+
+priv fn ConfigChecker.agents_section(mut checker: ConfigChecker, value: std.json.Value) -> Option<AgentsConfig> {
+    if !bskills.lock.is_object(value) {
+        return checker.reject("agents", "a mapping with include, exclude, and/or default agent lists")
+    }
+    let agents = AgentsConfig { }
+    for key in checker.known_members("agents", value, ["include", "exclude", "default"]) {
+        let ids = checker.agents("agents.${key}", bskills.lock.member(value, key) ?? .Null)
+        match key {
+            "include" => agents.include = move ids,
+            "exclude" => agents.exclude = move ids,
+            _ => agents.default = move ids,
+        }
+    }
+    if agents == (AgentsConfig { }) { .None } else { .Some(move agents) }
+}
+
+priv fn ConfigChecker.max_index_size(mut checker: ConfigChecker, value: std.json.Value) -> Option<std.json.Value> {
+    if !bskills.lock.is_object(value) {
+        return checker.reject("wellKnown", "a mapping with wellKnown settings (e.g. { maxIndexSize: \"8MiB\" })")
+    }
+    if checker.known_members("wellKnown", value, ["maxIndexSize"]).len() == 0 { return .None }
+    let size = bskills.lock.member(value, "maxIndexSize") ?? .Null
+    if parse_well_known_max_index_bytes(size) is .None { return checker.reject("wellKnown.maxIndexSize", MAX_INDEX_SIZE_EXPECTED) }
+    if size is .Str { value: text } { return .Some(bskills.lock.json_text(std.text.trim(text))) }
+    .Some(size.clone())
+}
+
+/// The text of a YAML string, or "" for any other value.
+priv fn plain_text(value: std.json.Value) -> str { if value is .Str { value: text } { text.clone() } else { "" } }
+
+/// The settings of a config file and what was wrong with it.
+@derive(Eq)
+pub struct ParsedConfig {
+    pub path: str,
+    pub config: SkillsConfig,
+    pub warnings: Vec<bskills.core.Diag>,
+}
+
+/// Reads settings from the content of the config file `path`. A key that is unknown, not allowed
+/// in `layer`, or wrong is ignored with a warning. `agent_ids` are the known agents.
+pub fn validate_raw_config(raw: std.json.Value, path: str, layer: ConfigLayer, agent_ids: Vec<str>) -> ParsedConfig fails { bskills.core.Diag } {
+    let config = SkillsConfig { }
+    if raw is .Null { return ParsedConfig { path: path.clone(), config, warnings: [] } }
+    if !bskills.lock.is_object(raw) { fail invalid_yaml(path, "config root must be a YAML mapping (object)") }
+    let checker = ConfigChecker { path: path.clone(), agent_ids: agent_ids.clone(), warnings: [] }
+    for key in bskills.lock.member_names(raw) {
+        let value = bskills.lock.member(raw, key) ?? .Null
+        if !top_level_keys().contains(key) {
+            checker.warnings.push(unknown_key(path, bskills.skills.sanitize_metadata(key), top_level_keys()))
+        } else if layer is .Local && is_global_only_key(key) {
+            checker.warnings.push(local_key_ignored(path, key))
+        } else if value is .Null {
+            checker.warnings.push(invalid_value(path, key, "a non-null value (omit the key to use the default)"))
+        } else {
+            checker.read_setting(mut config, key, value)
+        }
+    }
+    ParsedConfig { path: path.clone(), config, warnings: checker.warnings.clone() }
+}
+
+/// Reads the known top-level setting `key` into `config`.
+priv fn ConfigChecker.read_setting(mut checker: ConfigChecker, mut config: SkillsConfig, key: str, value: std.json.Value) {
+    match key {
+        "scope" => config.scope = match plain_text(value) {
+            "project" => .Some(.Project),
+            "global" => .Some(.Global),
+            _ => checker.reject(key, "'project' or 'global'"),
+        },
+        "telemetry" => config.telemetry = checker.boolean(key, value),
+        "mode" => config.mode = match plain_text(value) {
+            "auto" => .Some(.Auto),
+            "symlink" => .Some(.Symlink),
+            "copy" => .Some(.Copy),
+            _ => checker.reject(key, "'auto', 'symlink', or 'copy'"),
+        },
+        "lockfile" => config.lockfile = checker.boolean(key, value),
+        "gitignore" => config.gitignore = match value {
+            .Bool { value: on } => if on { .Some(.Auto) } else { .Some(.Never) },
+            _ => match plain_text(value) {
+                "auto" => .Some(.Auto),
+                "always" => .Some(.Always),
+                _ => checker.reject(key, "'auto', 'always', true, or false"),
+            },
+        },
+        "audit" => config.audit = checker.audit(value),
+        "fullDepth" => config.full_depth = checker.boolean(key, value),
+        "includeInternal" => config.include_internal = checker.boolean(key, value),
+        "exclude" => config.exclude = checker.texts(key, value),
+        "duplicates" => config.duplicates = match plain_text(value) {
+            "first" => .Some(.First),
+            "error" => .Some(.Error),
+            _ => checker.reject(key, "'first' or 'error'"),
+        },
+        "symlinks" => config.symlinks = match plain_text(value) {
+            "follow" => .Some(.Follow),
+            "reject" => .Some(.Reject),
+            _ => checker.reject(key, "'follow' or 'reject'"),
+        },
+        "git" => config.git = checker.git(value),
+        "agents" => config.agents = checker.agents_section(value),
+        _ => config.max_index_size = checker.max_index_size(value),
+    }
+}
+
+/// Whether `audit.exclude` lists the skill: `owner/repo`, `owner/repo@skill` or `owner/repo@*`,
+/// without regard to case.
+pub fn is_audit_excluded(exclude: Vec<str>, owner_repo: str, skill: Option<str>) -> bool {
+    let repo = std.text.ascii_lower_str(owner_repo)
+    for raw in exclude {
+        let entry = std.text.ascii_lower_str(std.text.trim(raw))
+        if entry == "" { continue }
+        let at = std.bytes.find_byte(entry, 0, entry.len(), '@')
+        if at == entry.len() {
+            if entry == repo { return true }
+        } else if skill is .Some(name) && entry[0..at] == repo {
+            let wanted = entry[at + 1..entry.len()]
+            if wanted == "*" || wanted == std.text.ascii_lower_str(name) { return true }
+        }
+    }
+    false
+}

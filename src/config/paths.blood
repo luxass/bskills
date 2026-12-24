@@ -1,0 +1,47 @@
+/// Where config files are.
+namespace bskills.config
+
+pub const LOCAL_CONFIG_FILE: str = "skills.config.yaml"
+pub const GLOBAL_CONFIG_FILE: str = "config.yaml"
+pub const CONFIG_SCHEMA_URL: str = "https://skills.sh/schemas/config.json"
+
+/// The folder of the global config: `$XDG_CONFIG_HOME/skills` or `~/.config/skills`.
+pub fn global_config_dir() -> str needs { std.sys.Env } {
+    let xdg = trimmed_env("XDG_CONFIG_HOME")
+    if xdg != "" { return std.path.join(xdg, "skills") }
+    let home = trimmed_env("HOME")
+    if home == "" { home = trimmed_env("USERPROFILE") }
+    if home == "" { home = std.sys.home_dir() ?? "" }
+    std.path.join(std.path.join(home, ".config"), "skills")
+}
+
+priv fn trimmed_env(name: str) -> str needs { std.sys.Env } {
+    let value = std.sys.Env.var(name) ?? ""
+    std.text.trim(value).clone()
+}
+
+pub fn global_config_path() -> str needs { std.sys.Env } { std.path.join(global_config_dir(), GLOBAL_CONFIG_FILE) }
+
+pub fn local_config_path(cwd: str) -> str { std.path.join(cwd, LOCAL_CONFIG_FILE) }
+
+/// The same file name with `.yml`, or `.None` when `path` does not end in `.yaml`.
+pub fn yml_alias_path(path: str) -> Option<str> {
+    if path.ends_with(".yaml") { .Some("${path[0..path.len() - 5]}.yml") } else { .None }
+}
+
+/// A config file, and a warning when a second one beside it is ignored.
+@derive(Eq)
+pub struct DiscoveredConfigFile {
+    pub path: str,
+    pub warning: Option<bskills.core.Diag> = .None,
+}
+
+/// Finds the config file `path` or its `.yml` alias. When both exist, `path` wins.
+pub fn discover_config_file(path: str) -> Option<DiscoveredConfigFile> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found = std.sys.Fs.exists(path)?
+    if yml_alias_path(path) is .Some(alias) && std.sys.Fs.exists(alias)? {
+        if !found { return .Some(DiscoveredConfigFile { path: alias.clone() }) }
+        return .Some(DiscoveredConfigFile { path: path.clone(), warning: .Some(duplicate_file(path, alias)) })
+    }
+    if found { .Some(DiscoveredConfigFile { path: path.clone() }) } else { .None }
+}

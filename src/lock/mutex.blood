@@ -11,6 +11,7 @@ priv const LOCK_ACQUIRE_TIMEOUT_MS: i64 = 10_000
 priv const STALE_LOCK_MS: i64 = 5_000
 priv const RECOVER_WAIT_TIMEOUT_MS: i64 = 2_000
 
+@derive(Copy)
 priv enum RecoverOutcome { Acquired, Unavailable, Busy }
 
 /// Runs `f` while holding the mutex for the absolute path `path`. Not reentrant. Fails with

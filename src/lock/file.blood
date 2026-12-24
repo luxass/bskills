@@ -108,11 +108,11 @@ pub fn write_lock_file(path: str, lock: LockDocument) needs { std.sys.Fs } fails
 /// Replaces the file at `path` with `content` through a temporary sibling and a rename. A
 /// symbolic link stays a link and its target is replaced, so linked dotfiles keep working. A
 /// file that is not writable fails, although a rename alone would succeed.
-pub fn write_file_atomic(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn write_file_atomic(path: str, content: str, mode: u32 = 0o666) needs { std.sys.Fs } fails { std.sys.IoError } {
     let target = writable_target(path)?
     let (pid, nonce) = std.sys.Fs.temp_seed(target)
     let temp = "${target}.${pid}.${nonce}.tmp"
-    write_new_file(temp, content, 0o666)?
+    write_new_file(temp, content, mode)?
     errdefer { let _ = removed(temp) }
     std.sys.Fs.rename(temp, target)?
 }

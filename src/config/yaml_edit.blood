@@ -1,0 +1,220 @@
+/// Edits one setting in the text of a config file. Blood's YAML package drops comments, so a block
+/// mapping is changed line by line and every other byte stays. The result is read back and
+/// compared, so a layout that this code does not understand is refused and never damaged.
+namespace bskills.config
+
+/// Lines `start..end` of the entry `key`. Comments above it are not part of it.
+priv struct BlockEntry {
+    key: str,
+    start: u64,
+    end: u64,
+}
+
+/// The text `content` with `path`, a key or a key and a nested key, set to `value`, or removed
+/// when `value` is `.None`. Answers `.None` when there was nothing to remove.
+priv fn edit_yaml(file: str, content: str, path: Vec<str>, value: Option<std.json.Value>) -> Option<str> fails { bskills.core.Diag } {
+    let before = parse_yaml_value(file, content)?
+    if before is .Null { before = bskills.lock.empty_object() }
+    if !bskills.lock.is_object(before) { fail invalid_yaml(file, "config root must be a YAML mapping (object)") }
+    let after = before.clone()
+    if !edit_value(file, mut after, path, value)? { return .None }
+
+    let text = content.replace("\r\n", "\n")
+    if text != "" && !text.ends_with("\n") { text = "${text}\n" }
+    let lines: Vec<str> = []
+    for line in text.split("\n") { lines.push(line.clone()) }
+    let _ = lines.pop() ?? ""
+    let entries = block_entries(lines, 0, lines.len())
+    let edited = if entries.len() == 0 && bskills.lock.member_names(before).len() == 0 && !holds_flow_map(lines) {
+        // Only comments, or nothing.
+        let gap = if lines.len() == 0 || lines[lines.len() - 1] == "" { "" } else { "\n" }
+        "${text}${gap}${block_entry(path[0], bskills.lock.member(after, path[0]) ?? .Null, 0)}"
+    } else if entries.len() == 0 {
+        rewrite_flow_root(file, lines, after)?
+    } else {
+        edit_block(lines, entries, before, after, path)
+    }
+    let result = parse_yaml_value(file, edited) catch { bskills.core.Diag { .. } => fail unsupported_layout(file) }
+    if result != after { fail unsupported_layout(file) }
+    .Some(edited)
+}
+
+priv fn unsupported_layout(file: str) -> bskills.core.Diag {
+    bskills.core.Diag {
+        code: "SKILLS_CONFIG_PARSE_ERROR",
+        why: "Cannot change ${file} without damaging its layout.",
+        fix: "Open it with `skills config edit` and change the key by hand.",
+    }
+}
+
+/// Applies the edit to the value `root`; answers `false` when there was nothing to remove.
+priv fn edit_value(file: str, mut root: std.json.Value, path: Vec<str>, value: Option<std.json.Value>) -> bool fails { bskills.core.Diag } {
+    let top = bskills.lock.member(root, path[0])
+    if path.len() == 1 {
+        let .Some(next) = value else {
+            root = bskills.lock.without_member(root, path[0])
+            return top is .Some(_)
+        }
+        bskills.lock.set_member(mut root, path[0], next.clone())
+        return true
+    }
+    let section = top.clone() ?? bskills.lock.empty_object()
+    if section is .Bool { value: on } && path[0] == "audit" {
+        // `audit: true` is short for `audit: { enabled: true }`.
+        if value is .None && path[1] != "enabled" { return false }
+        section = bskills.lock.empty_object()
+        bskills.lock.set_member(mut section, "enabled", .Bool { value: on })
+    }
+    if !bskills.lock.is_object(section) {
+        if value is .None { return false }
+        fail invalid_yaml(file, "${path[0]} must be a mapping to hold ${path[1]}")
+    }
+    if value is .Some(next) {
+        bskills.lock.set_member(mut section, path[1], next.clone())
+    } else {
+        if bskills.lock.member(section, path[1]) is .None { return false }
+        section = bskills.lock.without_member(section, path[1])
+    }
+    if bskills.lock.member_names(section).len() == 0 {
+        root = bskills.lock.without_member(root, path[0])
+    } else {
+        bskills.lock.set_member(mut root, path[0], move section)
+    }
+    true
+}
+
+priv fn indent_of(line: str) -> u64 {
+    let at: u64 = 0
+    while at < line.len() && line.byte(at) == ' ' { at += 1 }
+    at
+}
+
+priv fn is_blank_or_comment(line: str) -> bool {
+    let text = std.text.trim(line)
+    text == "" || text.starts_with("#")
+}
+
+priv fn holds_flow_map(lines: Vec<str>) -> bool { lines.any({ line => !is_blank_or_comment(line) && std.text.trim(line).starts_with("{") }) }
+
+/// The entries of the block mapping in lines `from..to`. An entry runs to its last line of
+/// content, so blank lines and comments between entries belong to none.
+priv fn block_entries(lines: Vec<str>, from: u64, to: u64) -> Vec<BlockEntry> {
+    let entries: Vec<BlockEntry> = []
+    let column: Option<u64> = .None
+    for i in from..to {
+        let line = lines[i]
+        if is_blank_or_comment(line) || line.starts_with("---") || line.starts_with("...") || line.starts_with("%") { continue }
+        let indent = indent_of(line)
+        let first = column ?? indent
+        column = .Some(first)
+        let key = entry_key(line[indent..line.len()].clone())
+        if indent == first && key != "" {
+            entries.push(BlockEntry { key, start: i, end: i + 1 })
+        } else if entries.len() > 0 {
+            entries[entries.len() - 1].end = i + 1
+        }
+    }
+    entries
+}
+
+/// The key that `text` starts with, or "" when it does not start an entry.
+priv fn entry_key(text: str) -> str {
+    let colon = key_length(text)
+    if colon == text.len() || text.starts_with("- ") || text.starts_with("{") || text.starts_with("[") { return "" }
+    let key: str = std.text.trim(text[0..colon]).clone()
+    if key.len() >= 2 && (key.starts_with("\"") || key.starts_with("'")) { key[1..key.len() - 1].clone() } else { key }
+}
+
+/// Where the colon after the key is, or the length of `text` when there is none.
+priv fn key_length(text: str) -> u64 {
+    for i in 0..text.len() {
+        if text.byte(i) == ':' && (i + 1 == text.len() || text.byte(i + 1) == ' ' || text.byte(i + 1) == '\t') { return i }
+    }
+    text.len()
+}
+
+priv fn join_lines(lines: Vec<str>, from: u64, to: u64) -> str {
+    let out = ""
+    for i in from..to { out = "${out}${lines[i]}\n" }
+    out
+}
+
+priv fn find_entry(entries: Vec<BlockEntry>, key: str) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn edit_block(lines: Vec<str>, entries: Vec<BlockEntry>, before: std.json.Value, after: std.json.Value, path: Vec<str>) -> str {
+    let top = path[0]
+    let column = indent_of(lines[entries[0].start])
+    let next = bskills.lock.member(after, top)
+    let .Some(at) = find_entry(entries, top) else {
+        let end = entries[entries.len() - 1].end
+        return "${join_lines(lines, 0, end)}${block_entry(top, next ?? .Null, column)}${join_lines(lines, end, lines.len())}"
+    }
+    let (start, end) = (entries[at].start, entries[at].end)
+    let .Some(value) = next else { return without_entry(lines, entries, at, after) }
+    let nested = block_entries(lines, start + 1, end)
+    let old = bskills.lock.member(before, top) ?? .Null
+    if path.len() == 1 || !bskills.lock.is_object(old) || nested.len() == 0 {
+        return "${join_lines(lines, 0, start)}${replaced_entry(lines[start], top, old, value, column)}${join_lines(lines, end, lines.len())}"
+    }
+    let inner_column = indent_of(lines[nested[0].start])
+    let inner = bskills.lock.member(value, path[1])
+    let .Some(inner_at) = find_entry(nested, path[1]) else {
+        return "${join_lines(lines, 0, end)}${block_entry(path[1], inner ?? .Null, inner_column)}${join_lines(lines, end, lines.len())}"
+    }
+    let .Some(inner_value) = inner else { return without_entry(lines, nested, inner_at, after) }
+    let old_inner = bskills.lock.member(old, path[1]) ?? .Null
+    let line = lines[nested[inner_at].start]
+    "${join_lines(lines, 0, nested[inner_at].start)}${replaced_entry(line, path[1], old_inner, inner_value, inner_column)}${join_lines(lines, nested[inner_at].end, lines.len())}"
+}
+
+/// The entry `key` with a new value. `line` is its first line. A single value keeps its quotes and
+/// the comment behind it; a mapping in flow style stays in flow style.
+priv fn replaced_entry(line: str, key: str, old: std.json.Value, value: std.json.Value, column: u64) -> str {
+    let colon = column + key_length(line[column..line.len()])
+    let head: str = line[0..colon].clone()
+    let rest: str = std.text.trim(line[colon + 1..line.len()]).clone()
+    if bskills.lock.is_object(value) && rest.starts_with("{") {
+        let flow = flow_yaml(value, column + 2)
+        let gap = if flow.contains("\n") { "\n${spaces(column + 2)}" } else { " " }
+        return "${head}:${gap}${flow}\n"
+    }
+    if is_collection(value) || is_collection(old) { return block_entry(key, value, column) }
+    let quote = if rest.starts_with("\"") || rest.starts_with("'") { rest[0..1].clone() } else { "" }
+    let text = yaml_scalar(value, false)
+    if value is .Str { value: plain } && quote != "" && text == plain { text = "${quote}${plain}${quote}" }
+    let comment = std.bytes.find(rest, 0, rest.len(), " #")
+    if comment < rest.len() { text = "${text}${rest[comment..rest.len()]}" }
+    "${head}: ${text}\n"
+}
+
+priv fn is_collection(value: std.json.Value) -> bool { value is .List { .. } || value is .Object { .. } }
+
+/// The text without an entry and the comment directly above it. The line that names the schema
+/// stays. When no setting is left, `{}` takes the place of the mapping, as upstream writes it.
+priv fn without_entry(lines: Vec<str>, entries: Vec<BlockEntry>, at: u64, after: std.json.Value) -> str {
+    let start = entries[at].start
+    while start > 0 && std.text.trim(lines[start - 1]).starts_with("#") && !lines[start - 1].contains("yaml-language-server:") { start -= 1 }
+    let left = if bskills.lock.member_names(after).len() == 0 { "{}\n" } else { "" }
+    let rest = entries[at].end
+    // Do not leave two blank lines, or one at the end, where the entry was.
+    if start > 0 && lines[start - 1] == "" && (rest == lines.len() || lines[rest] == "") && left == "" { start -= 1 }
+    "${join_lines(lines, 0, start)}${left}${join_lines(lines, rest, lines.len())}"
+}
+
+/// A file whose settings are one flow mapping, `{ mode: copy }`, as upstream creates it. Comments
+/// above and below stay; one inside the braces cannot be kept, so such a file is refused.
+priv fn rewrite_flow_root(file: str, lines: Vec<str>, after: std.json.Value) -> str fails { bskills.core.Diag } {
+    let start: u64 = 0
+    while start < lines.len() && !std.text.trim(lines[start]).starts_with("{") { start += 1 }
+    let end = lines.len()
+    while end > start && is_blank_or_comment(lines[end - 1]) { end -= 1 }
+    for i in start..end {
+        if lines[i].starts_with("#") || lines[i].contains(" #") { fail unsupported_layout(file) }
+    }
+    "${join_lines(lines, 0, start)}${flow_yaml(after, 0)}\n${join_lines(lines, end, lines.len())}"
+}
