@@ -1,5 +1,5 @@
 // Runs the same commands through upstream `skills` and through bskills, each in its own temp HOME
-// and project, and compares exit codes, JSON output and every file and link left behind.
+// and project, and compares exit codes, SKILLS_* codes, JSON output and every file and link left behind.
 //
 //   node tools/compare-upstream.mjs <upstream cli.mjs> <bskills binary> [name filter]
 //
@@ -78,6 +78,9 @@ const fill = (text, world) => text.replace('{source}', world.source).replace('{r
 /** Paths that differ between two runs, and times, become fixed words. */
 const plain = (text, world) => text.replaceAll(world.root, '<ROOT>').replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z/g, '<TIME>');
 
+/** The error and warning codes in the output. Their wording may differ. */
+const codes = (output) => [...new Set(output.match(/\b(?:B?SKILLS)_[A-Z0-9_]+\b/g) ?? [])].sort().join(' ') || 'none';
+
 /** Every file, folder and link of the project and HOME, and whatever else is left in the root. */
 function snapshot(world) {
   const found = {};
@@ -86,9 +89,9 @@ function snapshot(world) {
     const stat = lstatSync(path);
     if (stat.isSymbolicLink()) found[name] = `link ${plain(readlinkSync(path), world)}`;
     else if (stat.isDirectory()) {
-      found[name] = 'dir';
+      found[name] = `dir ${(stat.mode & 0o777).toString(8)}`;
       for (const child of readdirSync(path)) visit(join(path, child));
-    } else found[name] = `file ${stat.mode & 0o111 ? 'x' : '-'} ${plain(readFileSync(path, 'utf8'), world)}`;
+    } else found[name] = `file ${(stat.mode & 0o777).toString(8)} ${plain(readFileSync(path, 'utf8'), world)}`;
   };
   for (const child of readdirSync(world.root)) if (child !== 'repo' && child !== 'source') visit(join(world.root, child));
   return found;
@@ -210,6 +213,7 @@ for (const [name, steps] of Object.entries(scenarios)) {
     const got = ours[i];
     if (want.change || differences.length > 0) return;
     if (want.status !== got.status) differences.push(`exit status: upstream ${want.status}, bskills ${got.status}`);
+    if (codes(want.output) !== codes(got.output)) differences.push(`codes: upstream ${codes(want.output)}, bskills ${codes(got.output)}`);
     if (want.json !== got.json) differences.push(`JSON:\n    upstream ${want.json}\n    bskills  ${got.json}`);
     for (const path of new Set([...Object.keys(want.files), ...Object.keys(got.files)])) {
       if (want.files[path] !== got.files[path]) differences.push(`${path}:\n    upstream ${want.files[path] ?? 'missing'}\n    bskills  ${got.files[path] ?? 'missing'}`);

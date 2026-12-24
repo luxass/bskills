@@ -16,8 +16,9 @@ blood test
 blood build bskills.main -o ./bskills
 ```
 
-To compare the built program with upstream, install `skills@1.12.2` in a folder of its own, then:
+To compare the built program with upstream, check out and build upstream at that commit in a folder of its
+own. The published 1.12.2 is one commit older, so its `config list` differs. Then:
 
 ```sh
-node tools/compare-upstream.mjs <folder>/node_modules/skills/bin/cli.mjs ./bskills
+node tools/compare-upstream.mjs <upstream folder>/bin/cli.mjs ./bskills
 ```
