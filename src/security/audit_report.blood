@@ -223,7 +223,7 @@ priv fn compact_finding(palette: bskills.ui.Palette, finding: AuditFinding) -> V
 
 /// The warning about a flagged skill, with a short form of each finding.
 pub fn flagged_audit_report(palette: bskills.ui.Palette, flagged: FlaggedSkillAudit) -> str {
-    let lines: Vec<str> = [flagged.diagnostic.format()]
+    let lines: Vec<str> = [palette.format_diag(flagged.diagnostic)]
     for finding in flagged.findings {
         for line in compact_finding(palette, finding) { lines.push(line.clone()) }
     }

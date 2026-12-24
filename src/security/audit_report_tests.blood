@@ -94,7 +94,7 @@ test "prompts on critical when interactive, warns on medium/high when non-intera
         let asked: Vec<str> = []
         assert decide("critical", .Ask, false, mut asked) == .Ok(false)
         assert asked == ["alpha"]
-        assert bskills.skills.strip_terminal_escapes(std.sys.Stdio.Capture.stderr_text()?) == "Security audits on skills.sh flag alpha: Snyk: critical risk\nReview the findings before an agent uses it: https://skills.sh/owner/repo/alpha\nSnyk · critical risk finding.\n"
+        assert bskills.skills.strip_terminal_escapes(std.sys.Stdio.Capture.stderr_text()?) == "[SKILLS_AUDIT_FLAGGED] Security audits on skills.sh flag alpha: Snyk: critical risk\n╰▶ fix: Review the findings before an agent uses it: https://skills.sh/owner/repo/alpha\nSnyk · critical risk finding.\n"
         assert decide("critical", .Ask, true, mut asked) == .Ok(true)
 
         asked.clear()

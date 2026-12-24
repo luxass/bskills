@@ -153,11 +153,16 @@ priv fn rank_partial_matches(exact: [SearchSkill], lists: [Vec<SearchSkill>]) ->
 /// Searches for `query`. When few skills match every term, skills that match all terms but one
 /// follow. Those extra searches may fail without an error.
 pub fn search_ranked_skills(query: str, owner: Option<str>) -> RankedSearchResult needs { http.Client, std.sys.Env, std.tasks.Tasks } fails { bskills.core.Diag } {
-    let base: str = search_api_base()
+    search_ranked_skills_at(search_api_base(), query, owner)?
+}
+
+/// [[search_ranked_skills]] with the search server `base`, for a task that cannot read the
+/// environment. No further request starts once the scope of the task is cancelled.
+pub fn search_ranked_skills_at(base: str, query: str, owner: Option<str>) -> RankedSearchResult needs { http.Client, std.tasks.Tasks } fails { bskills.core.Diag } {
     let skills: Vec<SearchSkill> = fetch_matches_from(base, query, owner)?
     let exact_count: u64 = skills.len()
     let terms: Vec<str> = search_terms(query)
-    if exact_count >= MIN_EXACT_RESULTS || terms.len() < 2 || terms.len() > MAX_FALLBACK_TERMS {
+    if exact_count >= MIN_EXACT_RESULTS || terms.len() < 2 || terms.len() > MAX_FALLBACK_TERMS || std.tasks.scope_cancelled() {
         return RankedSearchResult { skills, exact_count }
     }
     let shorter: Vec<str> = []
