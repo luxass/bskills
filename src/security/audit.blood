@@ -115,23 +115,11 @@ priv fn audit_display_name(skill: bskills.core.Skill) -> str {
 /// The name of `skill` on skills.sh, which does not know about `--rename`.
 priv fn audit_skill_slug(skill: bskills.core.Skill) -> str { skill.renamed_from.clone() ?? audit_display_name(skill) }
 
-/// Whether `exclude` lists the skill: `owner/repo`, `owner/repo@skill` or `owner/repo@*`, without
-/// regard to case.
-// TODO(merge): use bskills.config.is_audit_excluded from port/config-lock.
-priv fn is_excluded_from_audit(exclude: [str], source: str, slug: str) -> bool {
-    let repo: str = std.text.ascii_lower_str(source)
-    let skill: str = "$repo@${std.text.ascii_lower_str(slug)}"
-    exclude.any({ raw =>
-        let entry: str = std.text.ascii_lower_str(raw.trim())
-        entry != "" && (entry == repo || entry == skill || entry == "$repo@*")
-    })
-}
-
 /// Whether audits may be read. `--audit` wins over the opt-out variables, and they win over the
 /// `audit` setting. Without a setting, audits follow telemetry.
-pub fn is_audit_enabled(policy: AuditPolicy, telemetry: bskills.utils.Telemetry) -> bool needs { std.sys.Env } {
-    if policy.force_enabled { return true }
-    match policy.enabled {
+pub fn is_audit_enabled(policy: bskills.config.RuntimePolicy, telemetry: bskills.utils.Telemetry) -> bool needs { std.sys.Env } {
+    if policy.audit_forced { return true }
+    match policy.audit_enabled {
         .Some(true) => !bskills.utils.is_telemetry_env_opted_out(),
         .Some(false) => false,
         .None => telemetry.is_enabled(),
@@ -282,11 +270,11 @@ priv fn audit_detail_url(source: str, slug: str) -> str {
 
 /// The audits that skills.sh has for the skills `slugs` of the public repository `source`, by slug
 /// and provider key. `None` when audits are off or cannot be read. Only flagged skills get details.
-pub fn fetch_audit_data(source: str, slugs: [str], policy: AuditPolicy, telemetry: bskills.utils.Telemetry, timeout_ms: u64) -> Option<Map<str, Map<str, PartnerAudit>>> needs { http.Client, std.sys.Env, std.tasks.Tasks } {
+pub fn fetch_audit_data(source: str, slugs: [str], policy: bskills.config.RuntimePolicy, telemetry: bskills.utils.Telemetry, timeout_ms: u64) -> Option<Map<str, Map<str, PartnerAudit>>> needs { http.Client, std.sys.Env, std.tasks.Tasks } {
     if !is_audit_enabled(policy, telemetry) { return .None }
     let wanted: Vec<str> = []
     for slug in slugs {
-        if !(wanted.any({ known => known == slug })) && !is_excluded_from_audit(policy.exclude, source, slug) {
+        if !(wanted.any({ known => known == slug })) && !bskills.config.is_audit_excluded(policy.audit_exclude, source, .Some(slug.clone())) {
             wanted.push(slug.clone())
         }
     }
@@ -358,7 +346,7 @@ priv fn audit_skipped(source: str) -> bskills.core.Diag {
 
 /// Audits the skills of each repository that `lookup` confirms to be public. The name of a private
 /// repository, or of one that may be private, is never sent to skills.sh.
-pub fn find_flagged_audits(targets: [AuditTarget], policy: AuditPolicy, telemetry: bskills.utils.Telemetry, lookup: |str| -> Option<bskills.sources.GitHubRepoInfo>) -> FlaggedAudits needs { http.Client, std.sys.Env, std.tasks.Tasks } {
+pub fn find_flagged_audits(targets: [AuditTarget], policy: bskills.config.RuntimePolicy, telemetry: bskills.utils.Telemetry, lookup: |str| -> Option<bskills.sources.GitHubRepoInfo>) -> FlaggedAudits needs { http.Client, std.sys.Env, std.tasks.Tasks } {
     let result = FlaggedAudits { flagged: [], warnings: [] }
     let groups: Vec<AuditTarget> = []
     for target in targets {

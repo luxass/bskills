@@ -5,8 +5,8 @@ priv fn answering(move config: http.ClientStubConfig, url: str, status: u16, bod
     http.ClientStubConfig.with_route(move config, http.StubRoute.text(.Get, .Url { url: url.clone() }, status, body))
 }
 
-priv fn policy(enabled: Option<bool>, exclude: [str]) -> AuditPolicy {
-    AuditPolicy { enabled, force_enabled: false, exclude: [entry.clone() for entry in exclude] }
+priv fn policy(enabled: Option<bool>, exclude: [str]) -> bskills.config.RuntimePolicy {
+    bskills.config.RuntimePolicy { audit_enabled: enabled, audit_exclude: [entry.clone() for entry in exclude] }
 }
 
 priv fn telemetry_set(configured: Option<bool>) -> bskills.utils.Telemetry { bskills.utils.Telemetry.new("", false, .None, configured) }
@@ -36,10 +36,6 @@ test "enriches only flagged skills and deduplicates slugs" {
 }
 
 test "skips critical skills excluded by audit.exclude" {
-    for entry in ["owner/repo@excluded-skill", "Owner/Repo", "owner/repo@*"] {
-        assert is_excluded_from_audit([entry.clone()], "owner/repo", "excluded-skill")
-    }
-    assert !is_excluded_from_audit(["owner/repo@other", "owner/repository", ""], "owner/repo", "excluded-skill")
     let config = http.ClientStubConfig.empty().with_route(http.StubRoute.text(.Get, .Any, 200, "{\"excluded-skill\":{}}"))
     provide { std.sys.Env.Empty, http.Client.Stub(move config), std.tasks.PoolTasks } {
         assert fetch_audit_data("owner/repo", ["excluded-skill"], policy(.Some(true), ["owner/repo@excluded-skill"]), telemetry_set(.None), 3000) is .None
@@ -55,7 +51,7 @@ test "opt-out variables turn audits off for every setting but --audit" {
                 let telemetry = telemetry_set(.None)
                 assert fetch_audit_data("a/b", ["c"], policy(.None, []), telemetry, 3000) is .None
                 assert fetch_audit_data("a/b", ["c"], policy(.Some(true), []), telemetry, 3000) is .None
-                assert is_audit_enabled(AuditPolicy { enabled: .Some(false), force_enabled: true, exclude: [] }, telemetry)
+                assert is_audit_enabled(bskills.config.RuntimePolicy { audit_enabled: .Some(false), audit_forced: true }, telemetry)
             }
         }
     }
