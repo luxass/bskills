@@ -50,7 +50,7 @@ pub struct SourceFetcher {
     priv submodules_failed: bool = false,
 }
 
-priv fn Context.new_fetcher(ctx: Context) -> SourceFetcher {
+pub fn Context.new_fetcher(ctx: Context) -> SourceFetcher {
     let clones = bskills.sources.GitClones.new()
     clones.submodules = ctx.policy.submodules
     SourceFetcher { console: ctx.console.clone(), host: ctx.host.clone(), github: ctx.github.clone(), clones }
@@ -178,7 +178,7 @@ priv fn SourceFetcher.discover_clone(mut f: SourceFetcher, mut spinner: bskills.
 }
 
 /// Clones the repository, or gives the clone that the requests share.
-priv fn SourceFetcher.clone_source(mut f: SourceFetcher, parsed: bskills.core.ParsedSource, options: ResolveOptions) -> str
+pub fn SourceFetcher.clone_source(mut f: SourceFetcher, parsed: bskills.core.ParsedSource, options: ResolveOptions) -> str
     needs { CommandServices } fails { bskills.core.Diag } {
     if f.shared_dir is .Some(dir) { return dir.clone() }
     if f.shared_error is .Some(error) { fail error.clone() }
@@ -200,7 +200,7 @@ priv fn SourceFetcher.clone_source(mut f: SourceFetcher, parsed: bskills.core.Pa
 }
 
 /// The commit of the clone, after the checks that the config asks for.
-priv fn SourceFetcher.checked_commit(mut f: SourceFetcher, dir: str, url: str, git: bskills.config.GitConfig) -> Option<str>
+pub fn SourceFetcher.checked_commit(mut f: SourceFetcher, dir: str, url: str, git: bskills.config.GitConfig) -> Option<str>
     needs { CommandServices } fails { bskills.core.Diag } {
     let .Some(policy) = bskills.security.commit_policy(git) else { return bskills.sources.head_commit(dir) }
     for answer in f.policy_answers {
@@ -365,7 +365,7 @@ priv fn SourceFetcher.resolve_skills(mut f: SourceFetcher, mut spinner: bskills.
                 let attempt: Result<ResolvedSkills, bskills.sources.BlobUnavailable> = try f.fetch_blob_skills(owner_repo, parsed, options)
                 match move attempt {
                     .Ok(resolved) => {
-                        if options.exclude.len() == 0 { spinner.stop("Found ${f.console.palette.green("${resolved.skills.len()}")} ${bskills.ui.pluralize(resolved.skills.len(), "skill")}") }
+                        if options.exclude.len() == 0 { spinner.stop("Found ${f.console.palette.green(bskills.ui.pluralize(resolved.skills.len(), "skill"))}") }
                         return resolved
                     },
                     .Err(unavailable) => fallback = unavailable.reason,
@@ -496,7 +496,7 @@ priv fn fetch_group_with_env(env: std.sys.EnvMap, f: SourceFetcher, group: Reque
 /// Errors come back in `error`. Release each source with [[Context.release_source]].
 pub fn Context.fetch_sources(mut ctx: Context, requests: Vec<SourceRequest>) -> Vec<FetchedSource> needs { CommandServices } {
     if requests.len() == 0 { return [] }
-    let label = "${requests.len()} ${bskills.ui.pluralize(requests.len(), "source")}"
+    let label = bskills.ui.pluralize(requests.len(), "source")
     let spinner = ctx.console.spinner()
     spinner.start("Downloading ${label}…")
 
