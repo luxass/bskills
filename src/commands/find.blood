@@ -1,6 +1,169 @@
-/// Searches for skills: `skills find`.
+/// Searches for skills: `skills find`. Mirrors upstream's `src/commands/find.ts`.
 namespace bskills.commands
 
-pub fn run_find(mut _ctx: Context, _args: Vec<str>) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
-    fail not_ported("find")
+@derive(Eq, Show)
+priv struct FindOptions {
+    query: str,
+    owner: Option<str> = .None,
+    errors: Vec<bskills.core.Diag> = [],
+}
+
+priv fn parse_find_options(args: Vec<str>) -> FindOptions {
+    let parsed = parse_args(args, [
+        value_option("owner", "", "a GitHub owner"),
+        switch_option("no-config"),
+        switch_option("no-telemetry"),
+    ])
+    let options = FindOptions { query: std.text.join(parsed.positionals, " "), errors: parsed.errors.clone() }
+    let owners = parsed.all("owner")
+    if owners.len() > 0 {
+        options.owner = bskills.sources.normalize_search_owner(owners[owners.len() - 1])
+        if options.owner is .None {
+            options.errors.push(bskills.core.diag("SKILLS_INVALID_OPTION_VALUE", "--owner must be a valid GitHub owner"))
+        }
+    }
+    options
+}
+
+/// How a search ended.
+@derive(Eq, Show)
+priv enum FindOutcome {
+    Done { status: u8 },
+    /// The user chose this skill in the prompt.
+    Picked { skill: bskills.sources.SearchSkill },
+}
+
+pub fn run_find(mut ctx: Context, args: Vec<str>) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    match find_skills(mut ctx, args)? {
+        .Done { status } => status,
+        .Picked { skill } => {
+            let status = run_add(mut ctx, picked_add_args(skill, args))?
+            print_find_footer(mut ctx, skill)?
+            status
+        },
+    }
+}
+
+/// Prints the skills for the query in `args`, or lets the user search when there is none.
+priv fn find_skills(mut ctx: Context, args: Vec<str>) -> FindOutcome needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    let options = parse_find_options(args)
+    if options.errors.len() > 0 {
+        for error in options.errors { print_error(ctx.console.palette, error) }
+        std.sys.Stdio.eprintln("Usage: npx skills find <query> [--owner <owner>]")
+        return .Done { status: 1 }
+    }
+    ctx.load_config(args)?
+    if ctx.running_agent is .None {
+        ctx.print_logo()
+        ctx.console.print_result("")?
+    }
+    if options.query != "" {
+        ctx.print_matches(options)?
+        return .Done { status: 0 }
+    }
+    let palette = ctx.console.palette
+    let reset = palette.reset()
+    let dim = palette.start_dim()
+    if !std.sys.Stdio.is_tty(0) || ctx.running_agent is .Some(_) {
+        ctx.console.print_result(std.text.join([
+            "${dim}Tip: if running in a coding agent, follow these steps:${reset}",
+            "${dim}  1) npx skills find [query] [--owner <owner>]${reset}",
+            "${dim}  2) npx skills add <owner/repo@skill>${reset}",
+            "",
+            "${dim}Usage: npx skills find <query> [--owner <owner>]${reset}",
+        ], "\n"))?
+        return .Done { status: 0 }
+    }
+    let picked = pick_skill(mut ctx.console, options.owner)
+    ctx.telemetry.track(.Find { query: "", result_count: if picked is .Some(_) { 1 } else { 0 }, interactive: true })
+    let .Some(skill) = picked else {
+        ctx.console.print_result("${dim}Search cancelled${reset}\n")?
+        return .Done { status: 0 }
+    }
+    ctx.console.print_result("\n${palette.start_text()}Installing ${palette.start_bold()}${skill.name}${reset} from ${dim}${skill_package(skill)}${reset}…\n")?
+    .Picked { skill }
+}
+
+/// Prints how to install each skill that matches the query.
+priv fn Context.print_matches(mut ctx: Context, options: FindOptions) needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    let query = options.query.clone()
+    let found = bskills.sources.search_ranked_skills(query, options.owner)?
+    ctx.telemetry.track(.Find { query: query.clone(), result_count: found.skills.len(), interactive: false })
+    let palette = ctx.console.palette
+    let reset = palette.reset()
+    let dim = palette.start_dim()
+    if found.skills.len() == 0 {
+        let from_owner = if options.owner is .Some(owner) { " from owner \"${owner}\"" } else { "" }
+        ctx.console.print_result("${dim}No skills found for \"${query}\"${from_owner}${reset}")?
+        return
+    }
+    let base = bskills.sources.search_api_base()
+    ctx.console.print_result("${dim}Install with${reset} npx skills add <source>\n")?
+    for i in 0..found.skills.len() {
+        if i == found.exact_count {
+            let heading = if i == 0 { "No skills matched every term in \"${query}\". Partial matches:" } else { "Partial matches (some terms of \"${query}\"):" }
+            ctx.console.print_result("${dim}${heading}${reset}\n")?
+        }
+        let skill = found.skills[i]
+        let installs = format_installs(skill.installs)
+        let badge = if installs == "" { "" } else { " ${palette.start_cyan()}${installs}${reset}" }
+        ctx.console.print_result("${palette.start_text()}${install_source(skill)}${reset}${badge}\n${dim}└ ${base}/${skill.slug}${reset}\n")?
+    }
+}
+
+/// What `skills add` takes to reach the skill, without its name.
+priv fn skill_package(skill: bskills.sources.SearchSkill) -> str { if skill.source == "" { skill.slug.clone() } else { skill.source.clone() } }
+
+/// The source for `skills add` that names the skill too.
+priv fn install_source(skill: bskills.sources.SearchSkill) -> str needs { std.sys.Env, std.sys.Fs } {
+    let package = skill_package(skill)
+    // A source that cannot be read must not hide the other results.
+    let site: Option<str> = try {
+        let source = bskills.sources.parse_source(package)?
+        if source.kind is .WellKnown { .Some(source.url.split("#")[0].clone()) } else { .None }
+    } catch { bskills.core.Diag { .. } => .None }
+    if site is .Some(url) { "${url}#@${bskills.sources.encode_uri_component(skill.name)}" } else { "${package}@${skill.name}" }
+}
+
+/// The arguments of `skills add` for a skill from the prompt. The search server wrote its name and
+/// source, so neither may stand where an option could.
+priv fn picked_add_args(skill: bskills.sources.SearchSkill, args: Vec<str>) -> Vec<str> {
+    let add_args: Vec<str> = ["--skill=${skill.name}"]
+    for flag in ["--no-config", "--no-telemetry"] { if args.contains(flag) { add_args.push(flag.clone()) } }
+    add_args.push("--")
+    add_args.push(skill_package(skill))
+    add_args
+}
+
+/// Links to the page of the installed skill, but only when its repository is known to be public.
+priv fn print_find_footer(mut ctx: Context, skill: bskills.sources.SearchSkill) needs { CommandServices } fails { std.sys.IoError } {
+    let base = bskills.sources.search_api_base()
+    let is_public = false
+    if package_repository(skill_package(skill)) is .Some(repo) && ctx.github.fetch_repo_info(repo) is .Some(info) { is_public = info.private == .Some(false) }
+    let palette = ctx.console.palette
+    let (label, link) = if is_public { ("View the skill at", "${base}/${skill.slug}") } else { ("Discover more skills at", base) }
+    ctx.console.print_result("\n${palette.start_dim()}${label}${palette.reset()} ${palette.start_text()}${link}${palette.reset()}\n")?
+}
+
+/// `owner/repo` from `owner/repo` or `owner/repo@skill`.
+priv fn package_repository(package: str) -> Option<str> {
+    let at = package.rfind("@") ?? 0
+    let repo = if at > 0 { package[0..at].clone() } else { package.clone() }
+    let parts = repo.split("/")
+    if parts.len() == 2 && parts[0] != "" && parts[1] != "" { .Some(repo) } else { .None }
+}
+
+/// `1 install`, `3.7K installs` or `1M installs`; "" for none.
+priv fn format_installs(count: Option<u64>) -> str {
+    let installs = count ?? 0
+    if installs == 0 { return "" }
+    if installs == 1 { return "1 install" }
+    if installs < 1_000 { return "${installs} installs" }
+    if installs < 1_000_000 { "${in_tenths(installs, 1_000)}K installs" } else { "${in_tenths(installs, 1_000_000)}M installs" }
+}
+
+/// `count` in units of `unit`, rounded to one decimal, which is left out when it is zero.
+priv fn in_tenths(count: u64, unit: u64) -> str {
+    let tenths = (count / (unit / 10)) + (if count % (unit / 10) * 2 >= unit / 10 { 1 } else { 0 })
+    if tenths % 10 == 0 { "${tenths / 10}" } else { "${tenths / 10}.${tenths % 10}" }
 }

@@ -69,6 +69,13 @@ test "config rejects unknown options with exit code 1" {
     }
 }
 
+test "find rejects unknown options with exit code 1" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(person_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        assert run_here(["find", "react", "--not-a-real-flag"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("Unknown option: --not-a-real-flag")
+    }
+}
+
 /// Whether the program's output has colours when it goes to a pipe.
 priv fn is_colored(args: Vec<str>, vars: Vec<(str, str)>) -> bool needs { std.sys.Random, std.tasks.Tasks } fails { std.Malformed } {
     let pairs: Vec<(str, str)> = [("HOME", "/home/u")]
