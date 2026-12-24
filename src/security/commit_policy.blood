@@ -1,0 +1,101 @@
+/// The rule that a Git commit must be old enough, and verified by GitHub, before its skills are
+/// installed. The settings are `git.minimumAge` and `git.verifiedOnly`.
+namespace bskills.security
+
+/// A commit and its committer date, in milliseconds since 1970. The committer chooses that date.
+@derive(Eq, Show)
+pub struct CommitHead {
+    pub sha: str,
+    pub time_ms: i64,
+}
+
+/// What GitHub says about a commit's signature.
+@derive(Eq, Show)
+pub struct CommitVerification {
+    pub verified: bool,
+    /// When GitHub verified it, in milliseconds since 1970.
+    pub time_ms: Option<i64> = .None,
+}
+
+/// The rule in `git`, or `.None` when it asks for nothing.
+pub fn commit_policy(git: bskills.config.GitConfig) -> Option<bskills.config.GitConfig> {
+    if (git.minimum_age ?? 0) > 0 || (git.verified_only ?? false) { .Some(git.clone()) } else { .None }
+}
+
+/// Checks the checked-out commit `head` and answers the SHA that passed, for the caller to pin.
+/// `head` is `.None` when Git could not tell. `on_github` says that the source is a GitHub
+/// repository. `fetch_verification` asks GitHub about exactly that SHA; `.None` is no answer.
+/// It is called only when the rule needs it. `warnings` gets what the user should know.
+pub fn check_commit_policy(
+    head: Option<CommitHead>,
+    policy: bskills.config.GitConfig,
+    on_github: bool,
+    mut warnings: Vec<bskills.core.Diag>,
+    fetch_verification: |str| -> Option<CommitVerification> from {},
+) -> str needs { std.sys.Clock } fails { bskills.core.Diag } {
+    let minutes = policy.minimum_age ?? 0
+    let .Some(checked_out) = head else {
+        fail bskills.core.diag("SKILLS_COMMIT_METADATA_UNAVAILABLE", "Could not read the checked-out Git commit and its date.")
+    }
+    let sha = checked_out.sha.clone()
+    let commit: str = sha[0..(if sha.len() < 12 { sha.len() } else { 12 })].clone()
+    let since = checked_out.time_ms
+    if bskills.config.requires_verified_commit(policy) {
+        let hint = if policy.verified_only is .None { " git.minimumAge enables git.verifiedOnly by default." } else { "" }
+        if !on_github {
+            fail bskills.core.Diag {
+                code: "SKILLS_VERIFICATION_UNSUPPORTED",
+                why: "Cannot verify ${commit} on this Git host.${hint}",
+                fix: "Use a GitHub source or configure GH_HOST for GitHub Enterprise.",
+            }
+        }
+        let .Some(record) = fetch_verification(sha) else { fail verification_unavailable(commit) }
+        if !record.verified {
+            fail bskills.core.Diag {
+                code: "SKILLS_COMMIT_UNVERIFIED",
+                why: "GitHub has not verified the signature on ${commit}.${hint}",
+                fix: "Pin a GitHub-verified commit or check your policy with `skills config get git.verifiedOnly`.",
+            }
+        }
+        if minutes == 0 { return sha }
+        let .Some(verified_at) = record.time_ms else { fail verification_unavailable(commit) }
+        // A newly verified, backdated commit must still wait the full time.
+        if verified_at > since { since = verified_at }
+    } else {
+        warnings.push(bskills.core.Diag {
+            code: "SKILLS_UNVERIFIED_COMMIT_AGE",
+            why: "git.verifiedOnly is false. The committer can backdate a commit to bypass git.minimumAge.",
+            fix: "Unset git.verifiedOnly to require GitHub verification.",
+        })
+    }
+    let waited_ms = std.sys.Clock.wall().ns / NANOS_PER_MS - since
+    if waited_ms < 0 || waited_ms.to_u64() / 60_000 < minutes { fail too_young(commit, minutes, since) }
+    sha
+}
+
+priv fn verification_unavailable(commit: str) -> bskills.core.Diag {
+    bskills.core.Diag {
+        code: "SKILLS_VERIFICATION_UNAVAILABLE",
+        why: "Could not obtain the required GitHub verification data for ${commit}.",
+        fix: "Check GitHub access and rate limits, then retry.",
+    }
+}
+
+priv const NANOS_PER_MS: i64 = 1_000_000
+
+/// The last date that a `Timestamp` holds, in the year 2262, in milliseconds since 1970.
+priv const LAST_DATE_MS: i64 = 9_223_372_036_854
+
+priv fn too_young(commit: str, minutes: u64, since: i64) -> bskills.core.Diag {
+    let last_minute = (LAST_DATE_MS / 60_000).to_u64()
+    let eligible = ""
+    if minutes < last_minute && since >= 0 && since < LAST_DATE_MS - minutes.to_i64() * 60_000 {
+        let at = std.time.Timestamp { ns: (since + minutes.to_i64() * 60_000) * NANOS_PER_MS }
+        eligible = " Eligible at ${bskills.lock.iso_timestamp(at)}."
+    }
+    bskills.core.Diag {
+        code: "SKILLS_COMMIT_AGE_BLOCKED",
+        why: "Commit ${commit} requires a wait of ${minutes} minutes.${eligible}",
+        fix: "Wait or pin an older eligible commit.",
+    }
+}

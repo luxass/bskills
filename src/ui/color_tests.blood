@@ -1,0 +1,75 @@
+namespace bskills.ui
+
+/// Whether colours are on for output to a pipe, with `env` and the arguments `args`.
+priv fn piped_color(env: Vec<(str, str)>, args: Vec<str>) -> bool fails { std.Malformed } {
+    let vars = std.sys.EnvMap.from(env)?
+    provide { std.sys.Env.Fixed(vars), std.sys.Stdio.Capture } { color_enabled(args) }
+}
+
+test "color support detection: emits no ANSI codes when piped" {
+    assert !piped_color([], ["list"])?
+    assert !piped_color([("TERM", "xterm-256color")], ["--help"])?
+    let palette = Palette { enabled: false }
+    assert palette.bold(palette.red("x")) == "x"
+    assert "${palette.start_dim()}${palette.reset()}" == ""
+    provide { std.sys.Stdio.Capture } { assert clear_line() == "" }
+}
+
+test "color support detection: emits color when FORCE_COLOR or CI is set" {
+    assert piped_color([("FORCE_COLOR", "1")], ["list"])?
+    assert piped_color([("CI", "true")], ["list"])?
+    assert Palette { enabled: true }.red("x") == "\x1b[31mx\x1b[39m"
+}
+
+test "color support detection: honors --color" {
+    assert piped_color([], ["list", "--color"])?
+}
+
+test "color support detection: NO_COLOR wins" {
+    assert !piped_color([("NO_COLOR", "1"), ("FORCE_COLOR", "1")], ["list"])?
+    assert !piped_color([("NO_COLOR", "1"), ("CI", "true")], ["list"])?
+}
+
+test "color support detection: honors --no-color over FORCE_COLOR" {
+    assert !piped_color([("FORCE_COLOR", "1")], ["list", "--no-color"])?
+}
+
+test "a terminal has colours unless TERM is dumb" {
+    for term in ["xterm", "dumb"] {
+        let vars = std.sys.EnvMap.from([("TERM", term.clone())])?
+        provide { std.sys.Env.Fixed(vars), std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.set_tty(true)
+            assert color_enabled([]) == (term != "dumb")
+            assert clear_line() == "\r\x1b[K"
+        }
+    }
+}
+
+test "an inner style that ends does not end the outer one" {
+    let palette = Palette { enabled: true }
+    assert palette.dim("a${palette.bold("b")}c") == "\x1b[2ma\x1b[1mb\x1b[22m\x1b[2mc\x1b[22m"
+}
+
+test "escape code hygiene: keeps raw ANSI literals out of the rest of src/" {
+    // color.blood is the palette, keys.blood names what a terminal sends, and sanitize.blood
+    // removes escapes.
+    let allowed: Vec<str> = ["src/ui/color.blood", "src/ui/keys.blood", "src/skills/sanitize.blood"]
+    provide { std.sys.Host } {
+        let offenders: Vec<str> = []
+        let folders: Vec<str> = ["src"]
+        let seen: u64 = 0
+        while folders.len() > 0 {
+            let folder = folders.pop()?
+            for entry in std.sys.Fs.list(folder)? {
+                let path = "${folder}/${entry.name}"
+                if entry.kind is .Dir { folders.push(path); continue }
+                if !path.ends_with(".blood") || path.ends_with("_tests.blood") || allowed.contains(path) { continue }
+                seen += 1
+                let text = std.text.from_utf8_lossy(std.sys.Fs.read(path)?)
+                if text.contains("\\x1b[") || text.contains("\\u{1b}[") || text.contains("\\e[") { offenders.push(path) }
+            }
+        }
+        assert offenders == []
+        assert seen > 10
+    }
+}

@@ -1,0 +1,284 @@
+/// Reads the config files and merges them: global, then local, then the environment.
+namespace bskills.config
+
+priv const MAX_CONFIG_BYTES: u64 = 262_144
+
+/// Where a merged setting comes from.
+@derive(Eq, Show, Copy)
+pub enum ConfigSource { Default, Global, Local, File, Env }
+
+/// The name that `skills config` prints for `source`.
+pub fn ConfigSource.id(source: ConfigSource) -> str {
+    match source {
+        .Default => "default",
+        .Global => "global",
+        .Local => "local",
+        .File => "file",
+        .Env => "env",
+    }
+}
+
+/// A key path and where its value comes from.
+@derive(Eq)
+pub struct KeyOrigin {
+    pub key: str,
+    pub source: ConfigSource,
+}
+
+/// The merged settings.
+@derive(Eq)
+pub struct LoadedConfig {
+    pub config: SkillsConfig,
+    /// The files that were read.
+    pub local_file: Option<str> = .None,
+    pub global_file: Option<str> = .None,
+    pub explicit_file: Option<str> = .None,
+    /// Keys that a layer set. Read them with `LoadedConfig.origin`.
+    pub origins: Vec<KeyOrigin> = [],
+    /// What was wrong, for the caller to print.
+    pub warnings: Vec<bskills.core.Diag> = [],
+}
+
+/// Where the value of the key path `key` comes from.
+pub fn LoadedConfig.origin(loaded: LoadedConfig, key: str) -> ConfigSource {
+    for item in loaded.origins {
+        if item.key == key { return item.source }
+    }
+    .Default
+}
+
+/// What to load. The defaults read every layer.
+@derive(Eq)
+pub struct LoadConfigOptions {
+    pub cwd: str,
+    /// The known agents.
+    pub agent_ids: Vec<str>,
+    pub use_local: bool = true,
+    pub use_global: bool = true,
+    pub use_env: bool = true,
+    /// Reads no file, for `--no-config`.
+    pub disable_files: bool = false,
+    /// The one file to read instead of the local and global ones.
+    pub path: Option<str> = .None,
+}
+
+/// Reads and checks one config file. A local file may not be a link out of the project `cwd`,
+/// because a cloned project is not trusted to name files elsewhere.
+pub fn read_config_file(path: str, layer: ConfigLayer, cwd: str, agent_ids: Vec<str>) -> ParsedConfig
+    needs { std.sys.Fs } fails { bskills.core.Diag, std.sys.IoError } {
+    if layer is .Local { real_path_in_project(path, cwd)? }
+    if std.sys.Fs.stat(path)?.len > MAX_CONFIG_BYTES {
+        fail invalid_yaml(path, "config file exceeds maximum size of ${MAX_CONFIG_BYTES} bytes")
+    }
+    validate_raw_config(parse_yaml_value(path, read_config_text(path)?)?, path, layer, agent_ids)?
+}
+
+priv fn read_config_text(path: str) -> str needs { std.sys.Fs } fails { bskills.core.Diag, std.sys.IoError } {
+    std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => fail invalid_yaml(path, "the file is not UTF-8"),
+        _ => ?,
+    }
+}
+
+/// The real path of the local config `path`. Fails when it leaves the folder `project`.
+priv fn real_path_in_project(path: str, project: str) -> str needs { std.sys.Fs } fails { bskills.core.Diag } {
+    let outside = "local config symlink points outside the project directory"
+    let target = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => fail invalid_yaml(path, outside) }
+    let base = std.sys.Fs.resolve(project) catch { std.sys.IoError { .. } => std.path.normalize(project) }
+    let inside = std.path.relative(base, target)
+    if inside == ".." || inside.starts_with("../") || std.path.is_abs(inside) { fail invalid_yaml(path, outside) }
+    target
+}
+
+/// Loads the config layers. Warnings are returned, not printed.
+pub fn load_config_layers(options: LoadConfigOptions) -> LoadedConfig
+    needs { std.sys.Fs, std.sys.Env } fails { bskills.core.Diag, std.sys.IoError } {
+    let loaded = LoadedConfig { config: SkillsConfig { } }
+    let explicit = options.path.clone()
+    if explicit is .None && options.use_env && trimmed_env("SKILLS_CONFIG") != "" { explicit = .Some(trimmed_env("SKILLS_CONFIG")) }
+    if !options.disable_files && !(options.use_env && is_truthy(trimmed_env("SKILLS_NO_CONFIG"))) {
+        if explicit is .Some(given) {
+            let path = if std.path.is_abs(given) { given.clone() } else { std.path.normalize(std.path.join(options.cwd, given)) }
+            if !(std.sys.Fs.exists(path)?) { fail bskills.core.diag("SKILLS_LOCAL_PATH_NOT_FOUND", "Local path does not exist: ${path}") }
+            loaded.explicit_file = .Some(path.clone())
+            loaded.add_file(DiscoveredConfigFile { path }, .File, .File, options)?
+        } else {
+            if options.use_global && discover_config_file(global_config_path())? is .Some(found) {
+                loaded.global_file = .Some(found.path.clone())
+                loaded.add_file(found, .Global, .Global, options)?
+            }
+            if options.use_local && discover_config_file(local_config_path(options.cwd))? is .Some(found) {
+                loaded.local_file = .Some(found.path.clone())
+                loaded.add_file(found, .Local, .Local, options)?
+            }
+        }
+    }
+    if options.use_env { loaded.apply_environment() }
+    loaded
+}
+
+priv fn LoadedConfig.add_file(mut loaded: LoadedConfig, found: DiscoveredConfigFile, layer: ConfigLayer, source: ConfigSource, options: LoadConfigOptions)
+    needs { std.sys.Fs } fails { bskills.core.Diag, std.sys.IoError } {
+    if found.warning is .Some(warning) { loaded.warnings.push(warning.clone()) }
+    let parsed = read_config_file(found.path, layer, options.cwd, options.agent_ids)?
+    for warning in parsed.warnings { loaded.warnings.push(warning.clone()) }
+    loaded.merge(parsed.config, source)
+}
+
+priv fn is_truthy(value: str) -> bool {
+    let text = std.text.ascii_lower_str(value)
+    text == "1" || text == "true"
+}
+
+/// Whether an opt-out variable such as `DO_NOT_TRACK` is set to anything but `0` or `false`.
+priv fn is_opt_out(value: str) -> bool {
+    let text = std.text.ascii_lower_str(value)
+    text != "" && text != "0" && text != "false"
+}
+
+priv fn LoadedConfig.apply_environment(mut loaded: LoadedConfig) needs { std.sys.Env } {
+    if is_opt_out(trimmed_env("DISABLE_TELEMETRY")) || is_opt_out(trimmed_env("DO_NOT_TRACK")) {
+        loaded.config.telemetry = .Some(false)
+        loaded.set_origin("telemetry", .Env)
+    }
+    let internal: Option<bool> = match std.sys.Env.var("INSTALL_INTERNAL_SKILLS") ?? "" {
+        "1" | "true" => .Some(true),
+        "0" | "false" => .Some(false),
+        _ => .None,
+    }
+    if internal is .Some(on) {
+        loaded.config.include_internal = .Some(on)
+        loaded.set_origin("includeInternal", .Env)
+    }
+}
+
+priv fn LoadedConfig.set_origin(mut loaded: LoadedConfig, key: str, source: ConfigSource) {
+    loaded.origins.retain({ item => item.key != key })
+    loaded.origins.push(KeyOrigin { key: key.clone(), source })
+}
+
+/// The later value when a layer sets one, and records where it came from.
+priv fn LoadedConfig.pick<T: std.Clone>(mut loaded: LoadedConfig, key: str, before: Option<T>, next: Option<T>, source: ConfigSource) -> Option<T> {
+    if next is .None { return before.clone() }
+    loaded.set_origin(key, source)
+    next.clone()
+}
+
+/// Lays the settings of one layer over those merged so far, key path by key path.
+priv fn LoadedConfig.merge(mut loaded: LoadedConfig, next: SkillsConfig, source: ConfigSource) {
+    let old = loaded.config.clone()
+    loaded.config.scope = loaded.pick("scope", old.scope, next.scope, source)
+    loaded.config.telemetry = loaded.pick("telemetry", old.telemetry, next.telemetry, source)
+    loaded.config.mode = loaded.pick("mode", old.mode, next.mode, source)
+    loaded.config.lockfile = loaded.pick("lockfile", old.lockfile, next.lockfile, source)
+    loaded.config.gitignore = loaded.pick("gitignore", old.gitignore, next.gitignore, source)
+    loaded.config.full_depth = loaded.pick("fullDepth", old.full_depth, next.full_depth, source)
+    loaded.config.include_internal = loaded.pick("includeInternal", old.include_internal, next.include_internal, source)
+    loaded.config.exclude = loaded.pick("exclude", old.exclude, next.exclude, source)
+    loaded.config.duplicates = loaded.pick("duplicates", old.duplicates, next.duplicates, source)
+    loaded.config.symlinks = loaded.pick("symlinks", old.symlinks, next.symlinks, source)
+    loaded.config.max_index_size = loaded.pick("wellKnown.maxIndexSize", old.max_index_size, next.max_index_size, source)
+    if next.audit is .Some(audit) {
+        let before = old.audit.clone() ?? AuditConfig { }
+        loaded.set_origin("audit", source)
+        loaded.config.audit = .Some(AuditConfig {
+            enabled: loaded.pick("audit.enabled", before.enabled, audit.enabled, source),
+            exclude: loaded.pick("audit.exclude", before.exclude, audit.exclude, source),
+        })
+    }
+    if next.git is .Some(git) {
+        let before = old.git.clone() ?? GitConfig { }
+        loaded.config.git = .Some(GitConfig {
+            submodules: loaded.pick("git.submodules", before.submodules, git.submodules, source),
+            minimum_age: loaded.pick("git.minimumAge", before.minimum_age, git.minimum_age, source),
+            verified_only: loaded.pick("git.verifiedOnly", before.verified_only, git.verified_only, source),
+        })
+    }
+    if next.agents is .Some(agents) {
+        let before = old.agents.clone() ?? AgentsConfig { }
+        loaded.config.agents = .Some(AgentsConfig {
+            include: loaded.pick("agents.include", before.include, agents.include, source),
+            exclude: loaded.pick("agents.exclude", before.exclude, agents.exclude, source),
+            default: loaded.pick("agents.default", before.default, agents.default, source),
+        })
+    }
+}
+
+/// The value of the key path `key` as set, for printing; `.None` when it is not set.
+pub fn raw_config_value(config: SkillsConfig, key: str) -> Option<std.json.Value> {
+    let audit = config.audit.clone() ?? AuditConfig { }
+    let git = config.git.clone() ?? GitConfig { }
+    let agents = config.agents.clone() ?? AgentsConfig { }
+    match key {
+        "scope" => if config.scope is .Some(scope) { .Some(bskills.lock.json_text(match scope { .Project => "project", .Global => "global" })) } else { .None },
+        "telemetry" => bool_value(config.telemetry),
+        "mode" => if config.mode is .Some(mode) {
+            .Some(bskills.lock.json_text(match mode { .Auto => "auto", .Symlink => "symlink", .Copy => "copy" }))
+        } else { .None },
+        "lockfile" => bool_value(config.lockfile),
+        "gitignore" => if config.gitignore is .Some(mode) {
+            .Some(match mode { .Auto => bskills.lock.json_text("auto"), .Always => bskills.lock.json_text("always"), .Never => .Bool { value: false } })
+        } else { .None },
+        "audit" => audit_value(audit),
+        "audit.enabled" => bool_value(audit.enabled),
+        "audit.exclude" => texts_value(audit.exclude),
+        "fullDepth" => bool_value(config.full_depth),
+        "includeInternal" => bool_value(config.include_internal),
+        "exclude" => texts_value(config.exclude),
+        "duplicates" => if config.duplicates is .Some(policy) { .Some(bskills.lock.json_text(match policy { .First => "first", .Error => "error" })) } else { .None },
+        "symlinks" => if config.symlinks is .Some(policy) { .Some(bskills.lock.json_text(match policy { .Follow => "follow", .Reject => "reject" })) } else { .None },
+        "git.submodules" => if git.submodules is .Some(policy) { .Some(bskills.lock.json_text(match policy { .SameHost => "same-host", .All => "all" })) } else { .None },
+        "git.minimumAge" => if git.minimum_age is .Some(minutes) { .Some(json_number("${minutes}")) } else { .None },
+        "git.verifiedOnly" => bool_value(git.verified_only),
+        "agents.include" => texts_value(agents.include),
+        "agents.exclude" => texts_value(agents.exclude),
+        "agents.default" => texts_value(agents.default),
+        "wellKnown.maxIndexSize" => config.max_index_size.clone(),
+        _ => .None,
+    }
+}
+
+/// The value of the key path `key`, or its default; `.None` for an unknown key.
+pub fn effective_config_value(config: SkillsConfig, key: str) -> Option<std.json.Value> {
+    if key == "git.verifiedOnly" { return .Some(.Bool { value: requires_verified_commit(config.git.clone() ?? GitConfig { }) }) }
+    if key == "audit" {
+        let audit = config.audit.clone() ?? AuditConfig { }
+        audit.enabled = .Some(audit.enabled ?? true)
+        if (audit.exclude.clone() ?? []).len() == 0 { audit.exclude = .None }
+        return audit_value(audit)
+    }
+    if raw_config_value(config, key) is .Some(value) { return .Some(value.clone()) }
+    match key {
+        "scope" => .Some(bskills.lock.json_text("project")),
+        "mode" | "gitignore" => .Some(bskills.lock.json_text("auto")),
+        "telemetry" | "lockfile" | "audit.enabled" => .Some(.Bool { value: true }),
+        "fullDepth" | "includeInternal" => .Some(.Bool { value: false }),
+        "duplicates" => .Some(bskills.lock.json_text("first")),
+        "symlinks" => .Some(bskills.lock.json_text("follow")),
+        "git.submodules" => .Some(bskills.lock.json_text("same-host")),
+        "git.minimumAge" => .Some(json_number("0")),
+        "wellKnown.maxIndexSize" => .Some(bskills.lock.json_text("1MiB")),
+        "exclude" | "audit.exclude" | "agents.include" | "agents.exclude" | "agents.default" => texts_value(.Some([])),
+        _ => .None,
+    }
+}
+
+priv fn bool_value(value: Option<bool>) -> Option<std.json.Value> {
+    if value is .Some(on) { .Some(.Bool { value: on }) } else { .None }
+}
+
+priv fn texts_value(value: Option<Vec<str>>) -> Option<std.json.Value> {
+    let .Some(texts) = value else { return .None }
+    let items: buf<std.json.Value> = std.buf.new()
+    for text in texts { items.push(bskills.lock.json_text(text)) }
+    .Some(.List { items: move items })
+}
+
+/// `audit` as a boolean when only `enabled` is set, else as an object.
+priv fn audit_value(audit: AuditConfig) -> Option<std.json.Value> {
+    let .Some(exclude) = texts_value(audit.exclude) else { return bool_value(audit.enabled) }
+    let object = bskills.lock.empty_object()
+    if audit.enabled is .Some(on) { bskills.lock.set_member(mut object, "enabled", .Bool { value: on }) }
+    bskills.lock.set_member(mut object, "exclude", move exclude)
+    .Some(move object)
+}

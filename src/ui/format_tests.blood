@@ -1,0 +1,30 @@
+namespace bskills.ui
+
+test "shortens paths below the home and working folders" {
+    let env = std.sys.EnvMap.from([("HOME", "/home/me")])?
+    provide { std.sys.Env.Fixed(env) } {
+        assert shorten_path("/home/me/.agents", "/work") == "~/.agents"
+        assert shorten_path("/home/me", "/work") == "~"
+        assert shorten_path("/home/menu", "/work") == "/home/menu"
+        assert shorten_path("/work/a", "/work") == "./a"
+        assert display_path("/work/a", "/work") == "a"
+        assert display_path("/work", "/work") == "."
+    }
+}
+
+test "formats lists, counts and titles" {
+    assert format_list(["a", "b"]) == "a, b"
+    assert format_list(["a", "b", "c", "d"], 2) == "a, b +2 more"
+    assert pluralize(1, "skill") == "1 skill"
+    assert pluralize(0, "skill") == "0 skills"
+    assert pluralize(2, "entry", "entries") == "2 entries"
+    assert kebab_to_title("my-plugin\x1b[31m") == "My Plugin"
+    assert rail_section("T", "a\n\nb") == "T\n  a\n\n  b"
+}
+
+test "wraps text with colours at words" {
+    assert wrap_styled("one two three", 7) == ["one two", "three"]
+    assert wrap_styled("abcdefgh", 3) == ["abc", "def", "gh"]
+    let red = Palette { enabled: true }.red("one two")
+    assert wrap_styled(red, 7) == [red]
+}

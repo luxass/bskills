@@ -1,0 +1,18 @@
+namespace bskills.utils
+
+test "suggests names that contain, are contained in, or nearly equal the wrong one" {
+    let valid: Vec<str> = ["claude-code", "cursor", "codex", "windsurf"]
+    assert closest_names("claude", valid) == ["claude-code"]
+    assert closest_names("Cursor!", valid) == ["cursor"]
+    assert closest_names("cusror", valid) == ["cursor"]
+    assert closest_names("co", valid).len() == 0
+    assert closest_names("something", valid).len() == 0
+    assert closest_names("agent", ["agent-a", "agent-b", "agent-c", "agent-d"]).len() == 0
+    assert did_you_mean(["claude", "codx"], valid) == "Did you mean claude-code, codex?"
+    assert did_you_mean(["zzzz"], valid) == ""
+}
+
+test "sees a build server by any of its variables" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/h"), ("CI", "")])?) } { assert !is_ci() }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("BUILDKITE", "0")])?) } { assert is_ci() }
+}

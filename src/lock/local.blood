@@ -186,9 +186,9 @@ pub fn read_and_migrate_local_lock(cwd: str) -> LockDocument
 /// The version 2 hash of `skill_dir` when its files still have the version 1 hash `old`, else "".
 priv fn migrated_hash(skill_dir: str, old: str) -> str needs { std.sys.Fs } {
     if old == "" || !has_skill_file(skill_dir) { return "" }
-    try {
-        if legacy_folder_hash(skill_dir)? == .Some(old.clone()) { bskills.skills.compute_skill_folder_hash(skill_dir, bskills.sources.CloneRoots.new())? } else { "" }
-    } catch { std.sys.IoError { .. } => "" }
+    // A folder that cannot be read counts as edited, so it is never taken for a verified copy.
+    let unchanged = (legacy_folder_hash(skill_dir) ?? .None) == .Some(old.clone())
+    if unchanged { bskills.skills.compute_skill_folder_hash(skill_dir, bskills.sources.CloneRoots.new()) ?? "" } else { "" }
 }
 
 /// Whether `dir` holds a `SKILL.md`, in any letter case.

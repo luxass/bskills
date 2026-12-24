@@ -1,0 +1,351 @@
+/// What commands print and ask, in Clack's layout.
+namespace bskills.ui
+
+/// Where a command prints and asks. Make one for each run and pass it on.
+pub struct Console {
+    pub palette: Palette,
+    /// Only results, warnings, errors and questions.
+    pub quiet: bool = false,
+    /// Standard output is for one JSON value; everything else goes to standard error.
+    pub json: bool = false,
+    /// Warnings line up with the other lines of the command.
+    pub rail_warnings: bool = false,
+    /// Input that no prompt has used yet.
+    priv unread: Vec<u8>,
+}
+
+/// A console for the command arguments `args`.
+pub fn new_console(args: Vec<str>) -> Console needs { std.sys.Env, std.sys.Stdio } {
+    Console { palette: Palette { enabled: color_enabled(args) }, unread: [] }
+}
+
+@derive(Eq, Show, Copy)
+priv enum OutputStream { Out, Err }
+
+/// Writes progress text. A reader that has gone away is no reason to stop the command.
+priv fn Console.write(console: Console, stream: OutputStream, text: str) needs { std.sys.Stdio } {
+    let to_err = stream is .Err || console.json
+    try {
+        if to_err { std.sys.Stdio.write_err_bytes(std.bytes.of_str(text))? } else { std.sys.Stdio.write_out(text)? }
+    } catch { std.sys.IoError { .. } => {} }
+}
+
+/// `message` behind the bar, with `symbol` at its first line.
+priv fn Console.rail(console: Console, stream: OutputStream, symbol: str, message: str) needs { std.sys.Stdio } {
+    let bar = console.palette.gray("│")
+    let out = "${bar}\n"
+    let mark = symbol.clone()
+    for line in message.split("\n") {
+        out = if line == "" { "${out}${mark}\n" } else { "${out}${mark}  ${line}\n" }
+        mark = bar.clone()
+    }
+    console.write(stream, out)
+}
+
+/// Prints a result line, also when quiet. Fails when standard output is gone.
+pub fn Console.print_result(_console: Console, text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${text}\n")?
+}
+
+/// Prints a plain line, unless quiet.
+pub fn Console.print_line(console: Console, text: str = "") needs { std.sys.Stdio } {
+    if !console.quiet { console.write(.Out, "${text}\n") }
+}
+
+pub fn Console.intro(console: Console, message: str) needs { std.sys.Stdio } {
+    if !console.quiet { console.write(.Out, "${console.palette.gray("┌")}  ${message}\n") }
+}
+
+/// Ends the output of a command. Further lines of `message` are indented.
+pub fn Console.outro(console: Console, message: str) needs { std.sys.Stdio } {
+    if !console.quiet { console.write_outro(message) }
+}
+
+priv fn Console.write_outro(console: Console, message: str) needs { std.sys.Stdio } {
+    let lines: Vec<str> = []
+    for line in message.split("\n") { lines.push(if lines.len() == 0 || line == "" { line.clone() } else { "   ${line}" }) }
+    console.write(.Out, "${console.palette.gray("│")}\n${console.palette.gray("└")}  ${std.text.join(lines, "\n")}\n\n")
+}
+
+/// Ends the output of a failed command; when quiet, on standard error and without the layout.
+pub fn Console.error_outro(console: Console, message: str) needs { std.sys.Stdio } {
+    if console.quiet { console.write(.Err, "${message}\n") } else { console.write_outro(message) }
+}
+
+/// Says that the user stopped the command.
+pub fn Console.cancel(console: Console, message: str) needs { std.sys.Stdio } {
+    console.write(console.stream_when_quiet(), "${console.palette.gray("└")}  ${console.palette.red(message)}\n\n")
+}
+
+/// Standard error for a message that quiet output keeps.
+priv fn Console.stream_when_quiet(console: Console) -> OutputStream { if console.quiet { .Err } else { .Out } }
+
+pub fn Console.log_info(console: Console, message: str) needs { std.sys.Stdio } {
+    if !console.quiet { console.rail(.Out, console.palette.blue("●"), message) }
+}
+
+pub fn Console.log_message(console: Console, message: str) needs { std.sys.Stdio } {
+    if !console.quiet { console.rail(.Out, console.palette.gray("│"), message) }
+}
+
+pub fn Console.log_step(console: Console, message: str) needs { std.sys.Stdio } {
+    if !console.quiet { console.rail(.Out, console.palette.green("◇"), message) }
+}
+
+pub fn Console.log_success(console: Console, message: str) needs { std.sys.Stdio } {
+    if !console.quiet { console.rail(.Out, console.palette.green("◆"), message) }
+}
+
+/// Also shown when quiet, on standard error.
+pub fn Console.log_warn(console: Console, message: str) needs { std.sys.Stdio } {
+    console.rail(console.stream_when_quiet(), console.palette.yellow("▲"), message)
+}
+
+/// Also shown when quiet, on standard error.
+pub fn Console.log_error(console: Console, message: str) needs { std.sys.Stdio } {
+    console.rail(console.stream_when_quiet(), console.palette.red("■"), message)
+}
+
+/// Prints the warning `d` on standard error.
+pub fn Console.warn(console: Console, d: bskills.core.Diag) needs { std.sys.Stdio } {
+    let text = console.palette.format_diag(d)
+    if console.rail_warnings { console.rail(.Err, console.palette.yellow("▲"), text) } else { console.write(.Err, "${text}\n") }
+}
+
+/// More lines below a warning, on standard error.
+pub fn Console.warn_detail(console: Console, message: str) needs { std.sys.Stdio } {
+    console.rail(.Err, console.palette.gray("│"), message)
+}
+
+/// More lines below an error. Also shown when quiet, on standard error.
+pub fn Console.diagnostic_detail(console: Console, message: str) needs { std.sys.Stdio } {
+    console.rail(console.stream_when_quiet(), console.palette.gray("│"), message)
+}
+
+/// What the user is about to agree to. `required` shows it when quiet too.
+pub fn Console.confirmation_note(console: Console, message: str, title: str, required: bool) needs { std.sys.Stdio } {
+    if !console.quiet || required { console.rail(.Out, console.palette.green("◇"), rail_section(title, message)) }
+}
+
+/// A security message. Also shown when quiet, on standard error.
+pub fn Console.security_note(console: Console, message: str, title: str) needs { std.sys.Stdio } {
+    console.rail(console.stream_when_quiet(), console.palette.green("◇"), rail_section(title, message))
+}
+
+/// A title and lines that a question is about. Also shown when quiet, on standard error.
+pub fn Console.confirmation_lines(console: Console, title: str, lines: Vec<str>) needs { std.sys.Stdio } {
+    if console.quiet {
+        let all: Vec<str> = [title.clone()]
+        for line in lines { all.push(line.clone()) }
+        console.write(.Err, "${std.text.join(all, "\n")}\n")
+        return
+    }
+    console.log_info(title)
+    for line in lines { console.log_message(line) }
+}
+
+/// Says that an agent runs the command. `action` is `installing` or `removing`.
+pub fn Console.agent_detected_note(console: Console, agent_name: str, action: str) needs { std.sys.Stdio } {
+    let palette = console.palette
+    console.log_info("${palette.bg_cyan(palette.black(palette.bold(" ${agent_name} ")))} Agent detected — ${action} non-interactively")
+}
+
+/// A box with a title, unless quiet.
+pub fn Console.note(console: Console, message: str, title: str) needs { std.sys.Stdio, std.sys.Tty } {
+    if console.quiet { return }
+    let size = screen_size()
+    let lines = note_lines(console.palette, message, title, size.columns)
+    console.write(.Out, "${std.text.join(lines, "\n")}\n")
+}
+
+priv fn note_lines(palette: Palette, message: str, title: str, columns: u64) -> Vec<str> {
+    let body: Vec<str> = [""]
+    for line in message.split("\n") {
+        for part in wrap_styled(line, if columns > 7 { columns - 6 } else { 1 }) { body.push(part.clone()) }
+    }
+    body.push("")
+    let title_width = styled_width(title)
+    let inner = title_width
+    for line in body { inner = std.num.max(inner, styled_width(line)) }
+    inner += 2
+    let bar = palette.gray("│")
+    let lines: Vec<str> = [bar.clone(), "${palette.green("◇")}  ${palette.reset()}${title}${palette.reset()} ${palette.gray("${repeated("─", inner - title_width - 1)}╮")}"]
+    for line in body { lines.push("${bar}  ${line}${repeated(" ", inner - styled_width(line))}${bar}") }
+    lines.push(palette.gray("├${repeated("─", inner + 2)}╯"))
+    lines
+}
+
+/// A line that shows what the command is doing. It does not move, and shows only on a terminal.
+pub struct Spinner {
+    priv console_quiet: bool,
+    priv to_err: bool,
+    priv palette: Palette,
+    priv running: bool = false,
+    priv drawn: bool = false,
+}
+
+pub fn Console.spinner(console: Console) -> Spinner {
+    Spinner { console_quiet: console.quiet, to_err: console.json, palette: console.palette }
+}
+
+priv fn Spinner.write(spinner: Spinner, text: str) needs { std.sys.Stdio } {
+    try {
+        if spinner.to_err { std.sys.Stdio.write_err_bytes(std.bytes.of_str(text))? } else { std.sys.Stdio.write_out(text)? }
+    } catch { std.sys.IoError { .. } => {} }
+}
+
+pub fn Spinner.start(mut spinner: Spinner, message: str) needs { std.sys.Stdio } {
+    if spinner.console_quiet { return }
+    spinner.write("${spinner.palette.gray("│")}\n")
+    spinner.running = true
+    spinner.message(message)
+}
+
+/// Changes the text of a spinner that runs.
+pub fn Spinner.message(mut spinner: Spinner, message: str) needs { std.sys.Stdio } {
+    let clear = clear_line()
+    if !spinner.running || clear == "" { return }
+    let text = message.clone()
+    while text.ends_with(".") { text = text[0..text.len() - 1].clone() }
+    spinner.write("${clear}${spinner.palette.magenta("◒")}  ${text}")
+    spinner.drawn = true
+}
+
+/// Ends the spinner and leaves `message` in its place.
+pub fn Spinner.stop(mut spinner: Spinner, message: str) needs { std.sys.Stdio } {
+    if !spinner.running { return }
+    spinner.clear()
+    spinner.write("${spinner.palette.green("◇")}  ${message}\n")
+}
+
+/// Ends the spinner and leaves nothing in its place.
+pub fn Spinner.clear(mut spinner: Spinner) needs { std.sys.Stdio } {
+    if spinner.drawn { spinner.write(clear_line()) }
+    spinner.running = false
+    spinner.drawn = false
+}
+
+/// The size of the terminal at standard output; 80 columns when there is none.
+priv fn screen_size() -> ScreenSize needs { std.sys.Stdio, std.sys.Tty } {
+    if !std.sys.Stdio.is_tty(1) { return ScreenSize {} }
+    let fd = std.os.from_raw(1)
+    let size = try {
+        let found = std.sys.Tty.winsize(fd)?
+        if found.cols == 0 { ScreenSize {} } else { ScreenSize { columns: found.cols.to_u64(), rows: if found.rows == 0 { .None } else { .Some(found.rows.to_u64()) } } }
+    } catch { std.sys.IoError { .. } => ScreenSize {} }
+    let _ = std.os.into_raw(move fd)
+    size
+}
+
+/// A prompt on the screen: how many rows it takes, and the mode of the terminal before it.
+priv struct OpenScreen {
+    size: ScreenSize,
+    rows: u64 = 0,
+    saved_mode: Option<std.sys.TtyMode>,
+}
+
+/// Puts the terminal in raw mode, so that keys arrive one by one. Input from a pipe needs no mode.
+priv fn open_screen() -> OpenScreen needs { std.sys.Stdio, std.sys.Tty } {
+    let size = screen_size()
+    if !std.sys.Stdio.is_tty(0) { return OpenScreen { size, saved_mode: .None } }
+    let fd = std.os.from_raw(0)
+    let saved_mode: Option<std.sys.TtyMode> = try { .Some(std.sys.Tty.raw_mode(fd)?) } catch { std.sys.IoError { .. } => .None }
+    let _ = std.os.into_raw(move fd)
+    OpenScreen { size, saved_mode }
+}
+
+priv fn close_screen(screen: OpenScreen) needs { std.sys.Tty } {
+    let .Some(mode) = screen.saved_mode else { return }
+    let fd = std.os.from_raw(0)
+    try { std.sys.Tty.restore(fd, mode)? } catch { std.sys.IoError { .. } => {} }
+    let _ = std.os.into_raw(move fd)
+}
+
+/// Draws `lines` over the lines before, in one write so that nothing flickers. A terminal in raw
+/// mode does not go to the start of the line by itself.
+priv fn draw_screen(console: Console, mut screen: OpenScreen, lines: Vec<str>) needs { std.sys.Stdio } {
+    let end = if screen.saved_mode is .Some(_) { "\r\n" } else { "\n" }
+    console.write(.Out, "${erase_rows(screen.rows)}${std.text.join(lines, end)}${end}")
+    screen.rows = rows_for_lines(lines, screen.size.columns)
+}
+
+/// The next key. The end of the input counts as Escape, so that a prompt without a user stops.
+priv fn next_key(mut console: Console) -> Key needs { std.sys.Stdio } {
+    while true {
+        if decode_key(console.unread, 0) is .Some(found) {
+            console.unread = [console.unread[i] for i in found.size..console.unread.len()]
+            return found.key.clone()
+        }
+        let more = std.bytes.Bytes.new()
+        let count = try { std.sys.Stdio.read_in(mut more)? } catch { std.sys.IoError { .. } => 0 }
+        if count == 0 { return .Escape }
+        for b in more.view_of() { console.unread.push(b) }
+    }
+    .Escape
+}
+
+/// Runs a short list; answers whether the user confirmed it.
+priv fn Console.run_list(mut console: Console, mut prompt: ListPrompt) -> bool needs { std.sys.Stdio, std.sys.Tty } {
+    let screen = open_screen()
+    defer close_screen(screen)
+    let on_terminal = std.sys.Stdio.is_tty(1)
+    if on_terminal { console.write(.Out, HIDE_CURSOR) }
+    defer if on_terminal { console.write(.Out, SHOW_CURSOR) }
+    draw_screen(console, mut screen, [console.palette.gray("│")])
+    screen.rows = 0
+    draw_screen(console, mut screen, list_frame(prompt, console.palette, screen.size))
+    while prompt.status is .Active {
+        if press_list_key(mut prompt, next_key(mut console)) { draw_screen(console, mut screen, list_frame(prompt, console.palette, screen.size)) }
+    }
+    prompt.status is .Submitted
+}
+
+/// Asks for one of `choices` and answers its value, or `.None` when the user cancels. The cursor
+/// starts at the value `initial`.
+pub fn Console.select(mut console: Console, message: str, choices: Vec<Choice>, initial: str = "") -> Option<str>
+    needs { std.sys.Stdio, std.sys.Tty }
+{
+    let prompt = new_select(message, choices, initial)
+    if console.run_list(mut prompt) { .Some(value_at_cursor(prompt)) } else { .None }
+}
+
+/// Asks for several of `choices`, or answers `.None` when the user cancels. `initial` is ticked at
+/// the start, and `required` refuses an empty answer.
+pub fn Console.multiselect(mut console: Console, message: str, choices: Vec<Choice>, initial: Vec<str> = [], required: bool = true) -> Option<Vec<str>>
+    needs { std.sys.Stdio, std.sys.Tty }
+{
+    let prompt = new_multiselect(message, choices, initial, required)
+    if console.run_list(mut prompt) { .Some(prompt.ticked.clone()) } else { .None }
+}
+
+/// Asks a yes-or-no question; `.None` when the user cancels.
+pub fn Console.confirm(mut console: Console, message: str, initial: bool = true) -> Option<bool>
+    needs { std.sys.Stdio, std.sys.Tty }
+{
+    let prompt = new_confirm(message, initial)
+    if console.run_list(mut prompt) { .Some(prompt.cursor == 0) } else { .None }
+}
+
+/// Asks for several items of a long list that can be searched. Answers the locked values and then
+/// the chosen ones, or `.None` when the user cancels.
+pub fn Console.search_multiselect(mut console: Console, options: SearchOptions) -> Option<Vec<str>>
+    needs { std.sys.Stdio, std.sys.Tty }
+{
+    let prompt = new_search_prompt(options)
+    let screen = open_screen()
+    defer close_screen(screen)
+    draw_screen(console, mut screen, search_frame(prompt, console.palette, screen.size))
+    while prompt.status is .Active {
+        if press_search_key(mut prompt, next_key(mut console)) { draw_screen(console, mut screen, search_frame(prompt, console.palette, screen.size)) }
+    }
+    if prompt.status is .Submitted { .Some(search_answer(prompt)) } else { .None }
+}
+
+/// A terminal of a fixed size, for tests. It has no raw mode.
+pub layer FixedTty(columns: u16, rows: u16): std.sys.Tty {
+    fn winsize(_fd: std.os.Fd) -> std.sys.Winsize fails { std.sys.IoError } {
+        std.sys.Winsize { rows, cols: columns, x_pixels: 0, y_pixels: 0 }
+    }
+    fn raw_mode(_fd: std.os.Fd) -> std.sys.TtyMode fails { std.sys.IoError } { fail std.sys.io(.Invalid, "") }
+    fn restore(_fd: std.os.Fd, _mode: std.sys.TtyMode) fails { std.sys.IoError } {}
+}

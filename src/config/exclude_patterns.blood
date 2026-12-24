@@ -1,0 +1,70 @@
+/// Splits the values of `exclude`.
+namespace bskills.config
+
+/// The patterns in `value`, which commas separate. A comma inside `{a,b}`, `@(a,b)` or `[,]`, or
+/// after a backslash, is part of its pattern.
+pub fn split_exclude_patterns(value: str) -> Vec<str> {
+    let braces: Vec<u64> = []
+    let groups: Vec<u64> = []
+    let commas: Vec<u64> = []
+    let len = value.len()
+    let i: u64 = 0
+    while i < len {
+        let c = value.byte(i)
+        if c == '\\' {
+            i += 1
+        } else if c == '[' {
+            i = character_class_end(value, i) ?? i
+        } else if c == ',' {
+            commas.push(i)
+        } else if c == '{' {
+            braces.push(i)
+        } else if is_any_of(c, "?*+@!") && i + 1 < len && value.byte(i + 1) == '(' {
+            groups.push(i)
+            i += 1
+        } else if c == '}' || c == ')' {
+            let opener: Option<u64> = if c == '}' { try braces.pop() } else { try groups.pop() }
+            // An opener that is never closed is an ordinary character, so its commas count.
+            if opener is .Some(start) { commas.retain({ comma => comma < start }) }
+        }
+        i += 1
+    }
+    commas.push(len)
+    let patterns: Vec<str> = []
+    let start: u64 = 0
+    for comma in commas {
+        let pattern = std.text.trim(value[start..comma])
+        if pattern != "" { patterns.push(pattern.clone()) }
+        start = comma + 1
+    }
+    patterns
+}
+
+/// The `]` that closes the character class at `start`, or `.None` when it is not closed.
+priv fn character_class_end(value: str, start: u64) -> Option<u64> {
+    let len = value.len()
+    let negated = start + 1 < len && (value.byte(start + 1) == '!' || value.byte(start + 1) == '^')
+    let first = start + (if negated { 2 } else { 1 })
+    let i = first
+    while i < len {
+        let c = value.byte(i)
+        if c == '\\' {
+            i += 1
+        } else if c == '[' && i + 1 < len && value.byte(i + 1) == ':' {
+            let close = std.bytes.find(value, i + 2, len, ":]")
+            if close < len && close > i + 2 && all_letters(value[i + 2..close]) { i = close + 1 }
+        } else if c == ']' && i > first {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn all_letters(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) { return false }
+    }
+    true
+}
