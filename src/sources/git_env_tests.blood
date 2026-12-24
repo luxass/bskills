@@ -1,0 +1,64 @@
+namespace bskills.sources
+
+/// `path` below the folder that the tests run in.
+priv fn in_cwd(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } { absolute_path(path, .None)? }
+
+test "resolves relative init.templateDir and include paths in GIT_CONFIG_COUNT and GIT_CONFIG_PARAMETERS against caller cwd" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test } {
+        for (name, value) in [
+            ("GIT_CONFIG_COUNT", "3"), ("GIT_CONFIG_KEY_0", "init.templateDir"), ("GIT_CONFIG_VALUE_0", ".template"),
+            ("GIT_CONFIG_KEY_1", "include.path"), ("GIT_CONFIG_VALUE_1", "./extra.gitconfig"),
+            ("GIT_CONFIG_KEY_2", "includeIf.gitdir:/.path"), ("GIT_CONFIG_VALUE_2", "./cond.gitconfig"),
+            ("GIT_CONFIG_PARAMETERS", "'init.templateDir=.tpl' 'core.fsmonitor=false'"),
+        ] {
+            std.sys.Env.Test.set(name, value)
+        }
+        let env = git_env_for_other_repo()
+        assert (env.lookup("GIT_CONFIG_VALUE_0") ?? "") == in_cwd(".template")?
+        assert (env.lookup("GIT_CONFIG_VALUE_1") ?? "") == in_cwd("extra.gitconfig")?
+        assert (env.lookup("GIT_CONFIG_VALUE_2") ?? "") == in_cwd("cond.gitconfig")?
+        assert (env.lookup("GIT_CONFIG_PARAMETERS") ?? "") == "'init.templateDir'='${in_cwd(".tpl")?}' 'core.fsmonitor'='false'"
+    }
+}
+
+test "normalizes split-quoted, escaped, and includeIf entries in GIT_CONFIG_PARAMETERS" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Env.Test.set("GIT_CONFIG_PARAMETERS", "'init.templateDir'='.template' 'include.path'='./a'\\''b'\\!'c.gitconfig' 'includeIf.gitdir:foo=bar/.path'='./cond.gitconfig' 'core.fsmonitor'='false' 'foo.flag'= 'init.templateDir'='~/.tpl'")
+        let template = in_cwd(".template")?
+        let include = in_cwd("a'b!c.gitconfig")?
+        let quoted_include = in_cwd("a'\\''b'\\!'c.gitconfig")?
+        let condition = in_cwd("cond.gitconfig")?
+
+        let parameters = git_env_for_other_repo().lookup("GIT_CONFIG_PARAMETERS") ?? ""
+        assert parameters == "'init.templateDir'='$template' 'include.path'='$quoted_include' 'includeIf.gitdir:foo=bar/.path'='$condition' 'core.fsmonitor'='false' 'foo.flag'= 'init.templateDir'='~/.tpl'"
+        assert parse_git_config_parameters(parameters) == .Some([
+            GitConfigParameter { key: "init.templateDir", value: .Some(template) },
+            GitConfigParameter { key: "include.path", value: .Some(include) },
+            GitConfigParameter { key: "includeIf.gitdir:foo=bar/.path", value: .Some(condition) },
+            GitConfigParameter { key: "core.fsmonitor", value: .Some("false") },
+            GitConfigParameter { key: "foo.flag" },
+            GitConfigParameter { key: "init.templateDir", value: .Some("~/.tpl") },
+        ])
+    }
+}
+
+test "drops malformed GIT_CONFIG_PARAMETERS rather than forwarding un-rebased paths: %s" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test } {
+        for raw in [
+            "init.templateDir=.template", "\"init.templateDir=.template\"", "'init.templateDir'=.template",
+            " 'init.templateDir'='.template'", "'init.templateDir'='.template' 'unterminated",
+            "'init.templateDir'='.tpl''extra'", "'init.templateDir'='a'='b'", "'=value'",
+        ] {
+            std.sys.Env.Test.set("GIT_CONFIG_PARAMETERS", raw)
+            assert parse_git_config_parameters(raw) is .None
+            assert !git_env_for_other_repo().contains("GIT_CONFIG_PARAMETERS")
+        }
+    }
+}
+
+test "the caller's repository variables do not reach git" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test } {
+        for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "PATH"] { std.sys.Env.Test.set(name, "/x") }
+        assert git_env_for_other_repo().keys() == ["PATH"]
+    }
+}

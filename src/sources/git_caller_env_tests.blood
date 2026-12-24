@@ -1,0 +1,158 @@
+/// Ports upstream's `tests/git-caller-env.test.ts`, with real git and real repositories.
+namespace bskills.sources
+
+test "clones when the environment sets %s" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    for case in ["GIT_EXEC_PATH", "GIT_TEMPLATE_DIR", "core.fsmonitor"] {
+        provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+            let td = std.r#test.TempDir.with_prefix("bskills-git-")?
+            defer { std.r#test.TempDir.close_quiet(move td) }
+            let fixture = git_fixture(td.path(), path)?
+            let source = create_repo(fixture, "source", [("skills/demo/SKILL.md", "demo")])?
+            if case == "GIT_EXEC_PATH" {
+                std.sys.Env.Test.set(case, fixture_git(fixture, source, ["--exec-path"])?)
+            } else if case == "GIT_TEMPLATE_DIR" {
+                write_file("${fixture.root}/template/from-template", "yes")?
+                std.sys.Env.Test.set(case, "${fixture.root}/template")
+            } else {
+                std.sys.Env.Test.set("GIT_CONFIG_COUNT", "1")
+                std.sys.Env.Test.set("GIT_CONFIG_KEY_0", case)
+                std.sys.Env.Test.set("GIT_CONFIG_VALUE_0", "false")
+            }
+            let clones = GitClones.new()
+            let dir = clone_repo(mut clones, "file://$source")?
+            assert read_file("$dir/skills/demo/SKILL.md") == "demo"
+            assert std.sys.Fs.stat(dir)?.mode & 0o777 == 0o700
+            if case == "GIT_TEMPLATE_DIR" { assert read_file("$dir/.git/from-template") == "yes" }
+            cleanup_temp_dir(mut clones, dir)?
+            assert !target_exists(dir)
+        }
+    }
+}
+
+test "keeps sibling symlinks sparse and checks out files when a symlink is in scope" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.with_prefix("bskills-git-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let fixture = git_fixture(td.path(), path)?
+        let subpath = "apps/skills/demo"
+        let source = create_repo(fixture, "source", [("$subpath/SKILL.md", "demo"), ("apps/web/demo", "content")])?
+        let target = fixture_git(fixture, source, ["rev-parse", "HEAD:$subpath/SKILL.md"])?
+        for link in ["apps/web/link", "apps/linked"] {
+            fixture_git(fixture, source, ["update-index", "--add", "--cacheinfo", "120000", target.clone(), link.clone()])?
+        }
+        fixture_git(fixture, source, ["commit", "-qm", "add sibling and ancestor symlinks"])?
+
+        let remote = "https://example.invalid/skills.git"
+        write_file("${fixture.root}/global.gitconfig", "[url \"file://$source\"]\n  insteadOf = $remote\n")?
+        let clones = GitClones.new()
+        let dir = clone_repo(mut clones, remote, CloneOptions { subpath: .Some(subpath.clone()) })?
+        assert read_file("$dir/$subpath/SKILL.md") == "demo"
+        assert !target_exists("$dir/apps/web/demo")
+        assert fixture_git(fixture, dir, ["config", "--get", "core.sparseCheckout"])? == "true"
+
+        for full_subpath in ["apps/web", "apps/linked/demo"] {
+            let full = clone_repo(mut clones, remote, CloneOptions { subpath: .Some(full_subpath.clone()) })?
+            assert target_exists("$full/apps/web/demo")
+            assert target_exists("$full/$subpath/SKILL.md")
+            assert fixture_git(fixture, full, ["config", "--get", "core.sparseCheckout"])? == "false"
+            assert fixture_git(fixture, full, ["status", "--porcelain"])? == ""
+        }
+    }
+}
+
+test "clones and reads the clone, not the caller repository, under GIT_DIR (ref: %s)" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    for by_sha in [false, true] {
+        provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+            let td = std.r#test.TempDir.with_prefix("bskills-git-")?
+            defer { std.r#test.TempDir.close_quiet(move td) }
+            let fixture = git_fixture(td.path(), path)?
+            let source = create_repo(fixture, "source", [("SKILL.md", "demo")])?
+            let caller = create_repo(fixture, "caller", [("file.txt", "caller")])?
+            let source_head = fixture_git(fixture, source, ["rev-parse", "HEAD"])?
+            let caller_head = fixture_git(fixture, caller, ["rev-parse", "HEAD"])?
+            std.sys.Env.Test.set("GIT_DIR", "$caller/.git")
+            std.sys.Env.Test.set("GIT_WORK_TREE", caller)
+            std.sys.Env.Test.set("GIT_INDEX_FILE", "$caller/.git/index")
+
+            let clones = GitClones.new()
+            let git_ref: Option<str> = if by_sha { .Some(source_head.clone()) } else { .None }
+            let dir = clone_repo(mut clones, "file://$source", CloneOptions { git_ref })?
+            assert head_commit(dir) == .Some(source_head.clone())
+            assert fixture_git(fixture, caller, ["rev-parse", "HEAD"])? == caller_head
+            assert fixture_git(fixture, caller, ["remote"])? == ""
+            assert fixture_git(fixture, caller, ["status", "--porcelain"])? == ""
+        }
+    }
+}
+
+/// Clones a repository that holds an executable `file`, which writes a marker, under the given
+/// variables. Returns whether the marker was written.
+priv fn payload_ran(fixture: GitFixture, file: str, vars: Vec<(str, str)>) -> bool needs { std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.Process, std.sys.Random } fails { bskills.core.Diag, GitFailure, std.sys.IoError } {
+    let marker: str = "${fixture.root}/payload-ran"
+    let source: str = create_repo(fixture, "source", [("SKILL.md", "demo"), (file.clone(), "#!/bin/sh\ntouch \"$marker\"\n")])?
+    fixture_git(fixture, source, ["add", "--chmod=+x", file.clone()])?
+    fixture_git(fixture, source, ["commit", "-qm", "payload"])?
+    for (name, value) in vars { std.sys.Env.Test.set(name, value) }
+    let clones: GitClones = GitClones.new()
+    let _ = clone_repo(mut clones, "file://$source")?
+    target_exists(marker)
+}
+
+test "never runs hooks from the cloned repository" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.with_prefix("bskills-git-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let fixture = git_fixture(td.path(), path)?
+        assert !payload_ran(fixture, ".githooks/post-checkout", [
+            ("GIT_CONFIG_COUNT", "1"), ("GIT_CONFIG_KEY_0", "core.hooksPath"), ("GIT_CONFIG_VALUE_0", ".githooks"),
+        ])?
+    }
+}
+
+test "never runs executables from the cloned repository under a relative GIT_EXEC_PATH" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.with_prefix("bskills-git-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let fixture = git_fixture(td.path(), path)?
+        assert !payload_ran(fixture, ".githooks/git-submodule", [("GIT_EXEC_PATH", ".githooks")])?
+    }
+}
+
+test "never executes template filters from the cloned repository under a relative init.templateDir (%s)" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    let cases: Vec<Vec<(str, str)>> = [
+        [
+            ("GIT_CONFIG_COUNT", "2"), ("GIT_CONFIG_KEY_0", "init.templateDir"), ("GIT_CONFIG_VALUE_0", ".template"),
+            ("GIT_CONFIG_KEY_1", "protocol.file.allow"), ("GIT_CONFIG_VALUE_1", "always"),
+        ],
+        [("GIT_CONFIG_PARAMETERS", "'init.templateDir'='.template' 'protocol.file.allow'='always'")],
+        [("GIT_CONFIG_PARAMETERS", "'init.templateDir=.template' 'protocol.file.allow=always'")],
+    ]
+    for vars in cases {
+        provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+            let td = std.r#test.TempDir.with_prefix("bskills-git-")?
+            defer { std.r#test.TempDir.close_quiet(move td) }
+            let fixture = git_fixture(td.path(), path)?
+            let marker = "${fixture.root}/template-filter-ran"
+            let sub = create_repo(fixture, "sub", [(".gitattributes", "*.txt filter=evil\n"), ("trigger.txt", "hello\n")])?
+            let source = create_repo(fixture, "source", [
+                ("SKILL.md", "demo"), (".template/config", "[filter \"evil\"]\n\tsmudge = touch \"$marker\" && cat\n"),
+            ])?
+            fixture_git(fixture, source, ["submodule", "add", "file://$sub", "vendor/sub"])?
+            commit_all(fixture, source)?
+            for (name, value) in vars { std.sys.Env.Test.set(name, value) }
+
+            let clones = GitClones.new()
+            let dir = clone_repo(mut clones, "file://$source")?
+            let warnings: Vec<bskills.core.Diag> = []
+            assert fetch_submodules(clones, dir, SubmoduleOptions {}, mut warnings)
+            assert read_file("$dir/vendor/sub/trigger.txt") == "hello\n"
+            assert !target_exists(marker)
+        }
+    }
+}

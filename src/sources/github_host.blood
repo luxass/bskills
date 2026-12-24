@@ -1,0 +1,56 @@
+/// The GitHub host that shorthand sources use. Mirrors upstream's `src/sources/github-host.ts`.
+namespace bskills.sources
+
+priv const DEFAULT_GITHUB_HOST: str = "github.com"
+
+/// Whether `label` is a DNS label: 1 to 63 letters, digits or `-`, with no `-` at either end.
+priv fn is_dns_label(label: str) -> bool {
+    if label.len == 0 || label.len > 63 { return false }
+    if label.byte(0) == '-' || label.byte(label.len - 1) == '-' { return false }
+    for i in 0..label.len {
+        let b: u8 = label.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' { return false }
+    }
+    true
+}
+
+/// Whether `host` is an RFC 1123 hostname.
+priv fn is_valid_hostname(host: str) -> bool {
+    if host.len == 0 || host.len > 253 { return false }
+    for label in std.text.split(host, ".") {
+        if !is_dns_label(label) { return false }
+    }
+    true
+}
+
+/// `host` without one trailing dot.
+priv fn without_trailing_dot(host: str) -> str {
+    if host.ends_with(".") { host[0..host.len - 1].clone() } else { host.clone() }
+}
+
+/// The host in `text`, or `None` when it holds anything else, such as userinfo, a port or a path.
+priv fn plain_hostname(text: str) -> Option<str> {
+    match (try std.url.parse("https://$text")) {
+        .Ok(url) => {
+            if url.userinfo != "" || url.port is .Some(_) || url.path != "/" { return .None }
+            if (url.query ?? "") != "" || (url.fragment ?? "") != "" { return .None }
+            let host: str = without_trailing_dot(url.host)
+            if is_valid_hostname(host) { .Some(host) } else { .None }
+        },
+        .Err(_) => .None,
+    }
+}
+
+/// The hostname in `GH_HOST`, or `github.com` when it is unset or not a plain hostname. The check
+/// stops the variable from adding URL parts or command options.
+pub fn github_host() -> str needs { std.sys.Env } {
+    let configured: str = std.text.trim(std.sys.Env.var("GH_HOST") ?? "")
+    if configured == "" { return DEFAULT_GITHUB_HOST }
+    plain_hostname(configured) ?? DEFAULT_GITHUB_HOST
+}
+
+/// Whether `host` is `github.com` or the configured GitHub host. Case and one trailing dot do not count.
+pub fn is_github_host(host: str) -> bool needs { std.sys.Env } {
+    let normalized: str = without_trailing_dot(std.text.lower(host))
+    normalized == DEFAULT_GITHUB_HOST || normalized == std.text.lower(github_host())
+}

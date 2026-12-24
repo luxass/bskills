@@ -1,0 +1,845 @@
+/// Reading a source string: GitHub and GitLab URLs, shorthand, local paths, mirrors, Azure Repos and
+/// well-known hosts. Mirrors upstream's `src/sources/parser.ts`.
+namespace bskills.sources
+
+/// How to read a source string.
+@derive(Eq, Show)
+pub struct ParseOptions {
+    /// The host that `owner/repo` names, whatever `GH_HOST` says.
+    pub github_host: Option<str> = .None,
+    /// The folder that relative paths start from, instead of the current one.
+    pub cwd: Option<str> = .None,
+}
+
+/// A GitHub `owner` and `repo`.
+@derive(Eq, Show)
+pub struct OwnerRepo {
+    pub owner: str,
+    pub repo: str,
+}
+
+/// A web URL split by hand. A WHATWG parser would drop `..` segments before `sanitize_subpath`
+/// sees them.
+priv struct WebUrl {
+    /// `scheme://authority`, userinfo and port kept; `https` when the input has no scheme.
+    priv origin: str,
+    /// Lowercase host with port, without userinfo.
+    priv host: str,
+    /// Lowercase host without port or userinfo.
+    priv hostname: str,
+    /// Raw non-empty path segments, `.` and `..` included.
+    priv segments: Vec<str>,
+}
+
+/// The ref and optional subpath at the end of a tree URL.
+priv struct TreeTarget {
+    priv git_ref: Option<str> = .None,
+    priv subpath: Option<str> = .None,
+}
+
+/// What follows `#` in a source: a ref, a skill name, or both.
+priv struct SourceFragment {
+    /// The source without the fragment, or the whole input when the fragment is not a ref.
+    priv source: str,
+    priv git_ref: Option<str> = .None,
+    priv skill_filter: Option<str> = .None,
+}
+
+/// `text`, or `None` when it is empty.
+priv fn non_empty(text: str) -> Option<str> {
+    if text == "" { .None } else { .Some(text.clone()) }
+}
+
+/// `text` with its percent escapes decoded, or unchanged when they are not valid.
+priv fn decode_percent_encoded(text: str) -> str {
+    let decoded: str = ""
+    match (try std.url.decode_segment(text, mut decoded)) {
+        .Ok(_) => decoded,
+        .Err(_) => text.clone(),
+    }
+}
+
+/// JavaScript's `encodeURIComponent`, which leaves `!'()*` alone.
+priv fn encode_uri_component(text: str) -> str {
+    let encoded: str = ""
+    std.url.encode_component(mut encoded, text)
+    for (escape, plain) in [("%21", "!"), ("%27", "'"), ("%28", "("), ("%29", ")"), ("%2A", "*")] {
+        encoded = std.text.replace(encoded, escape, plain)
+    }
+    encoded
+}
+
+/// `text` without a trailing `.git`.
+priv fn without_git_suffix(text: str) -> str {
+    if text.ends_with(".git") { text[0..text.len - 4].clone() } else { text.clone() }
+}
+
+/// A repository name without a trailing `.git`, unless `.git` is the whole name.
+priv fn repo_name(text: str) -> str {
+    if text == ".git" { text.clone() } else { without_git_suffix(text) }
+}
+
+/// The length of an `http://` or `https://` prefix, or 0 when there is none.
+priv fn http_scheme_len(input: str, ignore_case: bool) -> u64 {
+    for scheme in ["https://", "http://"] {
+        let found: bool = if ignore_case {
+            input.len >= scheme.len && input.is_char_boundary(scheme.len)
+                && std.text.eq_ignore_ascii_case(input[0..scheme.len].clone(), scheme)
+        } else {
+            input.starts_with(scheme)
+        }
+        if found { return scheme.len }
+    }
+    0
+}
+
+/// Where the first byte of `text` at or after `from` that is in `stops` sits, or the end of `text`.
+priv fn find_any(text: str, from: u64, stops: str) -> u64 {
+    std.text.find_byte_from(text, from, { b =>
+        let hit: bool = false
+        for i in 0..stops.len { if stops.byte(i) == b { hit = true } }
+        hit
+    }) ?? text.len
+}
+
+priv fn non_empty_segments(path: str) -> Vec<str> {
+    let segments: Vec<str> = []
+    for segment in std.text.split(path, "/") {
+        if segment != "" { segments.push(segment.clone()) }
+    }
+    segments
+}
+
+/// The parts of `segments` from `from` up to `to`, joined with `/`.
+priv fn join_segments(segments: Vec<str>, from: u64, to: u64) -> str {
+    let joined: str = ""
+    for i in from..to {
+        if i > from { joined.push("/") }
+        joined.push(segments[i])
+    }
+    joined
+}
+
+priv fn segment_index(segments: Vec<str>, wanted: str) -> Option<u64> {
+    segments.find_index({ s => s == wanted })
+}
+
+priv fn segment_at(segments: Vec<str>, at: u64) -> str {
+    if at < segments.len() { segments[at].clone() } else { "" }
+}
+
+/// Whether `repo` matches `[A-Za-z0-9._-]+` and is neither `.` nor `..`.
+priv fn is_github_repo_name(repo: str) -> bool {
+    if repo == "" || repo == "." || repo == ".." { return false }
+    for i in 0..repo.len {
+        let b: u8 = repo.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '.' && b != '_' && b != '-' { return false }
+    }
+    true
+}
+
+/// Whether `slug` is a GitHub `owner/repo`: only characters GitHub allows, never a `.` or `..` repo.
+pub fn is_github_full_name(slug: str) -> bool {
+    match parse_owner_repo(slug) {
+        .Some(parts) => {
+            for i in 0..parts.owner.len {
+                let b: u8 = parts.owner.byte(i)
+                if !std.text.is_ascii_alnum(b) && b != '-' { return false }
+            }
+            is_github_repo_name(parts.repo)
+        },
+        .None => false,
+    }
+}
+
+/// `owner/repo` split in two, or `None` for any other shape.
+pub fn parse_owner_repo(slug: str) -> Option<OwnerRepo> {
+    let parts: Vec<str> = std.text.split(slug, "/")
+    if parts.len() != 2 || parts[0] == "" || parts[1] == "" { return .None }
+    .Some(OwnerRepo { owner: parts[0].clone(), repo: parts[1].clone() })
+}
+
+/// The `owner/repo` (or GitLab `group/.../repo`) of `parsed`, or `None` for local and download sources.
+pub fn owner_repo_of(parsed: bskills.core.ParsedSource) -> Option<str> {
+    if parsed.kind is .Local | .Download { return .None }
+    let path: str = ""
+    if parsed.url.starts_with("git@") && parsed.url.contains(":") {
+        let colon: u64 = std.text.find(parsed.url, ":") ?? 0
+        if colon == 4 || colon + 1 == parsed.url.len { return .None }
+        path = without_git_suffix(parsed.url[colon + 1..parsed.url.len].clone())
+    } else if parsed.url.starts_with("ssh://") || http_scheme_len(parsed.url, false) > 0 {
+        match (try std.url.parse(parsed.url)) {
+            .Ok(url) => {
+                if url.path.len > 0 { path = without_git_suffix(url.path[1..url.path.len].clone()) }
+            },
+            .Err(_) => {},
+        }
+    }
+    if path.contains("/") { .Some(path) } else { .None }
+}
+
+/// What GitHub says about a repository. A field is `None` when GitHub did not say.
+// TODO(merge): use the type that port/net-sources adds with blob.blood.
+@derive(Eq, Show)
+pub struct GitHubRepoInfo {
+    pub private: Option<bool> = .None,
+    /// The canonical `owner/repo`, after renames and transfers.
+    pub full_name: Option<str> = .None,
+}
+
+/// Repository lookups that one operation has made. Names that differ only by case share an entry.
+pub struct GitHubRepoInfoCache {
+    priv entries: Map<str, GitHubRepoInfo>,
+}
+
+pub fn GitHubRepoInfoCache.new() -> GitHubRepoInfoCache {
+    GitHubRepoInfoCache { entries: Map.new() }
+}
+
+/// What GitHub says about `owner/repo`, from `cache` or from `fetch`, or `None` for a bad name.
+/// Unknown answers are not kept, so that a passing failure can be retried.
+// TODO(merge): `fetch` is blob.blood's `fetch_repo_info` from port/net-sources.
+pub fn GitHubRepoInfoCache.lookup(
+    mut cache: GitHubRepoInfoCache, owner: str, repo: str, fetch: |str| -> Option<GitHubRepoInfo> from {},
+) -> Option<GitHubRepoInfo> {
+    let slug: str = "$owner/$repo"
+    if !is_github_full_name(slug) { return .None }
+    let key: str = std.text.ascii_lower_str(slug)
+    if cache.entries.lookup(key) is .Some(known) { return .Some(known.clone()) }
+    let info: Option<GitHubRepoInfo> = fetch(slug)
+    if info is .Some(found) {
+        if found.private is .Some(_) { cache.entries.insert(key, found.clone()) }
+    }
+    info
+}
+
+/// Whether `owner/repo` is private, or `None` when unknown.
+pub fn GitHubRepoInfoCache.is_private(
+    mut cache: GitHubRepoInfoCache, owner: str, repo: str, fetch: |str| -> Option<GitHubRepoInfo> from {},
+) -> Option<bool> {
+    match cache.lookup(owner, repo, fetch) {
+        .Some(info) => info.private,
+        .None => .None,
+    }
+}
+
+/// What GitHub says about the repository of `parsed`, or `None` when it is not a GitHub.com source.
+pub fn GitHubRepoInfoCache.lookup_source(
+    mut cache: GitHubRepoInfoCache, parsed: bskills.core.ParsedSource, fetch: |str| -> Option<GitHubRepoInfo> from {},
+) -> Option<GitHubRepoInfo> {
+    if !(parsed.kind is .Github) { return .None }
+    match parse_owner_repo(owner_repo_of(parsed) ?? "") {
+        .Some(parts) => cache.lookup(parts.owner, parts.repo, fetch),
+        .None => .None,
+    }
+}
+
+/// `parsed` with its URL moved to the canonical `full_name`. The ref, subpath and filter stay.
+pub fn with_canonical_github_repo(parsed: bskills.core.ParsedSource, full_name: Option<str>) -> bskills.core.ParsedSource {
+    let moved: bskills.core.ParsedSource = parsed.clone()
+    let name: str = full_name ?? ""
+    if parsed.kind is .Github && name != "" && (owner_repo_of(parsed) ?? "") != name {
+        moved.url = "https://github.com/$name.git"
+    }
+    moved
+}
+
+/// `subpath`, refused when one of its parts is `..`.
+pub fn sanitize_subpath(subpath: str) -> str fails { bskills.core.Diag } {
+    for part in std.text.split(std.text.replace(subpath, "\\", "/"), "/") {
+        if part == ".." {
+            fail bskills.core.diag("SKILLS_UNSAFE_SUBPATH", "Unsafe subpath: \"$subpath\" contains path traversal segments. Subpaths must not contain \"..\" components.")
+        }
+    }
+    subpath.clone()
+}
+
+priv fn split_web_url(input: str, require_scheme: bool) -> Option<WebUrl> {
+    let start: u64 = http_scheme_len(input, true)
+    let authority_end: u64 = find_any(input, start, "/?#")
+    if authority_end == start || (require_scheme && start == 0) { return .None }
+    let authority: str = input[start..authority_end].clone()
+    let scheme: str = if start == 7 { "http" } else { "https" }
+    let host: str = std.text.lower(authority)
+    let at: Option<u64> = std.text.find_byte_from(host, 0, { b => b == '@' })
+    if at is .Some(i) { host = host[i + 1..host.len].clone() }
+
+    // A port is a last `:` with only digits, or nothing, after it.
+    let digits: u64 = std.text.rskip_bytes(host, host.len, { b => std.text.is_ascii_digit(b) })
+    let hostname: str = if digits > 0 && host.byte(digits - 1) == ':' { host[0..digits - 1].clone() } else { host.clone() }
+    let path: str = input[authority_end..find_any(input, authority_end, "?#")].clone()
+    .Some(WebUrl { origin: "$scheme://$authority", host, hostname, segments: non_empty_segments(path) })
+}
+
+priv fn web_url_on_host(input: str, host: str) -> Option<WebUrl> {
+    match split_web_url(input, false) {
+        .Some(url) => if url.hostname == host || url.hostname == "www.$host" { .Some(url) } else { .None },
+        .None => .None,
+    }
+}
+
+/// The ref at `segments[from]` and the subpath after it, both decoded.
+priv fn tree_target(segments: Vec<str>, from: u64) -> TreeTarget fails { bskills.core.Diag } {
+    let decoded: Vec<str> = []
+    for i in from..segments.len() { decoded.push(decode_percent_encoded(segments[i])) }
+    let target: TreeTarget = TreeTarget { git_ref: .Some(decoded[0].clone()) }
+    if decoded.len() > 1 { target.subpath = non_empty(sanitize_subpath(join_segments(decoded, 1, decoded.len()))?) }
+    target
+}
+
+/// A repository URL with the ref and subpath of its tree part, else the ref of its fragment.
+priv fn repo_source(
+    kind: bskills.core.SourceType, url: str, tree: TreeTarget, fragment: SourceFragment,
+) -> bskills.core.ParsedSource {
+    bskills.core.ParsedSource {
+        kind,
+        url: url.clone(),
+        git_ref: if tree.git_ref is .Some(_) { tree.git_ref.clone() } else { fragment.git_ref.clone() },
+        subpath: tree.subpath.clone(),
+        skill_filter: fragment.skill_filter.clone(),
+    }
+}
+
+/// `/owner/repo[/tree/ref[/subpath]]`. Other pages of a repository name the repository itself.
+priv fn parse_github_web_url(
+    url: WebUrl, kind: bskills.core.SourceType, fragment: SourceFragment,
+) -> Option<bskills.core.ParsedSource> fails { bskills.core.Diag } {
+    let owner: str = segment_at(url.segments, 0)
+    let repo: str = without_git_suffix(segment_at(url.segments, 1))
+    if owner == "" || repo == "" { return .None }
+    let is_tree: bool = segment_at(url.segments, 2) == "tree" && url.segments.len() > 3
+    let tree: TreeTarget = if is_tree { tree_target(url.segments, 3)? } else { TreeTarget {} }
+    let origin: str = if kind is .Github { "https://github.com" } else { url.origin.clone() }
+    .Some(repo_source(kind, "$origin/$owner/$repo.git", tree, fragment))
+}
+
+/// `/group/.../repo/-/tree/ref[/subpath]`. With `any_page`, every other page names the repository.
+priv fn parse_gitlab_web_url(
+    url: WebUrl, origin: str, any_page: bool, fragment: SourceFragment,
+) -> Option<bskills.core.ParsedSource> fails { bskills.core.Diag } {
+    let dash: Option<u64> = segment_index(url.segments, "-")
+    let repo_end: u64 = dash ?? url.segments.len()
+    let is_tree: bool = dash is .Some(_) && repo_end > 0 && segment_at(url.segments, repo_end + 1) == "tree"
+        && url.segments.len() > repo_end + 2
+    if !is_tree && !(any_page && repo_end >= 2) { return .None }
+    let tree: TreeTarget = if is_tree { tree_target(url.segments, repo_end + 2)? } else { TreeTarget {} }
+    let repo_path: str = without_git_suffix(join_segments(url.segments, 0, repo_end))
+    .Some(repo_source(.Gitlab, "$origin/$repo_path.git", tree, fragment))
+}
+
+/// The raw text after a repository name: nothing, `/`, or `marker` with a ref and maybe a subpath.
+/// `None` when it is something else.
+priv fn mirror_tail(tail: str, marker: str) -> Option<TreeTarget> {
+    if tail == "" || tail == "/" { return .Some(TreeTarget {}) }
+    if !tail.starts_with(marker) { return .None }
+    let after: str = tail[marker.len..tail.len].clone()
+    let ref_end: u64 = find_any(after, 0, "/")
+    if ref_end == 0 { return .None }
+    let subpath: str = lazy_tail(after[ref_end..after.len].clone())
+    .Some(TreeTarget { git_ref: .Some(after[0..ref_end].clone()), subpath: non_empty(subpath) })
+}
+
+/// The path in `tail` (empty, or starting with `/`) without the first and one last slash.
+priv fn lazy_tail(tail: str) -> str {
+    if tail.len < 2 { return "" }
+    let path: str = tail[1..tail.len].clone()
+    if path.len > 1 && path.ends_with("/") { path[0..path.len - 1].clone() } else { path }
+}
+
+/// Where a mirrored `github.com` or `gitlab.com` in `lower`, a lowercase URL path, ends. The flag
+/// says whether it is GitHub.
+priv fn mirrored_host_end(lower: str) -> Option<(u64, bool)> {
+    for start in 1..lower.len {
+        if lower.byte(start - 1) != '/' { continue }
+        let at: u64 = start
+        for scheme in ["https://", "http://", "https:/", "http:/"] {
+            if at == start && std.text.matches_at(lower, start, scheme) { at = start + scheme.len }
+        }
+        if std.text.matches_at(lower, at, "www.") { at += 4 }
+        let is_github: bool = std.text.matches_at(lower, at, "github.com/")
+        if is_github || std.text.matches_at(lower, at, "gitlab.com/") { return .Some((at + 10, is_github)) }
+    }
+    .None
+}
+
+priv struct MirroredRepo {
+    /// The path of the repository on the proxy, without `.git`.
+    priv base: str,
+    /// The raw ref and subpath.
+    priv tree: TreeTarget,
+}
+
+/// The GitHub or GitLab repository inside the path of a proxy URL.
+priv fn match_mirrored_repo_path(path: str) -> Option<MirroredRepo> {
+    let .Some((host_end, is_github)) = mirrored_host_end(std.text.ascii_lower_str(path)) else { return .None }
+    let marker: str = if is_github { "/tree/" } else { "/-/tree/" }
+    let count: u64 = 0
+    let at: u64 = host_end
+    // Each round takes one more segment; the shortest repository path that fits wins.
+    while at < path.len {
+        let end: u64 = find_any(path, at + 1, "/")
+        if end == at + 1 { return .None }
+        count += 1
+        if count >= 2 {
+            if mirror_tail(path[end..path.len].clone(), marker) is .Some(tree) {
+                let base: str = "${path[0..at + 1]}${repo_name(path[at + 1..end].clone())}"
+                return .Some(MirroredRepo { base, tree: TreeTarget { git_ref: tree.git_ref.clone(), subpath: tree.subpath.clone() } })
+            }
+            if is_github { return .None }
+        }
+        at = end
+    }
+    .None
+}
+
+/// `scheme://host[:port]` of `url`, with its userinfo when `keep_userinfo` is set.
+priv fn url_base(url: std.url.Url, keep_userinfo: bool) -> str {
+    let base: str = "${url.scheme}://"
+    if keep_userinfo && url.userinfo != "" { base.push("${url.userinfo}@") }
+    base.push(url.host)
+    if url.port is .Some(port) { base.push(":$port") }
+    base
+}
+
+/// A GitHub or GitLab repository behind a proxy or mirror. The proxy host is kept for cloning.
+priv fn parse_mirrored_repo_source(
+    input: str, fragment: SourceFragment,
+) -> Option<bskills.core.ParsedSource> fails { bskills.core.Diag } {
+    if http_scheme_len(input, true) == 0 { return .None }
+    let .Ok(url) = (try std.url.parse(input)) else { return .None }
+    let .Some(mirrored) = match_mirrored_repo_path(url.path) else { return .None }
+    let tree: TreeTarget = TreeTarget {}
+    if mirrored.tree.git_ref is .Some(raw) { tree.git_ref = .Some(decode_percent_encoded(raw)) }
+    if mirrored.tree.subpath is .Some(raw) { tree.subpath = .Some(sanitize_subpath(decode_percent_encoded(raw))?) }
+    .Some(repo_source(.Git, "${url_base(url, true)}${mirrored.base}.git", tree, fragment))
+}
+
+/// `text` decoded as a query value: `+` is a space and an invalid escape stays as written.
+priv fn decode_query_text(text: str) -> str {
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len)
+    let at: u64 = 0
+    while at < text.len {
+        let b: u8 = text.byte(at)
+        let is_escape: bool = b == '%' && at + 2 < text.len && std.text.is_ascii_hexdigit(text.byte(at + 1))
+            && std.text.is_ascii_hexdigit(text.byte(at + 2))
+        if is_escape {
+            bytes.push_byte(hex_value(text.byte(at + 1)) * 16 + hex_value(text.byte(at + 2)))
+            at += 3
+        } else {
+            bytes.push_byte(if b == '+' { ' ' } else { b })
+            at += 1
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move bytes)
+}
+
+priv fn hex_value(digit: u8) -> u8 {
+    if digit <= '9' { digit - '0' } else { std.text.ascii_lower(digit) - 'a' + 10 }
+}
+
+/// The first value of `name` in a URL query, or empty.
+priv fn query_value(query: str, name: str) -> str {
+    for pair in std.text.split(query, "&") {
+        let eq: u64 = find_any(pair, 0, "=")
+        if decode_query_text(pair[0..eq].clone()) == name {
+            return if eq < pair.len { decode_query_text(pair[eq + 1..pair.len].clone()) } else { "" }
+        }
+    }
+    ""
+}
+
+/// An Azure Repos `/_git/{repo}` URL. `version=GB...` is a branch and `GT...` a tag; a commit (`GC`)
+/// is not used.
+priv fn parse_azure_repos_source(
+    input: str, fragment: SourceFragment,
+) -> Option<bskills.core.ParsedSource> fails { bskills.core.Diag } {
+    if http_scheme_len(input, false) == 0 { return .None }
+    let .Ok(url) = (try std.url.parse(input)) else { return .None }
+    let segments: Vec<str> = non_empty_segments(url.path)
+    let .Some(git_index) = segment_index(segments, "_git") else { return .None }
+    let repo: str = without_git_suffix(segment_at(segments, git_index + 1))
+    if repo == "" { return .None }
+
+    let clone_url: str = url_base(url, false)
+    for i in 0..git_index { clone_url.push("/${encode_uri_component(decode_percent_encoded(segments[i]))}") }
+    clone_url.push("/_git/${encode_uri_component(decode_percent_encoded(repo))}")
+
+    let query: str = url.query ?? ""
+    let version: str = query_value(query, "version")
+    let tree: TreeTarget = TreeTarget {}
+    if version.len > 2 {
+        let kind: str = std.text.ascii_upper_str(version[0..version.floor_char_boundary(2)].clone())
+        if kind == "GB" || kind == "GT" { tree.git_ref = .Some(version[2..version.len].clone()) }
+    }
+    let path: str = query_value(query, "path")
+    let start: u64 = std.text.skip_bytes(path, 0, { b => b == '/' })
+    tree.subpath = non_empty(sanitize_subpath(path[start..path.len].clone())?)
+    .Some(repo_source(.Git, clone_url, tree, fragment))
+}
+
+/// Whether `input` names a local path: absolute, `.`, `..`, `./x`, `../x` or a drive path.
+priv fn is_local_source_path(input: str) -> bool {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    if std.path.is_abs_in(flavor, input) || input == "." || input == ".." { return true }
+    if input.starts_with("./") || input.starts_with("../") { return true }
+    if flavor == std.path.PathFlavor.Windows && (input.starts_with(".\\") || input.starts_with("..\\")) { return true }
+    input.len >= 3 && std.text.is_ascii_alpha(input.byte(0)) && input.byte(1) == ':'
+        && (input.byte(2) == '/' || input.byte(2) == '\\')
+}
+
+/// Whether `input` has `.git` after its host, before `/`, `?` or the end.
+priv fn has_git_suffix_part(input: str) -> bool {
+    let scheme: u64 = http_scheme_len(input, true)
+    if scheme == 0 { return false }
+    let lower: str = std.text.ascii_lower_str(input)
+    for at in scheme + 1..lower.len {
+        if std.text.matches_at(lower, at, ".git") {
+            if at + 4 == lower.len || lower.byte(at + 4) == '/' || lower.byte(at + 4) == '?' { return true }
+        }
+    }
+    false
+}
+
+/// Whether `path` is `/owner/repo`, with an optional `/tree/ref...` part.
+priv fn is_github_repo_path(path: str) -> bool {
+    let parts: Vec<str> = std.text.split(path, "/")
+    if parts.len() < 3 || parts[0] != "" || parts[1] == "" || parts[2] == "" { return false }
+    parts.len() == 3 || (parts.len() == 4 && parts[3] == "")
+        || (parts.len() > 4 && parts[3] == "tree" && parts[4] != "")
+}
+
+/// Whether `path` has a `/-/tree/ref` part with something before it.
+priv fn has_gitlab_tree_part(path: str) -> bool {
+    for at in 2..path.len {
+        if std.text.matches_at(path, at, "/-/tree/") && at + 8 < path.len && path.byte(at + 8) != '/' { return true }
+    }
+    false
+}
+
+/// Whether `path` on gitlab.com has at least a group and a repository.
+priv fn is_gitlab_repo_path(path: str) -> bool {
+    let end: u64 = if path.ends_with("/") { path.len - 1 } else { path.len }
+    let last: u64 = std.text.rfind(path[0..end].clone(), "/") ?? 0
+    (last >= 2 && last + 1 < end) || has_gitlab_tree_part(path)
+}
+
+/// Whether `input` has the shape `owner/repo`, `owner/repo/path` or `owner/repo@skill`.
+priv fn is_repo_shorthand(input: str) -> bool {
+    if input.contains(":") || input.starts_with(".") || input.starts_with("/") { return false }
+    let slash: u64 = find_any(input, 0, "/")
+    slash > 0 && slash + 1 < input.len && input.byte(slash + 1) != '/'
+}
+
+/// Whether a `#fragment` after `input` is a git ref.
+priv fn looks_like_git_source(input: str) -> bool needs { std.sys.Env } {
+    let lower: str = std.text.ascii_lower_str(input)
+    for prefix in ["github:", "gitlab:", "git@", "ssh://"] {
+        if lower.starts_with(prefix) { return true }
+    }
+    if has_git_suffix_part(input) { return true }
+    if http_scheme_len(input, false) > 0 {
+        if (try std.url.parse(input)) is .Ok(url) {
+            if is_github_host(url_authority(url)) || url.host == "www.github.com" { return is_github_repo_path(url.path) }
+            if url.host == "gitlab.com" || url.host == "www.gitlab.com" { return is_gitlab_repo_path(url.path) }
+            if has_gitlab_tree_part(url.path) || match_mirrored_repo_path(url.path) is .Some(_) { return true }
+            let segments: Vec<str> = non_empty_segments(url.path)
+            if segment_index(segments, "_git") is .Some(at) { if at + 1 < segments.len() { return true } }
+        }
+    }
+    // `owner/repo/` with nothing after the slash is not enough.
+    is_repo_shorthand(input) && find_any(input, find_any(input, 0, "/") + 1, "/") + 1 != input.len
+}
+
+/// The host of `url` with its port, as JavaScript's `URL.host`.
+priv fn url_authority(url: std.url.Url) -> str {
+    match url.port {
+        .Some(port) => "${url.host}:$port",
+        .None => url.host.clone(),
+    }
+}
+
+priv fn parse_source_fragment(input: str) -> SourceFragment needs { std.sys.Env } {
+    let hash: u64 = find_any(input, 0, "#")
+    if hash + 1 >= input.len { return SourceFragment { source: input.clone() } }
+    let source: str = input[0..hash].clone()
+    if !looks_like_git_source(source) { return SourceFragment { source: input.clone() } }
+    let fragment: str = input[hash + 1..input.len].clone()
+    let at: u64 = find_any(fragment, 0, "@")
+    let filter: str = if at < fragment.len { fragment[at + 1..fragment.len].clone() } else { "" }
+    SourceFragment {
+        source,
+        git_ref: non_empty(decode_percent_encoded(fragment[0..at].clone())),
+        skill_filter: non_empty(decode_percent_encoded(filter)),
+    }
+}
+
+/// Whether `input` is the web URL of a GitHub repository's front page with a ref as its fragment.
+pub fn has_github_root_fragment_ref(input: str) -> bool needs { std.sys.Env } {
+    let fragment: SourceFragment = parse_source_fragment(input)
+    if fragment.git_ref is .None { return false }
+    match web_url_on_host(fragment.source, "github.com") {
+        .Some(url) => url.segments.len() == 2 && !std.text.ascii_lower_str(url.segments[1]).ends_with(".git"),
+        .None => false,
+    }
+}
+
+/// Whether `input` is a tree URL whose ref may go on into what was read as the subpath, as in
+/// `/tree/feature/x`.
+pub fn may_have_unencoded_ref_slash(input: str) -> bool needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
+    let source: str = parse_source_fragment(input).source
+    let parsed: bskills.core.ParsedSource = parse_source(source)?
+    let git_ref: str = parsed.git_ref ?? ""
+    let has_subpath: bool = (parsed.subpath ?? "") != ""
+    let scheme: str = std.text.ascii_lower_str(parsed.url)
+    if !scheme.starts_with("http:") && !scheme.starts_with("https:") { return false }
+    if git_ref == "" || !has_subpath || git_ref.contains("/") || is_commit_sha(git_ref) { return false }
+    let .Some(url) = split_web_url(source, false) else { return false }
+    for i in 0..url.segments.len() {
+        if url.segments[i] == "tree" && decode_percent_encoded(segment_at(url.segments, i + 1)) == git_ref { return true }
+    }
+    false
+}
+
+/// Where the run of digits in `text` that starts at `from` ends.
+priv fn digits_end(text: str, from: u64) -> u64 {
+    std.text.skip_bytes(text, from, { b => std.text.is_ascii_digit(b) })
+}
+
+/// Whether `text[from..to]` is not empty and holds only letters, digits, `.` and `-`.
+priv fn is_version_label(text: str, from: u64, to: u64) -> bool {
+    if from >= to { return false }
+    for i in from..to {
+        let b: u8 = text.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '.' && b != '-' { return false }
+    }
+    true
+}
+
+/// Whether the text after `@` pins a ref: a version such as `v1.2` or `1.2.3`, or a full commit
+/// SHA. `v2` stays a skill name.
+priv fn is_version_pin(value: str) -> bool {
+    if is_commit_sha(value) { return true }
+    let start: u64 = if value.starts_with("v") { 1 } else { 0 }
+    let at: u64 = digits_end(value, start)
+    if at == start { return false }
+    let groups: u64 = 0
+    while at + 1 < value.len && value.byte(at) == '.' && std.text.is_ascii_digit(value.byte(at + 1)) {
+        at = digits_end(value, at + 1)
+        groups += 1
+    }
+    if groups == 0 { return false }
+    if at == value.len { return true }
+    let plus: u64 = find_any(value, at, "+")
+    if value.byte(at) == '-' {
+        if !is_version_label(value, at + 1, plus) { return false }
+    } else if plus != at {
+        return false
+    }
+    plus == value.len || is_version_label(value, plus + 1, value.len)
+}
+
+/// Whether `input` is a raw file or an archive that GitHub or GitLab hosts.
+priv fn is_hosted_artifact_url(input: str) -> bool {
+    let .Ok(url) = (try std.url.parse(input)) else { return false }
+    let host: str = std.text.ascii_lower_str(url.host)
+    if host == "raw.githubusercontent.com" || host == "codeload.github.com" || host == "objects.githubusercontent.com" {
+        return true
+    }
+    if host == "github.com" {
+        let parts: Vec<str> = std.text.split(url.path, "/")
+        if parts.len() < 5 || parts[0] != "" || parts[1] == "" || parts[2] == "" { return false }
+        if parts[3] == "archive" || parts[3] == "raw" { return true }
+        return parts[3] == "releases" && ((parts[4] == "download" && parts.len() > 5)
+            || (parts[4] == "latest" && segment_at(parts, 5) == "download" && parts.len() > 6))
+    }
+    host == "gitlab.com" && (url.path.contains("/-/archive/") || url.path.contains("/-/raw/"))
+}
+
+/// Whether `input` is an HTTP(S) URL that is not a known git host or a `.git` URL.
+priv fn is_well_known_candidate(input: str) -> bool {
+    if http_scheme_len(input, false) == 0 || input.ends_with(".git") { return false }
+    match (try std.url.parse(input)) {
+        .Ok(url) => url.host != "github.com" && url.host != "gitlab.com" && url.host != "raw.githubusercontent.com",
+        .Err(_) => false,
+    }
+}
+
+/// Whether `input` is a domain name, with an optional port, that ends in a top-level domain.
+priv fn is_bare_domain(input: str) -> bool {
+    let lower: str = std.text.ascii_lower_str(input)
+    if lower.ends_with(".git") { return false }
+    let colon: u64 = find_any(lower, 0, ":")
+    if colon < lower.len && (colon + 1 == lower.len || digits_end(lower, colon + 1) != lower.len) { return false }
+    let domain: str = lower[0..colon].clone()
+    let labels: Vec<str> = std.text.split(domain, ".")
+    if labels.len() < 2 { return false }
+    for i in 0..labels.len() - 1 {
+        let label: str = labels[i].clone()
+        if label == "" || label.starts_with("-") || label.ends_with("-") { return false }
+        if std.text.skip_bytes(label, 0, { b => std.text.is_ascii_alnum(b) || b == '-' }) != label.len { return false }
+    }
+    let last: str = labels[labels.len() - 1].clone()
+    let is_word: bool = last.len >= 2 && std.text.skip_bytes(last, 0, { b => std.text.is_ascii_alpha(b) }) == last.len
+    let is_punycode: bool = last.len >= 6 && last.starts_with("xn--")
+        && std.text.skip_bytes(last, 0, { b => std.text.is_ascii_alnum(b) || b == '-' }) == last.len
+    (is_word || is_punycode) && is_well_known_candidate("https://$input")
+}
+
+/// `path` as an absolute path, starting from `cwd` or else the current folder.
+priv fn absolute_path(path: str, cwd: Option<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let joined: str = match cwd {
+        .Some(base) => std.path.join_in(flavor, base, path),
+        .None => path.clone(),
+    }
+    if !std.path.is_abs_in(flavor, joined) {
+        joined = std.path.join_in(flavor, std.sys.Fs.resolve(".")?, joined)
+    }
+    std.path.trim_dir_in(flavor, std.path.normalize_in(flavor, joined))
+}
+
+/// Whether `input` or `input.git` exists in `cwd`.
+priv fn has_existing_local_target(input: str, cwd: Option<str>) -> bool needs { std.sys.Fs } {
+    for name in [input.clone(), "$input.git"] {
+        let found: bool = try { std.sys.Fs.exists(absolute_path(name, cwd)?)? } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if found { return true }
+    }
+    false
+}
+
+priv fn parse_local_source(input: str, cwd: Option<str>) -> bskills.core.ParsedSource needs { std.sys.Fs } fails { bskills.core.Diag } {
+    let path: str = try { absolute_path(input, cwd)? } catch {
+        std.sys.IoError { .. } => {
+            fail bskills.core.diag("SKILLS_LOCAL_PATH_NOT_FOUND", "Cannot read the current folder to resolve \"$input\"")
+        },
+    }
+    bskills.core.ParsedSource { kind: .Local, url: path.clone(), local_path: .Some(path) }
+}
+
+/// `git@host:owner/repo/tree/ref[/subpath]` on a GitHub host.
+priv fn parse_ssh_tree_source(
+    input: str, fragment: SourceFragment,
+) -> Option<bskills.core.ParsedSource> needs { std.sys.Env } fails { bskills.core.Diag } {
+    if !input.starts_with("git@") { return .None }
+    let colon: u64 = find_any(input, 4, ":")
+    if colon == 4 || colon == input.len { return .None }
+    let host: str = input[4..colon].clone()
+    let parts: Vec<str> = std.text.split(input[colon + 1..input.len].clone(), "/")
+    if parts.len() < 4 || parts[0] == "" || parts[1] == "" || parts[2] != "tree" || parts[3] == "" { return .None }
+    if parts.len() == 5 && parts[4] == "" { return .None }
+    if !is_github_host(host) { return .None }
+    let tree: TreeTarget = tree_target(parts, 3)?
+    .Some(repo_source(.Git, "git@$host:${parts[0]}/${repo_name(parts[1])}.git", tree, fragment))
+}
+
+/// `owner/repo`, `owner/repo/path` or `owner/repo@skill`.
+priv fn parse_shorthand_source(
+    input: str, github: str, fragment: SourceFragment,
+) -> Option<bskills.core.ParsedSource> fails { bskills.core.Diag } {
+    if !is_repo_shorthand(input) { return .None }
+    let kind: bskills.core.SourceType = if github == DEFAULT_GITHUB_HOST { .Github } else { .Git }
+    let slash: u64 = find_any(input, 0, "/")
+    let owner: str = input[0..slash].clone()
+    let end: u64 = find_any(input, slash + 1, "/@")
+    if end > slash + 1 && end + 1 < input.len && input.byte(end) == '@' {
+        let selector: str = input[end + 1..input.len].clone()
+        let repo: str = repo_name(input[slash + 1..end].clone())
+        let source: bskills.core.ParsedSource = repo_source(kind, "https://$github/$owner/$repo.git", TreeTarget {}, fragment)
+        if source.git_ref is .None && source.skill_filter is .None && is_version_pin(selector) {
+            source.git_ref = .Some(selector)
+        } else if source.skill_filter is .None {
+            source.skill_filter = .Some(selector)
+        }
+        return .Some(source)
+    }
+    let repo_end: u64 = find_any(input, slash + 1, "/")
+    let repo: str = repo_name(input[slash + 1..repo_end].clone())
+    let subpath: str = sanitize_subpath(lazy_tail(input[repo_end..input.len].clone()))?
+    .Some(repo_source(kind, "https://$github/$owner/$repo.git", TreeTarget { subpath: non_empty(subpath) }, fragment))
+}
+
+/// Reads a source string.
+pub fn parse_source(
+    input: str, options: ParseOptions = ParseOptions {},
+) -> bskills.core.ParsedSource needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
+    if is_local_source_path(input) { return parse_local_source(input, options.cwd)? }
+    let fragment: SourceFragment = parse_source_fragment(input)
+    let source: str = match fragment.source {
+        "coinbase/agentWallet" => "coinbase/agentic-wallet-skills",
+        "vercel-labs/vercel-skills" => "vercel-labs/agent-skills",
+        _ => fragment.source.clone(),
+    }
+
+    let is_github_prefix: bool = source.starts_with("github:")
+    if source.len > 7 && (is_github_prefix || source.starts_with("gitlab:")) {
+        let expanded: str = if is_github_prefix { source[7..source.len].clone() } else { "https://gitlab.com/${source[7..source.len]}" }
+        if fragment.git_ref is .Some(_) || fragment.skill_filter is .Some(_) { expanded.push("#") }
+        if fragment.git_ref is .Some(git_ref) { expanded.push(encode_uri_component(git_ref)) }
+        if fragment.skill_filter is .Some(skill) { expanded.push("@${encode_uri_component(skill)}") }
+        return parse_source(expanded, options)?
+    }
+
+    // Hosted raw files and release archives are downloaded; their repository is not cloned.
+    if is_hosted_artifact_url(source) { return bskills.core.ParsedSource { kind: .Download, url: source } }
+
+    // GitHub Enterprise URLs are plain `git`, because the API shortcuts only know github.com.
+    if split_web_url(source, true) is .Some(url) {
+        if url.host != DEFAULT_GITHUB_HOST && is_github_host(url.host) {
+            if parse_github_web_url(url, .Git, fragment)? is .Some(found) { return found }
+        }
+    }
+    if parse_ssh_tree_source(source, fragment)? is .Some(found) { return found }
+
+    if web_url_on_host(source, DEFAULT_GITHUB_HOST) is .Some(url) {
+        if parse_github_web_url(url, .Github, fragment)? is .Some(found) { return found }
+    }
+    if web_url_on_host(source, "gitlab.com") is .Some(url) {
+        if parse_gitlab_web_url(url, "https://gitlab.com", true, fragment)? is .Some(found) { return found }
+    } else if split_web_url(source, true) is .Some(url) {
+        if parse_gitlab_web_url(url, url.origin, false, fragment)? is .Some(found) { return found }
+    }
+    if parse_mirrored_repo_source(source, fragment)? is .Some(found) { return found }
+    if parse_azure_repos_source(source, fragment)? is .Some(found) { return found }
+
+    let github: str = match options.github_host {
+        .Some(host) => host.clone(),
+        .None => github_host(),
+    }
+    if parse_shorthand_source(source, github, fragment)? is .Some(found) { return found }
+
+    // For any other HTTP(S) URL, callers try well-known discovery and then a direct download.
+    if is_well_known_candidate(source) { return bskills.core.ParsedSource { kind: .WellKnown, url: source } }
+    if is_bare_domain(source) && !has_existing_local_target(source, options.cwd) {
+        return bskills.core.ParsedSource { kind: .WellKnown, url: "https://$source" }
+    }
+    repo_source(.Git, source, TreeTarget {}, fragment)
+}
+
+/// Whether `text` holds a control character or a Unicode line break.
+priv fn has_control_or_line_break(text: str) -> bool {
+    for c in text.chars() {
+        if c < 32 || (c >= 127 && c < 160) || c == 0x2028 || c == 0x2029 { return true }
+    }
+    false
+}
+
+/// Reads the source argument of `skills add`, where `https://host/path#@skill` also names a skill of
+/// a well-known host.
+pub fn parse_add_source(input: str) -> bskills.core.ParsedSource needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
+    let hash: u64 = find_any(input, 0, "#")
+    let scheme: u64 = http_scheme_len(input, false)
+    if scheme > 0 && hash > scheme && std.text.matches_at(input, hash, "#@") {
+        let source: bskills.core.ParsedSource = parse_source(input[0..hash].clone())?
+        if source.kind is .WellKnown {
+            let skill: str = decode_percent_encoded(input[hash + 2..input.len].clone())
+            if std.text.trim(skill) == "" || has_control_or_line_break(skill) {
+                fail bskills.core.diag("SKILLS_INVALID_OPTION_VALUE", "#@skill must be a nonempty skill selector without control characters or line breaks")
+            }
+            source.skill_filter = .Some(skill)
+            return source
+        }
+    }
+    parse_source(input)?
+}

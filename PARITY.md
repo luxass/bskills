@@ -37,8 +37,8 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `src/security/audit.test.ts` | 8 | 0 | pending |  |
 | `src/security/commit-policy.test.ts` | 4 | 0 | pending |  |
 | `src/skills/frontmatter.test.ts` | 11 | 11 | ported | time limits became large inputs without a clock |
-| `src/sources/git.test.ts` | 63 | 0 | pending |  |
-| `src/sources/parser.test.ts` | 7 | 0 | pending |  |
+| `src/sources/git.test.ts` | 63 | 62 | ported | the other case checks options of the simple-git library |
+| `src/sources/parser.test.ts` | 7 | 7 | ported | lookups take a fetch function until the GitHub API is ported |
 | `src/ui/color.test.ts` | 5 | 0 | pending |  |
 | `src/ui/prompts.test.ts` | 3 | 0 | pending |  |
 | `src/ui/search-multiselect.test.ts` | 11 | 0 | pending |  |
@@ -53,7 +53,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `tests/blob-project-lock-hash.test.ts` | 1 | 0 | pending | needs the add and update commands |
 | `tests/blob-root-skill.test.ts` | 2 | 0 | pending |  |
 | `tests/blob-snapshot-consistency.test.ts` | 5 | 0 | pending |  |
-| `tests/clone-submodules.test.ts` | 15 | 0 | pending |  |
+| `tests/clone-submodules.test.ts` | 15 | 0 | pending | every case runs the `add` command |
 | `tests/concurrency.test.ts` | 5 | 0 | pending |  |
 | `tests/direct-download-add.test.ts` | 13 | 0 | pending |  |
 | `tests/dist.test.ts` | 1 | 0 | n/a | npm build output |
@@ -61,10 +61,10 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `tests/download-source.test.ts` | 13 | 0 | pending |  |
 | `tests/eve-agent.test.ts` | 12 | 12 | ported |  |
 | `tests/flagged-audits.test.ts` | 2 | 0 | pending |  |
-| `tests/git-caller-env.test.ts` | 9 | 0 | pending |  |
-| `tests/git-transport-allowlist.test.ts` | 7 | 0 | pending |  |
+| `tests/git-caller-env.test.ts` | 9 | 9 | ported |  |
+| `tests/git-transport-allowlist.test.ts` | 7 | 7 | ported |  |
 | `tests/github-rename.test.ts` | 1 | 0 | pending |  |
-| `tests/github-repo-info.test.ts` | 2 | 0 | pending |  |
+| `tests/github-repo-info.test.ts` | 2 | 0 | pending | needs the GitHub API of `blob.ts` |
 | `tests/global-agent-skip.test.ts` | 8 | 1 | partial | the other cases need the `add` command |
 | `tests/install-from-lock.test.ts` | 23 | 0 | pending |  |
 | `tests/installer-symlink.test.ts` | 12 | 11 | partial | the well-known copy case is ported except its hash check, which needs the `add` command |
@@ -85,7 +85,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `tests/skill-hash.test.ts` | 4 | 2 | partial | the two lock v2 cases belong to `lock` |
 | `tests/skill-matching.test.ts` | 4 | 4 | ported |  |
 | `tests/skills-field.test.ts` | 3 | 0 | pending |  |
-| `tests/source-parser.test.ts` | 16 | 0 | pending |  |
+| `tests/source-parser.test.ts` | 16 | 15 | ported | the other case runs only on Windows |
 | `tests/sync-agent-memory.test.ts` | 1 | 0 | pending |  |
 | `tests/sync-confirmation.test.ts` | 1 | 0 | pending |  |
 | `tests/sync-lock-race.test.ts` | 1 | 0 | pending |  |

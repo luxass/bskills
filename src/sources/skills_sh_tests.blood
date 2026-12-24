@@ -1,0 +1,50 @@
+namespace bskills.sources
+
+test "reads pack skill pointers and computes skills.sh tree hashes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/pack/kit")?
+        std.sys.Fs.make_dir_all("/pack/node_modules")?
+        std.sys.Fs.write("/pack/SKILL.md", std.bytes.of_str("---\nname: demo\n---\n"))?
+        std.sys.Fs.write("/pack/kit/a.tsx", std.bytes.of_str("export const a = 1;"))?
+        std.sys.Fs.write("/pack/logo.png", [0x89, 0x50])?
+        std.sys.Fs.write("/pack/node_modules/x.js", std.bytes.of_str("ignored"))?
+        std.sys.Fs.symlink("/pack/kit/a.tsx", "/pack/link.tsx")?
+        let paths: Vec<str> = []
+        for file in collect_skills_sh_files("/pack")? { paths.push(file.path.clone()) }
+        paths.sort()
+        assert paths == ["SKILL.md", "kit/a.tsx"]
+    }
+    assert skills_sh_tree_hash([
+        SkillsShFile { path: "SKILL.md", contents: "---\nname: demo\n---\n" },
+        SkillsShFile { path: "kit/a.tsx", contents: "export const a = 1;" },
+        SkillsShFile { path: "é.md", contents: "ünï\u{0}code" },
+    ]) == "bdba12bbdf840b14d7670ebaa0585309bf922a4b0a070f220038cffbd90569cc"
+}
+
+test "a pack URL is /p/{name} on skills.sh only" {
+    for (url, path) in [
+        ("https://skills.sh/p/demo", "/p/demo"), ("https://www.skills.sh/p/demo/SKILL.md?x=1", "/p/demo"),
+        ("https://skills.sh/p/", ""), ("https://skills.sh/demo", ""), ("https://evil.example/p/demo", ""),
+    ] {
+        assert (skills_sh_pack_path(std.url.parse(url)?) ?? "") == path
+    }
+}
+
+test "skills.sh.json paths stay inside the repository" {
+    let json = "{\"paths\": [\"./skills/\", \"./a/../skills\", \"./\", \"./..\", \"./../x\", \"/etc\", \"plain\", \"./a\\\\..\\\\..\", 1, \"./tools\"]}"
+    assert parse_skills_sh_paths(json) == ["skills", "tools"]
+    for bad in ["", "[]", "null", "{\"paths\": \"./a\"}", "{"] { assert parse_skills_sh_paths(bad).is_empty() }
+}
+
+test "a skills.sh.json that links outside the folder is not read" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo")?
+        std.sys.Fs.write("/outside.json", std.bytes.of_str("{\"paths\": [\"./secret\"]}"))?
+        assert skills_sh_search_dirs("/repo").is_empty()
+        std.sys.Fs.symlink("/outside.json", "/repo/skills.sh.json")?
+        assert skills_sh_search_dirs("/repo").is_empty()
+        std.sys.Fs.remove("/repo/skills.sh.json")?
+        std.sys.Fs.write("/repo/skills.sh.json", std.bytes.of_str("{\"paths\": [\"./skills\"]}"))?
+        assert skills_sh_search_dirs("/repo") == ["/repo/skills"]
+    }
+}
