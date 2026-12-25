@@ -1,4 +1,4 @@
-# Parity with upstream v1.12.2
+# Parity with upstream commit `cf40f6e` (v1.12.2 plus one commit)
 
 Cases are counted by `it(` and `test(` calls, so a table-driven case counts once.
 States: `pending`, `partial`, `ported`, `n/a`.

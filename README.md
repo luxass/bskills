@@ -4,7 +4,10 @@ The [`skills`](https://github.com/vercel-labs/skills) CLI, written in [Blood](ht
 It follows upstream commit `cf40f6e` (v1.12.2 plus the `git.minimumAge` and `git.verifiedOnly` settings): the same lock files, install paths, flags and exit codes. Message
 wording can differ.
 
-**Work in progress.** [PARITY.md](PARITY.md) lists every upstream test file and its state.
+Every upstream command works. Of upstream's 912 test cases, 878 are ported. The other 34 do not apply, mostly
+because they test the JavaScript API or npm packaging. [PARITY.md](PARITY.md) lists every file and the reasons.
+
+Not run yet: anything on macOS or Windows, and the live services skills.sh, vercel.com and Notion.
 
 Blood and its TLS are pre-alpha and unaudited. GitHub tokens pass through that TLS code.
 
