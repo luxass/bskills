@@ -26,8 +26,8 @@ pub fn print_help(console: bskills.ui.Console, command: str = "") needs { std.sy
 /// Prints the logo.
 pub fn print_logo(console: bskills.ui.Console) needs { std.sys.Stdio } {
     console.print_line()
-    let grays = console.palette.logo_grays()
-    for i in 0..LOGO.len() { console.print_line("${grays[i]}${LOGO[i]}${console.palette.reset()}") }
+    let reds = console.palette.logo_reds()
+    for i in 0..LOGO.len() { console.print_line("${reds[i]}${LOGO[i]}${console.palette.reset()}") }
 }
 
 /// Prints the logo and the list of commands.
