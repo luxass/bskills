@@ -261,3 +261,28 @@ test "a folder outside the temp folder is never cleaned up" {
         assert std.sys.Fs.exists("/home/me")? && std.sys.Fs.exists("/tmp-other")?
     }
 }
+
+test "resolves HEAD, branches, lightweight tags, and annotated tags via getRemoteHeadCommit" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.with_prefix("bskills-git-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let fixture = git_fixture(td.path(), path)?
+        let repo = create_repo(fixture, "repo", [("README.md", "# test\n")])?
+        let first = fixture_git(fixture, repo, ["rev-parse", "HEAD"])?
+        fixture_git(fixture, repo, ["tag", "v1.0.0"])?
+        fixture_git(fixture, repo, ["tag", "-a", "v1.0.0-ann", "-m", "annotated"])?
+        fixture_git(fixture, repo, ["checkout", "-q", "-b", "feature"])?
+        write_file("$repo/README.md", "# feature\n")?
+        commit_all(fixture, repo)?
+        let second = fixture_git(fixture, repo, ["rev-parse", "HEAD"])?
+        assert first != second
+        let url = "file://$repo"
+        assert remote_head_commit(url, .None) == .Some(second.clone())
+        for (git_ref, wanted) in [("main", first.clone()), ("feature", second.clone()), ("v1.0.0", first.clone()), ("v1.0.0-ann", first.clone())] {
+            assert remote_head_commit(url, .Some(git_ref.clone())) == .Some(wanted.clone())
+        }
+        assert remote_head_commit(url, .Some("nonexistent-ref")) is .None
+        for unsafe_url in ["ext::sh -c echo", "--upload-pack=evil"] { assert remote_head_commit(unsafe_url, .None) is .None }
+    }
+}

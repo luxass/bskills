@@ -1,0 +1,461 @@
+/// Cases of upstream's `tests/api.test.ts` that the command line can show. The JavaScript API itself has no port.
+namespace bskills.commands
+
+/// The path of the global lock in the home of [[add_env]].
+priv const GLOBAL_LOCK: str = "/home/u/.agents/.skill-lock.json"
+
+/// The files `paths` as they are now.
+priv fn texts_of(paths: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { [std.sys.Fs.read_text(path)? for path in paths] }
+
+test "copies into a missing agent directory when it is the only target (#2058)" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        make_skills(["alpha"])?
+        std.sys.Fs.make_dir_all("/home/u/.trae")?
+        write_file("/project/skills.config.yaml", "agents:\n  include: [trae]\n")?
+        let r = run_cli(["add", "/source", "--skill", "alpha", "-y", "--json"])?
+        assert r.status == 0
+        let row = row_of(r.out, "alpha")?
+        assert row.contains(r#""agents":["Trae"]"#) && row.contains(r#""mode":"copy""#)
+        assert has_file("/project/.trae/skills/alpha/SKILL.md")
+    }
+}
+
+test "reports agents config does not allow" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        make_skills(["alpha"])?
+        write_file("/project/skills.config.yaml", "agents:\n  exclude: [cursor]\n")?
+        let r = run_cli(["add", "/source", "--skill", "alpha", "-a", "claude-code", "cursor", "-y", "--json"])?
+        // The API installs into the other agents; the command refuses the whole request.
+        assert r.status == 1
+        assert r.err.contains("SKILLS_AGENT_NOT_ALLOWED")
+        assert compact(r.out)? == r#"[{"status":"failed","error":"Not allowed by config.agents: cursor"}]"#
+        for path in ["/project/.agents", "/project/.claude", "/project/skills-lock.json"] { assert !has_file(path) }
+    }
+}
+
+test "rejects unknown skills and agents before writing anything" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        make_skills(["alpha", "beta"])?
+        for (option, value, code) in [("--skill", "gamma", "SKILLS_NO_MATCHING_SKILLS"), ("--agent", "nope", "SKILLS_INVALID_AGENTS")] {
+            let r = run_cli(["add", "/source", option.clone(), value.clone(), "-y"])?
+            assert r.status == 1
+            assert "${r.out}${r.err}".contains(code)
+        }
+        assert !has_file("/project/.agents")
+    }
+}
+
+test "reports an invalid project lock instead of overwriting it" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        make_skills(["alpha"])?
+        write_file("/project/skills-lock.json", "{ not json")?
+        let r = run_cli(["add", "/source", "-a", "cursor", "-y"])?
+        assert r.status == 1
+        assert "${r.out}${r.err}".contains("SKILLS_INVALID_LOCAL_LOCK")
+        assert std.sys.Fs.read_text("/project/skills-lock.json")? == "{ not json"
+        assert !has_file("/project/.agents")
+    }
+}
+
+test "does not pick Eve alone for a global install in an Eve project" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        make_skills(["alpha"])?
+        std.sys.Fs.make_dir_all("/project/agent")?
+        write_file("/project/package.json", r#"{"dependencies":{"eve":"1"}}"#)?
+        let r = run_cli(["add", "/source", "--skill", "alpha", "-g", "-y", "--json"])?
+        assert r.status == 0
+        let row = row_of(r.out, "alpha")?
+        assert row.contains("\"Codex\"") && !row.contains("\"Eve\"")
+        assert has_file("/home/u/.agents/skills/alpha/SKILL.md")
+    }
+}
+
+test "installs a skill under a new name and lists where it came from" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        make_skills(["alpha"])?
+        let r = run_cli(["add", "/source", "--skill", "alpha", "--rename", "gamma", "-a", "claude-code", "-y", "--json"])?
+        assert r.status == 0
+        assert row_of(r.out, "gamma")?.contains(r#""status":"installed""#)
+        assert std.sys.Fs.read_text("/project/.claude/skills/gamma/SKILL.md")?.contains("name: gamma\n")
+        assert project_text("gamma", "skillName")? == "alpha"
+        assert row_of(run_cli(["list", "--json"])?.out, "gamma")?.contains(r#""renamedFrom":"alpha","status":"tracked""#)
+    }
+}
+
+test "rejects a bad rename before writing anything" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        make_skills(["alpha", "beta"])?
+        let cases: Vec<(Vec<str>, str)> = [
+            (["--skill", "alpha", "--rename", "../gamma"], "SKILLS_INVALID_OPTION_VALUE"),
+            (["--skill", "nope", "--rename", "gamma"], "SKILLS_NO_MATCHING_SKILLS"),
+            (["--rename", "gamma"], "SKILLS_RENAME_MULTIPLE_SKILLS"),
+        ]
+        for (args, code) in cases {
+            let line: Vec<str> = ["add", "/source", "-a", "claude-code", "-y"]
+            for arg in args { line.push(arg.clone()) }
+            let r = run_cli(line)?
+            assert r.status == 1
+            assert "${r.out}${r.err}".contains(code)
+        }
+        for path in ["/project/skills-lock.json", "/project/.claude"] { assert !has_file(path) }
+    }
+}
+
+test "lists an explicitly installed internal skill" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        make_skills([])?
+        write_file("/source/skills/alpha/SKILL.md", "---\nname: alpha\ndescription: Internal skill\nmetadata:\n  internal: true\n---\n")?
+        assert run_cli(["add", "/source", "--skill", "alpha", "--include-internal", "-a", "claude-code", "--copy", "-y"])?.status == 0
+        let r = run_cli(["list", "--json"])?
+        assert r.status == 0
+        assert row_of(r.out, "alpha")?.contains(r#""status":"tracked""#)
+    }
+}
+
+test "keeps the project %s skill when removing globally with targets %j" {
+    for project_agent in ["universal", "eve"] {
+        for only_claude in [false, true] {
+            provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+                make_skills(["alpha"])?
+                assert run_cli(["add", "/source", "-a", project_agent.clone(), "--copy", "-y"])?.status == 0
+                let eve = ["/project/agent/subagents/helper/skills", "/home/u/agent/skills"]
+                for dir in eve { add_test_skill(dir, "alpha")? }
+                let kept: Vec<str> = [
+                    if project_agent == "eve" { "/project/agent/skills/alpha/SKILL.md" } else { "/project/.agents/skills/alpha/SKILL.md" },
+                    "/project/skills-lock.json", "${eve[0]}/alpha/SKILL.md", "${eve[1]}/alpha/SKILL.md",
+                ]
+                let before = texts_of(kept)?
+                assert run_cli(["add", "/source", "-a", "universal", "claude-code", "-g", "--copy", "-y"])?.status == 0
+                let args: Vec<str> = ["remove", "alpha", "-g", "-y"]
+                if only_claude { for arg in ["-a", "claude-code"] { args.push(arg.clone()) } }
+                assert run_cli(args)?.status == 0
+                for dir in ["/home/u/.agents/skills/alpha", "/home/u/.claude/skills/alpha"] { assert !has_file(dir) }
+                assert texts_of(kept)? == before
+                assert !std.sys.Fs.read_text(GLOBAL_LOCK)?.contains("alpha")
+            }
+        }
+    }
+}
+
+test "rejects global removal for project-only agent %s without changing either scope" {
+    for agent in ["eve", "promptscript"] {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+            make_skills(["alpha"])?
+            assert run_cli(["add", "/source", "-a", agent.clone(), "--copy", "-y"])?.status == 0
+            assert run_cli(["add", "/source", "-a", "universal", "-g", "--copy", "-y"])?.status == 0
+            let kept: Vec<str> = [
+                if agent == "eve" { "/project/agent/skills/alpha/SKILL.md" } else { "/project/.agents/skills/alpha/SKILL.md" },
+                "/home/u/.agents/skills/alpha/SKILL.md", "/project/skills-lock.json", GLOBAL_LOCK,
+            ]
+            let before = texts_of(kept)?
+            let r = run_cli(["remove", "alpha", "-g", "-a", agent.clone(), "-y"])?
+            assert r.status == 1
+            assert r.err.contains("SKILLS_NO_TARGET_AGENTS")
+            assert texts_of(kept)? == before
+        }
+    }
+}
+
+test "reports the installed target when an agent shares the canonical skills directory" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-library-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        for name in ["alpha", "beta"] { add_test_skill("$root/source/skills", name)? }
+        std.sys.Fs.make_dir_all("$project/.agents/skills")?
+        std.sys.Fs.make_dir_all("$project/.claude")?
+        std.sys.Fs.symlink("$project/.agents/skills", "$project/.claude/skills")?
+        let r = run_cli(["add", "$root/source", "--skill", "alpha", "-a", "claude-code", "--symlink", "-y", "--json"], project)?
+        assert r.status == 0
+        let row = row_of(r.out, "alpha")?
+        assert row.contains("\"path\":\"$project/.agents/skills/alpha\"") && row.contains(r#""mode":"symlink""#)
+        let listed = row_of(run_cli(["list", "-a", "claude-code", "--json"], project)?.out, "alpha")?
+        assert listed.contains("\"path\":\"$project/.claude/skills/alpha\"") && listed.contains(r#""agentIds":["claude-code"]"#)
+    }
+}
+
+test "keeps project and global lock state and Git provenance separate" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-library-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        for name in ["alpha", "beta"] { add_test_skill("$root/source/skills", name)? }
+        make_repo(root, "pack.git", [("skills/beta/SKILL.md", skill_text("beta"))])?
+        assert run_cli(["add", "https://git.example.com/pack.git", "--skill", "beta", "-a", "claude-code", "--copy", "-y"], project)?.status == 0
+        assert run_cli(["add", "$root/source", "--skill", "*", "-a", "claude-code", "-g", "--copy", "-y"], project)?.status == 0
+        std.sys.Fs.remove_tree("$root/.claude/skills/alpha")?
+        add_test_skill("$project/.claude/skills", "alpha")?
+        let here = run_cli(["list", "--json"], project)?.out
+        let global = run_cli(["list", "-g", "--json"], project)?.out
+        for (rows, name, status) in [(here.clone(), "alpha", "untracked"), (here.clone(), "beta", "tracked"), (global.clone(), "alpha", "missing"), (global.clone(), "beta", "tracked")] {
+            assert row_of(rows, name)?.contains("\"status\":\"$status\"")
+        }
+        assert row_of(here, "beta")?.contains(r#""sourceType":"git""#)
+        assert row_of(global, "beta")?.contains(r#""sourceType":"local""#)
+        let entry = bskills.lock.read_local_lock(project)?.raw_entry("beta") ?? fail std.NotFound {}
+        assert (bskills.lock.text_member(entry, "commit") ?? "").len == 40
+    }
+}
+
+test "reports the shared skill placement requested for %s" {
+    for (agent, shown) in [("universal", "Universal"), ("promptscript", "PromptScript")] {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+            make_skills(["alpha"])?
+            let row = row_of(run_cli(["add", "/source", "-a", agent.clone(), "--copy", "-y", "--json"])?.out, "alpha")?
+            assert row.contains("\"agents\":[\"${shown}\"],\"mode\":\"copy\"")
+            let listed = row_of(run_cli(["list", "-a", agent.clone(), "--json"])?.out, "alpha")?
+            for text in [row, listed] { assert text.contains(r#""path":"/project/.agents/skills/alpha""#) }
+        }
+    }
+}
+
+test "keeps the agent attribution when multiple agents read one copy" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        make_skills(["alpha"])?
+        std.sys.Fs.make_dir_all("/project/.trae")?
+        assert run_cli(["add", "/source", "-a", "trae", "--copy", "-y"])?.status == 0
+        assert row_of(run_cli(["list", "--json"])?.out, "alpha")?.contains(r#""agentIds":["trae"]"#)
+        for dir in ["/home/u/.trae", "/home/u/.trae-cn"] { std.sys.Fs.make_dir_all(dir)? }
+        assert row_of(run_cli(["list", "-a", "trae", "trae-cn", "--json"])?.out, "alpha")?.contains(r#""agentIds":["trae","trae-cn"]"#)
+    }
+}
+
+test "reports both targets when the shared skills directory links to a physical agent copy" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-library-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        for name in ["alpha", "beta"] { add_test_skill("$root/source/skills", name)? }
+        for dir in ["$project/.claude/skills", "$project/.agents", "$root/.codex"] { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.Fs.symlink("$project/.claude/skills", "$project/.agents/skills")?
+        let r = run_cli(["add", "$root/source", "--skill", "alpha", "-a", "claude-code", "--copy", "-y", "--json"], project)?
+        assert row_of(r.out, "alpha")?.contains(r#""mode":"copy""#)
+        let listings: Vec<Vec<str>> = [["list", "--json"], ["list", "--json", "-a", "codex", "claude-code"]]
+        for args in listings {
+            let row = row_of(run_cli(args, project)?.out, "alpha")?
+            assert row.contains(r#""agentIds":["codex","claude-code"]"#)
+            assert row.contains("\"path\":\"$project/.agents/skills/alpha\"")
+        }
+    }
+}
+
+test "lists installed skills with their lock source, then removes them" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        make_skills(["alpha", "beta"])?
+        assert run_cli(["add", "/source", "--skill", "*", "-a", "claude-code", "-y"])?.status == 0
+        let listed = run_cli(["list", "--json"])?.out
+        for name in ["alpha", "beta"] { assert row_of(listed, name)?.contains(r#""source":"/source""#) }
+        assert run_cli(["remove", "alpha", "nope", "-y"])?.status == 0
+        for dir in ["/project/.agents/skills/alpha", "/project/.claude/skills/alpha"] { assert !has_file(dir) }
+        assert locked_names()? == ["beta"]
+        assert run_cli(["remove", "--all"])?.status == 0
+        assert compact(run_cli(["list", "--json"])?.out)? == "[]"
+    }
+}
+
+test "removes only lock-tracked skills for --all and warns about untracked dirs (#604)" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        make_skills(["alpha"])?
+        assert run_cli(["add", "/source", "-a", "claude-code", "-y"])?.status == 0
+        add_test_skill("/project/.agents/skills", "mine")?
+        let r = run_cli(["remove", "--all"])?
+        assert r.status == 0
+        assert r.out.contains("SKILLS_REMOVE_UNTRACKED_SKIPPED")
+        assert has_file("/project/.agents/skills/mine/SKILL.md")
+        assert !has_file("/project/.claude/skills/alpha")
+    }
+}
+
+test "keeps a user's plain agent directory that is not an installed copy (#1771)" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        make_skills(["alpha"])?
+        std.sys.Fs.make_dir_all("/home/u/.astrbot")?
+        assert run_cli(["add", "/source", "-a", "claude-code", "-y"])?.status == 0
+        write_file("/project/data/skills/alpha/SKILL.md", "---\nname: alpha\ndescription: mine\n---\n")?
+        let r = run_cli(["remove", "alpha", "-y"])?
+        assert r.status == 0
+        assert r.err.contains("SKILLS_REMOVE_UNMANAGED_DIR_KEPT")
+        assert has_file("/project/data/skills/alpha/SKILL.md")
+        assert !has_file("/project/.claude/skills/alpha")
+    }
+}
+
+test "the first definition of a name wins, also with `duplicates: error`, which only the API reads" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        make_skills(["alpha"])?
+        write_file("/source/.claude/skills/alpha/SKILL.md", "---\nname: alpha\ndescription: Second\n---\n")?
+        write_file("/project/skills.config.yaml", "duplicates: error\n")?
+        assert run_cli(["add", "/source", "--skill", "alpha", "-a", "cursor", "-y"])?.status == 0
+        assert std.sys.Fs.read_text("/project/.agents/skills/alpha/SKILL.md")?.contains("description: Test")
+    }
+}
+
+test "keeps a skill whose folder the other scope also locks when cwd is home" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        make_skills(["Code Review", "beta"])?
+        assert run_cli(["add", "/source", "--skill", "Code Review", "-a", "universal", "-y", "-p"], "/home/u")?.status == 0
+        assert run_cli(["add", "/source", "--skill", "beta", "--rename", "code-review", "-g", "-a", "universal", "-y"], "/home/u")?.status == 0
+        let removals: Vec<(Vec<str>, str)> = [(["remove", "Code Review", "-y", "-p"], "/home/u"), (["remove", "code-review", "-g", "-y"], "/project")]
+        for (args, cwd) in removals {
+            let r = run_cli(args, cwd)?
+            assert r.status == 1
+            assert r.err.contains("SKILLS_INSTALL_NAME_COLLISION")
+        }
+        assert has_file("/home/u/.agents/skills/code-review/SKILL.md")
+    }
+}
+
+test "follows links inside a skill, also with `symlinks: reject`, which only the API reads" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-library-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        for name in ["alpha", "beta"] { add_test_skill("$root/source/skills", name)? }
+        write_file("$root/source/skills/alpha/notes.md", "notes")?
+        std.sys.Fs.symlink("notes.md", "$root/source/skills/alpha/link.md")?
+        write_file("$project/skills.config.yaml", "symlinks: reject\n")?
+        assert run_cli(["add", "$root/source", "--skill", "alpha", "-a", "cursor", "-y"], project)?.status == 0
+        assert std.sys.Fs.read_text("$project/.agents/skills/alpha/link.md")? == "notes"
+    }
+}
+
+test "enforces Git verification on direct sources" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-library-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        for name in ["alpha", "beta"] { add_test_skill("$root/source/skills", name)? }
+        make_repo(root, "pack.git", [("skills/alpha/SKILL.md", skill_text("alpha"))])?
+        write_file("$root/.config/skills/config.yaml", "git:\n  minimumAge: 60\n")?
+        let r = run_cli(["add", "https://git.example.com/pack.git", "-a", "universal", "-y"], project)?
+        assert r.status == 1
+        assert "${r.out}${r.err}".contains("SKILLS_VERIFICATION_UNSUPPORTED")
+        for path in ["$project/.agents", "$project/skills-lock.json"] { assert !has_file(path) }
+        assert std.sys.Fs.list("$root/tmp")?.is_empty()
+    }
+}
+
+test "classifies fetch failures and keeps the original error" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-library-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        for name in ["alpha", "beta"] { add_test_skill("$root/source/skills", name)? }
+        make_repo(root, "pack.git", [("skills/alpha/SKILL.md", skill_text("alpha"))])?
+        for source in ["https://git.example.com/pack.git#no-such-branch", "file://$root/missing-repo"] {
+            let r = run_cli(["add", source.clone(), "-a", "universal", "-y"], project)?
+            assert r.status == 1
+            assert "${r.out}${r.err}".contains("SKILLS_GIT_CLONE_FAILED")
+        }
+        assert std.sys.Fs.list("$root/tmp")?.is_empty()
+    }
+}
+
+test "updates .gitignore when gitignore is set to always" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        make_skills(["alpha", "beta"])?
+        assert run_cli(["add", "/source", "--skill", "alpha", "-a", "universal", "-y"])?.status == 0
+        assert !has_file("/project/.gitignore")
+        assert run_cli(["add", "/source", "--skill", "alpha", "-a", "claude-code", "universal", "-y", "--gitignore"])?.status == 0
+        assert std.sys.Fs.read_text("/project/.gitignore")? == "# skills:start\n/.agents/skills/alpha\n/.claude/skills/alpha\n# skills:end\n"
+        write_file("/project/skills.config.yaml", "gitignore: always\n")?
+        assert run_cli(["add", "/source", "--skill", "beta", "-a", "universal", "-y"])?.status == 0
+        assert std.sys.Fs.read_text("/project/.gitignore")? == "# skills:start\n/.agents/skills/alpha\n/.agents/skills/beta\n/.claude/skills/alpha\n# skills:end\n"
+    }
+}
+
+test "filters skills with exclude, unioning config.exclude and --exclude" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        make_skills(["alpha", "beta", "legacy-one"])?
+        write_file("/source/skills/internal-secret/SKILL.md", "---\nname: internal-secret\ndescription: Hidden\nmetadata:\n  internal: true\n---\n")?
+        write_file("/project/skills.config.yaml", "exclude:\n  - legacy-*\n")?
+        assert run_cli(["add", "/source", "-a", "universal", "--include-internal", "--exclude", "beta,internal-*", "-y"])?.status == 0
+        assert locked_names()? == ["alpha"]
+        for name in ["beta", "legacy-one", "internal-secret"] { assert !has_file("/project/.agents/skills/${name}") }
+
+        let absent = run_cli(["add", "/source", "--skill", "alpha", "does-not-exist", "--exclude", "alpha", "-a", "universal", "-y"])?
+        assert absent.status == 1
+        assert "${absent.out}${absent.err}".contains("SKILLS_NO_MATCHING_SKILLS")
+        let blank = run_cli(["add", "/source", "--exclude", "   ", "-a", "universal", "-y"])?
+        assert blank.status == 1
+        assert blank.err.contains("SKILLS_INVALID_OPTION_VALUE")
+    }
+}
+
+test "configures wellKnown.maxIndexSize without reading an env var" {
+    let text = skill_text("remote-skill")
+    let index = v2_index_of([v2_entry("remote-skill", "/skills/remote-skill/SKILL.md", text_digest(text))], "x".repeat(1024 * 1024))
+    let site: Vec<(str, str)> = [("https://example.com/.well-known/agent-skills/index.json", index), ("https://example.com/skills/remote-skill/SKILL.md", text)]
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([("SKILLS_MAX_INDEX_SIZE", "8MiB")])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(site)?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        for dir in ["/project", "/tmp"] { std.sys.Fs.make_dir_all(dir)? }
+        let args: Vec<str> = ["add", "https://example.com", "-a", "universal", "-y"]
+        for config in ["", "wellKnown:\n  maxIndexSize: 512KiB\n"] {
+            write_file("/project/skills.config.yaml", config)?
+            let r = run_cli(args)?
+            assert r.status == 1
+            assert "${r.out}${r.err}".contains("SKILLS_WELLKNOWN_INDEX_TOO_LARGE")
+        }
+        write_file("/project/skills.config.yaml", "wellKnown:\n  maxIndexSize: 2MiB\n")?
+        assert run_cli(args)?.status == 0
+        assert has_file("/project/.agents/skills/remote-skill/SKILL.md")
+    }
+}
+
+test "telemetry is sent unless turned off per call or in config" {
+    let modes: Vec<(Vec<str>, str)> = [([], ""), (["--no-telemetry"], ""), ([], "telemetry: false\n")]
+    for at in 0..modes.len() {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(add_env(telemetry_on())?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone(two_skills()), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(audited("{}")?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+            for dir in ["/project", "/tmp"] { std.sys.Fs.make_dir_all(dir)? }
+            write_file("/home/u/.config/skills/config.yaml", modes[at].1)?
+            let args: Vec<str> = ["add", "owner/repo", "--skill", "alpha", "-a", "cursor", "-y"]
+            for flag in modes[at].0 { args.push(flag.clone()) }
+            assert run_cli(args)?.status == 0
+            assert has_file(ALPHA)
+            assert urls_from(TELEMETRY).len() == (if at == 0 { 1 } else { 0 })
+        }
+    }
+}
+
+test "follows git.submodules of the global config" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-library-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        allow_submodules(root)
+        // A second host, which the default policy `same-host` leaves out.
+        for (name, value) in [("GIT_CONFIG_COUNT", "2"), ("GIT_CONFIG_KEY_1", "url.$root/repos/.insteadOf"), ("GIT_CONFIG_VALUE_1", "https://other.example.com/")] { std.sys.Env.Test.set(name, value) }
+        make_acme_repo(root, "lib", [("helper.sh", "echo helper\n")])?
+        make_acme_repo(root, "repo", [("skills/alpha/SKILL.md", skill_text("alpha"))])?
+        test_git("$root/repos/acme/repo.git", ["submodule", "add", "-q", "https://other.example.com/acme/lib.git", "skills/alpha/lib"])?
+        commit_all(root, "repo")?
+        let config = "$root/.config/skills/config.yaml"
+        write_file(config, "git:\n  submodules: invalid\n")?
+        let invalid = add_repo(root, "repo", [])?
+        assert "${invalid.out}${invalid.err}".contains("git.submodules")
+        for (policy, is_fetched) in [("same-host", false), ("all", true)] {
+            write_file(config, "git:\n  submodules: ${policy}\n")?
+            assert add_repo(root, "repo", [])?.status == 0
+            assert has_file("$root/project/.agents/skills/alpha/lib/helper.sh") == is_fetched
+        }
+    }
+}

@@ -316,3 +316,50 @@ test "closes the prompt before a late answer and starts no more requests" {
         }
     }
 }
+
+test "keeps search flags and gitignore safety through find" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-find-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        write_file("$root/demo/SKILL.md", skill_text("demo"))?
+        write_file("$project/skills.config.yaml", "exclude: [demo]\n")?
+        std.sys.Env.Test.set("NO_COLOR", "1")
+        for dir in ["$root/.claude", "$project/.claude"] { std.sys.Fs.make_dir_all(dir)? }
+        write_file("$root/.agents/.skill-lock.json", "{\"version\":3,\"skills\":{},\"dismissed\":{\"findSkillsPrompt\":true}}")?
+        let answer = "{\"skills\":[{\"id\":\"owner/repo/demo\",\"name\":\"demo\",\"source\":\"$root/demo\",\"installs\":1}]}"
+        let site = http.ClientStubConfig.empty().with_route(text_route("https://skills.sh/api/search?q=de", 200, answer))
+        // After the search, Enter takes the default of every prompt of `add`.
+        let keys: Vec<(str, str)> = [("Start typing", "de"), ("❯", "\r"), ("Installing demo from", "\r")]
+        for _ in 0..8 { keys.push(("Installing demo from", "\r")) }
+        provide { http.Client.Stub(site), PromptUser(keys) } {
+            let excluded = run_cli(["find"], project)?
+            assert excluded.status == 0
+            assert excluded.out.contains("Installing demo from")
+            assert excluded.out.contains("All requested skills were excluded")
+        }
+        for made in [".agents/skills/demo", ".claude/skills/demo", "skills-lock.json"] { assert !has_file("$project/$made") }
+
+        provide { http.Client.Stub(http.ClientStubConfig.empty().with_route(text_route("https://skills.sh/api/search?q=de", 200, answer))), PromptUser(keys) } {
+            assert run_cli(["find", "--no-config"], project)?.status == 0
+        }
+        assert std.sys.Fs.read_text("$project/.agents/skills/demo/SKILL.md")? == skill_text("demo")
+        assert locked_names(project)? == ["demo"]
+
+        // `gitignore: always` must not write through a symlinked .gitignore.
+        let external = "$root/external-gitconfig"
+        write_file(external, "[user]\n\tname = keep\n")?
+        write_file("$project/skills.config.yaml", "gitignore: always\n")?
+        std.sys.Fs.symlink(external, "$project/.gitignore")?
+        provide { http.Client.Stub(http.ClientStubConfig.empty().with_route(text_route("https://skills.sh/api/search?q=de", 200, answer))), PromptUser(keys) } {
+            let linked = run_cli(["find"], project)?
+            assert linked.status == 0
+            assert linked.out.contains("Skipped updating")
+        }
+        assert std.sys.Fs.read_text(external)? == "[user]\n\tname = keep\n"
+        assert std.sys.Fs.lstat("$project/.gitignore")?.kind is .Symlink
+    }
+}
