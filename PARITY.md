@@ -46,7 +46,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `src/utils/test-utils.test.ts` | 7 | 0 | n/a | tests upstream's vitest helpers |
 | `tests/agent-profile-paths.test.ts` | 2 | 0 | partial | install and list parts are tested in `installer_tests.blood`; removal and the API are not ported |
 | `tests/antigravity-global-install.test.ts` | 14 | 14 | ported |  |
-| `tests/api.test.ts` | 34 | 31 | ported | the behavior that the CLI shares is in `src/commands/library_behavior_tests.blood`, and for clone errors, colliding names and the rate limit in `git_tests`, `add_option_tests`, `add_snapshot_tests` and `add_tests`; n/a without the JavaScript API: `isDiagnostic`, cancellation in `install:start`, and `dispose` during an install. `duplicates: error` and `symlinks: reject` work only in that API, so the tests check that the CLI ignores them |
+| `tests/api.test.ts` | 34 | 29 | ported | the behavior that the CLI shares is in `src/commands/library_behavior_tests.blood`, for clone errors in `src/sources/git_tests.blood`, and for colliding names in `src/commands/add/add_option_tests.blood`. Five cases are n/a without the JavaScript API: `isDiagnostic`, cancellation in `install:start`, `dispose` during an install, a renamed duplicate with `duplicates: error`, and silence on a GitHub rate limit (the CLI warns, tested in `add_snapshot_tests`). The symlink case is ported too, but not counted, since it is a `unixOnly(` call. The CLI ignores `duplicates: error` and `symlinks: reject`, as upstream's CLI does |
 | `tests/blob-fallback-output.test.ts` | 5 | 5 | ported |  |
 | `tests/blob-fallback-reason.test.ts` | 1 | 1 | ported |  |
 | `tests/blob-fetch-tree-auth.test.ts` | 16 | 16 | ported | the two private-repository 404 cases have the same title and share one test |
