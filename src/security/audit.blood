@@ -328,7 +328,8 @@ priv fn audit_flagged(skill: str, findings: [AuditFinding], url: str) -> bskills
     }
 }
 
-priv fn audit_skipped(source: str) -> bskills.core.Diag {
+/// The audits of `source` are left out, because it may be private.
+pub fn audit_skipped(source: str) -> bskills.core.Diag {
     bskills.core.Diag {
         code: "SKILLS_AUDIT_SKIPPED",
         why: "Skipped security assessments for $source: GitHub did not confirm it is public, often because of a rate limit",

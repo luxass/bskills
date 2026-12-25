@@ -135,7 +135,7 @@ priv fn find_frame(prompt: FindPrompt, palette: bskills.ui.Palette) -> Vec<str> 
     } else if prompt.results.len() == 0 {
         lines.push("${dim}${if prompt.loading { "Searching…" } else { "No skills found" }}${reset}")
     } else {
-        for line in result_lines(prompt, palette) { lines.push(line.clone()) }
+        for line in find_result_lines(prompt, palette) { lines.push(line.clone()) }
     }
     lines.push("")
     lines.push("${dim}↑↓ navigate · enter select · esc cancel${reset}")
@@ -143,7 +143,7 @@ priv fn find_frame(prompt: FindPrompt, palette: bskills.ui.Palette) -> Vec<str> 
 }
 
 /// The results around the cursor, and how many are hidden on each side.
-priv fn result_lines(prompt: FindPrompt, palette: bskills.ui.Palette) -> Vec<str> {
+priv fn find_result_lines(prompt: FindPrompt, palette: bskills.ui.Palette) -> Vec<str> {
     let reset = palette.reset()
     let start: u64 = if prompt.cursor >= MAX_RESULT_ROWS { prompt.cursor + 1 - MAX_RESULT_ROWS } else { 0 }
     let end = std.num.min(start + MAX_RESULT_ROWS, prompt.results.len())

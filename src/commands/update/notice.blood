@@ -1,0 +1,140 @@
+/// Tells after an install that other skills have updates. Mirrors upstream's
+/// `src/commands/update/notice.ts`.
+namespace bskills.commands
+
+/// How long the check may take in all.
+priv const CHECK_BUDGET_MS: u64 = 1500
+
+/// With fewer requests left, the check stops, so that later commands can still ask GitHub.
+priv const MIN_REQUESTS_LEFT: u64 = 10
+
+/// What a locked skill was installed from.
+priv enum LockedPin {
+    /// The Git hash of its folder.
+    FolderHash { hash: str },
+    Commit { sha: str },
+}
+
+priv struct LockedGitHubSkill {
+    priv repo: str,
+    priv git_ref: str,
+    priv skill_path: str,
+    priv pin: LockedPin,
+}
+
+/// A repository at a branch or commit.
+@derive(Eq)
+priv struct TreePlace {
+    priv repo: str,
+    priv git_ref: str,
+}
+
+priv fn is_tree_sha(text: str) -> bool { text.len == 40 && bskills.sources.is_commit_sha(text) }
+
+/// Only a person at a terminal gets the notice, no script, agent or build server.
+priv fn should_check_for_updates() -> bool needs { std.sys.Env, std.sys.Stdio } {
+    std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) && !bskills.utils.is_ci()
+}
+
+/// The locked GitHub skills with enough in the lock to compare them.
+priv fn read_locked_github_skills(global: bool, cwd: str, exclude: Vec<str>) -> Vec<LockedGitHubSkill>
+    needs { std.sys.Fs, std.sys.Env } fails { bskills.core.Diag, std.sys.IoError } {
+    let lock = if global { bskills.lock.read_global_lock()? } else { bskills.lock.read_local_lock(cwd)? }
+    let skills: Vec<LockedGitHubSkill> = []
+    for name in lock.skill_names() {
+        let .Some(raw) = lock.raw_entry(name) else { continue }
+        if exclude.contains(name) || bskills.lock.text_member(raw, "sourceType") != .Some("github") { continue }
+        let skill_path = bskills.lock.text_member(raw, "skillPath") ?? ""
+        let hash = bskills.lock.text_member(raw, "skillFolderHash") ?? ""
+        let commit = bskills.lock.text_member(raw, "commit") ?? ""
+        let pin: LockedPin = if global && is_tree_sha(hash) { .FolderHash { hash } } else if !global && commit != "" { .Commit { sha: commit } } else { continue }
+        if skill_path == "" { continue }
+        skills.push(LockedGitHubSkill {
+            repo: bskills.lock.text_member(raw, "source") ?? "", git_ref: bskills.lock.text_member(raw, "ref") ?? "HEAD", skill_path, pin,
+        })
+    }
+    skills
+}
+
+/// The trees at `places`, asked for without a login, or `.None` when GitHub did not answer all.
+priv fn fetch_trees(places: Vec<TreePlace>, deadline_ns: u64) -> Option<Vec<Option<bskills.sources.RepoTree>>>
+    needs { std.sys.Env, std.sys.Clock, http.Client, std.tasks.Tasks } {
+    let host = bskills.sources.github_host()
+    // 1 when few requests are left, which stops the next one. 2 when an answer is missing.
+    let trouble = std.sync.Atomic.new(0u64)
+    let trees: Vec<Option<bskills.sources.RepoTree>> = bskills.utils.map_concurrent(places, bskills.utils.http_concurrency(), { place: TreePlace =>
+        let now = std.sys.Clock.now()
+        if trouble.load(.SeqCst) > 0 || now >= deadline_ns {
+            trouble.store(2, .SeqCst)
+            return .None
+        }
+        let answer = bskills.sources.fetch_anonymous_tree(place.repo, place.git_ref, host, (deadline_ns - now) / 1_000_000 + 1)
+        if answer.is_incomplete { trouble.store(2, .SeqCst) } else if (answer.remaining_requests ?? MIN_REQUESTS_LEFT) < MIN_REQUESTS_LEFT && trouble.load(.SeqCst) == 0 { trouble.store(1, .SeqCst) }
+        answer.tree
+    })
+    if trouble.load(.SeqCst) > 1 || std.sys.Clock.now() >= deadline_ns { .None } else { .Some(trees) }
+}
+
+/// The hash that the folder of `skill_path` has at `place`.
+priv fn folder_hash_at(places: Vec<TreePlace>, trees: Vec<Option<bskills.sources.RepoTree>>, place: TreePlace, skill_path: str) -> Option<str> {
+    let at = places.find_index({ known => known == place }) ?? return .None
+    let .Some(tree) = trees[at] else { return .None }
+    bskills.sources.skill_folder_hash_from_tree(tree, skill_path)
+}
+
+priv fn add_place(mut places: Vec<TreePlace>, place: TreePlace) {
+    if !places.contains(place) { places.push(place.clone()) }
+}
+
+/// How many locked GitHub skills of one scope are not what GitHub has now. `.None` when GitHub did
+/// not say for all of them, rather than a count that is too low.
+priv fn count_outdated_skills(global: bool, cwd: str, exclude: Vec<str>) -> Option<u64>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, http.Client, std.tasks.Tasks } fails { bskills.core.Diag, std.sys.IoError } {
+    let skills = read_locked_github_skills(global, cwd, exclude)?
+    if skills.len() == 0 { return .Some(0) }
+    let deadline_ns = std.sys.Clock.now() + CHECK_BUDGET_MS * 1_000_000
+
+    let tips: Vec<TreePlace> = []
+    for skill in skills { add_place(mut tips, TreePlace { repo: skill.repo.clone(), git_ref: skill.git_ref.clone() }) }
+    let .Some(tip_trees) = fetch_trees(tips, deadline_ns) else { return .None }
+
+    let outdated: u64 = 0
+    let pinned: Vec<TreePlace> = []
+    // The skills to compare at their commit: place, path and the hash that GitHub has now.
+    let compare: Vec<(TreePlace, str, str)> = []
+    for skill in skills {
+        let tip = TreePlace { repo: skill.repo.clone(), git_ref: skill.git_ref.clone() }
+        let .Some(latest) = folder_hash_at(tips, tip_trees, tip, skill.skill_path) else { continue }
+        match skill.pin {
+            .FolderHash { hash } => { if latest != hash { outdated += 1 } },
+            .Commit { sha } => {
+                let place = TreePlace { repo: skill.repo.clone(), git_ref: sha.clone() }
+                add_place(mut pinned, place)
+                compare.push((place, skill.skill_path.clone(), latest))
+            },
+        }
+    }
+    if pinned.len() == 0 { return .Some(outdated) }
+    let .Some(pinned_trees) = fetch_trees(pinned, deadline_ns) else { return .None }
+    for (place, skill_path, latest) in compare {
+        if folder_hash_at(pinned, pinned_trees, place, skill_path) is .Some(installed) { if installed != latest { outdated += 1 } }
+    }
+    .Some(outdated)
+}
+
+/// The line that tells about updates of other skills, or `.None` when there is nothing to tell.
+/// `exclude` names the skills that the running install writes.
+pub fn update_notice(global: bool, cwd: str, exclude: Vec<str>) -> Option<str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, http.Client, std.tasks.Tasks } {
+    if !should_check_for_updates() { return .None }
+    // The notice is extra, so a lock file that cannot be read is no failure here.
+    let count: u64 = try { count_outdated_skills(global, cwd, exclude)? ?? 0 } catch {
+        bskills.core.Diag { .. } => 0,
+        std.sys.IoError { .. } => 0,
+    }
+    if count == 0 { return .None }
+    let scope = if global { "global" } else { "project" }
+    let verb = if count == 1 { "skill has" } else { "skills have" }
+    let flag = if global { "-g" } else { "-p" }
+    .Some("${count} ${scope} ${verb} new updates. Run `npx skills update ${flag}` to update them.")
+}

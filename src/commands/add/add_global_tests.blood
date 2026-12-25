@@ -1,0 +1,234 @@
+/// Global installs of `add`, and installs into Eve projects.
+namespace bskills.commands
+
+priv const ANTIGRAVITY: str = "/home/u/.gemini/config/skills/probe-skill"
+priv const SHARED: str = "/home/u/.agents/skills/probe-skill"
+
+/// Runs `add` with `args` for the skill `probe-skill`, where the home folder has the folders `homes`.
+priv fn add_probe(args: Vec<str>, homes: Vec<str> = []) -> CliRun needs { CommandServices, std.sys.Stdio.CaptureControl } fails { std.sys.IoError, std.Malformed } {
+    add_test_skill("/source", "probe-skill")?
+    std.sys.Fs.make_dir_all("/project")?
+    std.sys.Fs.make_dir_all("/home/u")?
+    for dir in homes { std.sys.Fs.make_dir_all("/home/u/${dir}")? }
+    let all: Vec<str> = ["add", "/source"]
+    for arg in args { all.push(arg.clone()) }
+    run_cli(all)?
+}
+
+test "copies into ~/.gemini/config/skills when Antigravity is installed alone" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        assert add_probe(["-g", "-y", "-a", "antigravity"])?.status == 0
+        assert std.sys.Fs.exists("${ANTIGRAVITY}/SKILL.md")?
+        assert (try std.sys.Fs.read_link(ANTIGRAVITY)) is .Err(_)
+    }
+}
+
+test "installs Antigravity CLI into ~/.agents/skills globally" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        assert add_probe(["-g", "-y", "-a", "antigravity-cli"])?.status == 0
+        assert has_file("${SHARED}/SKILL.md")
+        assert !std.sys.Fs.exists(ANTIGRAVITY)?
+    }
+}
+
+test "links ~/.gemini/config/skills to the canonical copy beside other agents" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        assert add_probe(["-g", "-y", "-a", "antigravity", "codex", "claude-code"])?.status == 0
+        assert has_file("${SHARED}/SKILL.md")
+        assert links_to(ANTIGRAVITY, SHARED)
+    }
+}
+
+test "links ~/.gemini/config/skills when the only other agents read ~/.agents/skills" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        assert add_probe(["-g", "-y", "-a", "antigravity", "codex"])?.status == 0
+        assert has_file("${SHARED}/SKILL.md")
+        assert links_to(ANTIGRAVITY, SHARED)
+    }
+}
+
+test "does not install for Antigravity when it was neither requested nor detected" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let _ = add_probe(["-g", "-y"], [".claude"])?
+        assert has_file("${SHARED}/SKILL.md")
+        assert has_file("/home/u/.claude/skills/probe-skill/SKILL.md")
+        assert !std.sys.Fs.exists("/home/u/.gemini/config/skills")?
+    }
+}
+
+/// Whether a global install without named agents reaches Antigravity, with `extra` beside `.claude`.
+priv fn reaches_antigravity(extra: str) -> bool needs { CommandServices, std.sys.Stdio.CaptureControl } fails { std.sys.IoError, std.Malformed, std.NotFound } {
+    if add_probe(["-g", "-y"], [".claude", extra.clone()])?.status != 0 { fail std.NotFound {} }
+    has_file("${ANTIGRAVITY}/SKILL.md")
+}
+
+test "installs for Antigravity when it is detected" { provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } { assert reaches_antigravity(".gemini/antigravity")? } }
+
+test "installs for Antigravity when ~/.gemini/antigravity-ide exists" { provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } { assert reaches_antigravity(".gemini/antigravity-ide")? } }
+
+test "installs for Antigravity when ~/.gemini/config/skills exists" { provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } { assert reaches_antigravity(".gemini/config/skills")? } }
+
+test "installs for Antigravity when ~/.gemini/config/config.json exists" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        write_file("/home/u/.gemini/config/config.json", "{}")?
+        assert reaches_antigravity(".claude")?
+    }
+}
+
+test "does not detect Antigravity when only Gemini CLI ~/.gemini/skills exists" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        assert !reaches_antigravity(".gemini/skills")?
+        assert has_file("${SHARED}/SKILL.md")
+        assert !std.sys.Fs.exists("/home/u/.gemini/config/skills")?
+    }
+}
+
+test "keeps a universal agent that reads ~/.agents/skills in the canonical directory" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        assert add_probe(["-g", "-y", "-a", "github-copilot"])?.status == 0
+        assert has_file("${SHARED}/SKILL.md")
+        assert !std.sys.Fs.exists("/home/u/.copilot/skills/probe-skill")?
+    }
+}
+
+/// Picks Antigravity beside what is selected, links, and confirms.
+priv const PICK_ANTIGRAVITY: str = "antigravity \r\r\r"
+
+test "lets a global install pick Antigravity (detected %s, %s)" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        type_keys("${DOWN}\r${PICK_ANTIGRAVITY}")
+        let r = add_probe([], [".claude", ".codex"])?
+        assert position(r.out, "Installation scope")? < position(r.out, "Which agents")?
+        assert has_file("${SHARED}/SKILL.md")
+        assert has_file("${ANTIGRAVITY}/SKILL.md")
+    }
+    // Eve is detected and declined, which leads to the usual question.
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/project/agent")?
+        write_file("/project/package.json", r#"{"dependencies":{"eve":"^0.11.5"}}"#)?
+        type_keys("n${DOWN}\r${PICK_ANTIGRAVITY}")
+        let r = add_probe([], [".claude"])?
+        assert r.out.contains("Detected an eve project")
+        assert position(r.out, "Installation scope")? < position(r.out, "Which agents")?
+        assert has_file("${SHARED}/SKILL.md")
+        assert has_file("${ANTIGRAVITY}/SKILL.md")
+    }
+}
+
+test "lets a global install from a well-known source pick Antigravity" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(skill_site("probe-skill", skill_text("probe-skill")))?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        for dir in ["/project", "/home/u/.claude", "/home/u/.codex"] { std.sys.Fs.make_dir_all(dir)? }
+        type_keys("${DOWN}\r${PICK_ANTIGRAVITY}")
+        let r = run_cli(["add", "https://registry.example.com"])?
+        assert position(r.out, "Installation scope")? < position(r.out, "Which agents")?
+        assert has_file("${ANTIGRAVITY}/SKILL.md")
+    }
+}
+
+test "keeps the project agent prompt when Project is chosen" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        type_keys("\rantigravity${"\x7f".repeat(11)}\r\r\r")
+        let r = add_probe([], [".claude", ".codex"])?
+        assert position(r.out, "Installation scope")? < position(r.out, "Which agents")?
+        // In a project Antigravity reads the shared folder, so the search does not find it.
+        assert r.out.contains("No matches found")
+        assert has_file("/project/.agents/skills/probe-skill/SKILL.md")
+        assert !std.sys.Fs.exists("/home/u/.gemini")?
+    }
+}
+
+/// What [[skip_agents_without_global_dir]] keeps and says.
+priv fn skipped(agents: Vec<str>, global: bool, named: Vec<str>) -> (Vec<str>, str) needs { CommandServices, std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let kept = skip_agents_without_global_dir(bskills.ui.new_console([]), agents, global, named)
+    (kept, std.sys.Stdio.Capture.stdout_text()?)
+}
+
+test "skips detected agents without a global skills dir on a global install, with one notice" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } { assert skipped(["claude-code", "promptscript"], true, [])? == (["claude-code"], "│\n●  Skipping PromptScript: no global skills directory\n") }
+}
+
+test "leaves project installs alone" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } { assert skipped(["claude-code", "promptscript"], false, [])? == (["claude-code", "promptscript"], "") }
+}
+
+test "only skips the automatic unsupported agent in a mixed selection" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } { assert skipped(["claude-code", "promptscript", "eve"], true, ["promptscript"])? == (["claude-code", "promptscript"], "│\n●  Skipping Eve: no global skills directory\n") }
+}
+
+test "keeps the selection when no agent supports a global install" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } { assert skipped(["promptscript"], true, [])? == (["promptscript"], "") }
+}
+
+test "keeps the all-unsupported fallback when only some targets were explicitly selected" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } { assert skipped(["promptscript", "eve"], true, ["promptscript"])? == (["promptscript", "eve"], "") }
+}
+
+test "skips PromptScript, which it adds by default, without a failure" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([("AI_AGENT", "claude-code")])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let r = add_probe(["-g", "-y"], [".claude"])?
+        assert r.status == 0
+        assert !r.out.contains("Failed to install")
+        assert !r.out.contains("does not support global skill installation")
+        assert has_file("${SHARED}/SKILL.md")
+        assert has_file("/home/u/.claude/skills/probe-skill/SKILL.md")
+    }
+}
+
+test "still reports the error for PromptScript named with --agent" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([("AI_AGENT", "claude-code")])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        assert add_probe(["-g", "-y", "-a", "claude-code", "promptscript"], [".claude"])?.out.contains("PromptScript does not support global skill installation")
+    }
+}
+
+/// A site with the skill `remote-eve`, which has two files.
+priv fn eve_site() -> Vec<(str, str)> {
+    let base = "https://skills.example.com/.well-known/skills"
+    [
+        ("${base}/index.json", r#"{"skills":[{"name":"remote-eve","description":"Remote Eve fixture","files":["SKILL.md","references/note.md"]}]}"#),
+        ("${base}/remote-eve/SKILL.md", "${skill_text("remote-eve")}# Remote fixture\n"),
+        ("${base}/remote-eve/references/note.md", "Reference fixture\n"),
+    ]
+}
+
+priv const EVE_ROOT: str = "/project/agent/skills/remote-eve/SKILL.md"
+
+/// The file `SKILL.md` of the skill in the folder of `subagent`.
+priv fn eve_file(subagent: str) -> str { "/project/agent/subagents/${subagent}/skills/remote-eve/SKILL.md" }
+
+test "offers the existing subagent selection in interactive mode" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(eve_site())?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/project/agent/subagents/research")?
+        // Unselect the root agent, select the subagent, and confirm.
+        type_keys(" ${DOWN} \r\r")
+        let r = run_cli(["add", "https://skills.example.com", "-a", "eve", "--copy"])?
+        assert r.out.contains("Where should Eve skills be installed?")
+        assert std.sys.Fs.read_text(eve_file("research"))?.contains("# Remote fixture")
+        assert !has_file(EVE_ROOT)
+    }
+}
+
+test "skips the Eve subagent prompt on global interactive installs" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(eve_site())?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/project/agent/subagents/research")?
+        type_keys("\r\r")
+        let r = run_cli(["add", "https://skills.example.com", "-a", "eve", "--copy", "-g"])?
+        assert !r.out.contains("Where should Eve skills be installed?")
+        assert r.out.contains("Eve does not support global skill installation")
+        assert r.status == 1
+        assert !has_file(EVE_ROOT)
+        assert !has_file(eve_file("research"))
+    }
+}
+
+test "records only Eve targets that installed successfully" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(eve_site())?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/project/agent/subagents/research")?
+        // A file in the place of a folder makes this target fail.
+        write_file("/project/agent/subagents/blocked/skills", "")?
+        let r = run_cli(["add", "https://skills.example.com", "-a", "eve", "--copy", "-y", "--subagent", "research", "blocked"])?
+        assert r.status == 1
+        let entry = bskills.lock.read_local_lock("/project")?.raw_entry("remote-eve") ?? fail std.NotFound {}
+        assert std.json.encode(entry).contains(r#""subagents":["research"]"#)
+        assert !has_file(eve_file("blocked"))
+    }
+}

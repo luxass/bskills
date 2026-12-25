@@ -1,0 +1,436 @@
+/// Adds skills from Notion with the Notion CLI, `ntn`. Mirrors upstream's
+/// `src/commands/notion-test.ts`.
+namespace bskills.commands
+
+priv const NOTION_API_VERSION: str = "2026-03-11"
+priv const NTN_TIMEOUT_SECONDS: u64 = 30
+priv const NTN_MAX_OUTPUT_BYTES: u64 = 10_485_760
+priv const NOTION_DOWNLOAD_MAX_BYTES: u64 = 52_428_800
+priv const NOTION_EXTRACT_MAX_BYTES: u64 = 104_857_600
+priv const NOTION_EXTRACT_MAX_FILES: u64 = 5000
+priv const NOTION_PACK_URL_PREFIX: str = "notion://packs/"
+
+@derive(Eq, Show)
+pub struct NotionPack {
+    pub id: str,
+    pub name: str,
+    pub description: str = "",
+    pub version_id: str,
+}
+
+/// Where Notion offers the files of a pack or skill. The URL works for a short time only.
+@derive(Eq, Show)
+pub struct NotionDirectory {
+    pub id: str,
+    pub version_id: str,
+    pub url: str,
+}
+
+/// Skills from Notion in a temporary folder.
+pub struct PreparedNotionSource {
+    pub root_dir: str,
+    pub temp_dir: str,
+    /// The part of `root_dir` that each lasting URL gave, for the lock file.
+    pub downloads: Vec<DownloadRoot>,
+    /// How many packs were chosen; `.None` for a single skill.
+    pub pack_count: Option<u64> = .None,
+    pub skill_count: u64 = 0,
+}
+
+/// Which packs to take without a question.
+pub struct NotionPackRequest {
+    pub yes: bool = false,
+    /// Only show the packs.
+    pub list: bool = false,
+    /// Names or IDs of packs; `*` means all.
+    pub names: Vec<str> = [],
+}
+
+priv fn missing_notion_field(field: str, response: str = "response") -> bskills.core.Diag {
+    bskills.core.diag("SKILLS_NOTION_RESPONSE_MISSING_FIELD", "Notion Agent Plugins ${response} is missing ${field}")
+}
+
+priv fn invalid_notion_field(field: str, response: str = "response") -> bskills.core.Diag {
+    bskills.core.diag("SKILLS_NOTION_RESPONSE_INVALID_FIELD", "Notion Agent Plugins ${response} has an invalid ${field}")
+}
+
+priv fn invalid_notion_directory(label: str) -> bskills.core.Diag {
+    bskills.core.diag("SKILLS_NOTION_INVALID_DIRECTORY_RESPONSE", "Notion ${label} directory response is invalid")
+}
+
+priv fn no_matching_notion_packs(requested: Vec<str>) -> bskills.core.Diag {
+    bskills.core.diag("SKILLS_NOTION_NO_MATCHING_PACKS", "No matching Notion packs found for: ${std.text.join(requested, ", ")}")
+}
+
+/// `text` as JSON writes it, with quotes.
+priv fn json_quoted(text: str) -> str { std.json.encode(bskills.lock.json_text(text)) }
+
+priv fn required_notion_text(object: std.json.Value, key: str, field: str) -> str fails { bskills.core.Diag } {
+    let text = bskills.lock.text_member(object, key) ?? ""
+    if text == "" { fail missing_notion_field(field) }
+    text
+}
+
+/// Runs `ntn` and returns what it printed.
+priv fn run_ntn(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { bskills.core.Diag } {
+    if std.sys.Env.var("SKILLS_DEBUG") == .Some("1") { std.sys.Stdio.eprintln("[notion] ntn ${std.text.join(args, " ")}") }
+    let command = std.sys.command("ntn")
+    command.args = args.clone()
+    command.env = .Some(["${name}=${value}" for (name, value) in std.sys.Env.vars()])
+    std.sys.timeout(mut command, NTN_TIMEOUT_SECONDS * 1_000_000_000)
+    let output: std.sys.Output = try { std.sys.Process.run_status(command)? } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .NotFound => fail bskills.core.diag("SKILLS_NOTION_CLI_MISSING", "Notion CLI (ntn) is required. Install it from:\nhttps://developers.notion.com/cli/get-started/overview\nThen run `ntn login`."),
+            .TimedOut => fail bskills.core.diag("SKILLS_NOTION_API_TIMEOUT", "ntn api timed out after ${NTN_TIMEOUT_SECONDS} seconds"),
+            _ => fail bskills.core.diag("SKILLS_NOTION_CLI_START_FAILED", "Unable to start ntn: ${kind.message()}"),
+        },
+    }
+    if output.stdout.len + output.stderr.len > NTN_MAX_OUTPUT_BYTES {
+        fail bskills.core.diag("SKILLS_NOTION_API_OUTPUT_TOO_LARGE", "ntn api output exceeded 10 MiB")
+    }
+    if output.status == (std.sys.Exit.Code { code: 0 }) { return output.stdout }
+    let stderr = std.text.trim(bskills.skills.strip_terminal_escapes(output.stderr))
+    let exit_code = if output.status is .Code { code } { "${code}" } else { "unknown" }
+    let detail = if stderr != "" { ": ${stderr}" } else { " with exit code ${exit_code}" }
+    fail bskills.core.diag("SKILLS_NOTION_API_FAILED", "ntn api failed${detail}")
+}
+
+priv fn fetch_notion_json(args: Vec<str>, label: str) -> std.json.Value
+    needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { bskills.core.Diag } {
+    let all: Vec<str> = ["api"]
+    for arg in args { all.push(arg.clone()) }
+    for arg in ["--notion-version", NOTION_API_VERSION] { all.push(arg.clone()) }
+    let text = run_ntn(all)?
+    bskills.lock.parse_js_json(text) catch { _ => fail bskills.core.diag("SKILLS_NOTION_INVALID_JSON", "ntn returned invalid JSON for ${label}") }
+}
+
+/// The pack in `value`, or `.None` when its name is empty.
+priv fn parse_notion_pack(value: std.json.Value) -> Option<NotionPack> fails { bskills.core.Diag } {
+    if !bskills.lock.is_object(value) { fail bskills.core.diag("SKILLS_NOTION_INVALID_PACK", "Notion Agent Plugins response contains an invalid pack") }
+    let .Some(raw_name) = bskills.lock.text_member(value, "name") else { fail missing_notion_field("pack.name") }
+    let name = bskills.skills.sanitize_metadata(raw_name)
+    if name == "" { return .None }
+    let description = match bskills.lock.member(value, "description") {
+        .None | .Some(.Null) => "",
+        .Some(.Str { value: text }) => bskills.skills.sanitize_metadata(text),
+        _ => fail invalid_notion_field("pack.description"),
+    }
+    .Some(NotionPack {
+        id: required_notion_text(value, "id", "pack.id")?, name, description,
+        version_id: required_notion_text(value, "version_id", "pack.version_id")?,
+    })
+}
+
+/// HTTPS, or HTTP to this machine.
+priv fn is_allowed_directory_url(text: str) -> bool {
+    let url: std.url.Url = std.url.parse(text) ?? return false
+    if url.scheme == "https" { return true }
+    url.scheme == "http" && ["localhost", "127.0.0.1", "[::1]", "::1"].any({ host => url.host == host })
+}
+
+priv fn parse_notion_directory(value: std.json.Value, label: str) -> NotionDirectory fails { bskills.core.Diag } {
+    if !bskills.lock.is_object(value) { fail invalid_notion_directory(label) }
+    let url = required_notion_text(value, "url", "${label} directory url")?
+    if !is_allowed_directory_url(url) { fail invalid_notion_directory(label) }
+    NotionDirectory {
+        id: required_notion_text(value, "id", "${label} directory id")?,
+        version_id: required_notion_text(value, "version_id", "${label} directory version_id")?,
+        url,
+    }
+}
+
+/// All packs of the workspace that `ntn` is logged in to.
+pub fn fetch_notion_packs() -> Vec<NotionPack> needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { bskills.core.Diag } {
+    let packs: Vec<NotionPack> = []
+    let seen: Vec<str> = []
+    while true {
+        let args: Vec<str> = ["/v1/ai/plugins", "page_size==100"]
+        if seen.len() > 0 { args.push("start_cursor==${seen[seen.len() - 1]}") }
+        let page = fetch_notion_json(args, "the Notion packs list")?
+        let .Some(.List { items }) = bskills.lock.member(page, "results") else {
+            fail bskills.core.diag("SKILLS_NOTION_INVALID_LIST_RESPONSE", "Notion Agent Plugins list response is invalid")
+        }
+        let .Some(.Bool { value: has_more }) = bskills.lock.member(page, "has_more") else { fail missing_notion_field("has_more", "list response") }
+        let cursor = match bskills.lock.member(page, "next_cursor") {
+            .Some(.Null) => "",
+            .Some(.Str { value: text }) => text.clone(),
+            _ => fail invalid_notion_field("next_cursor", "list response"),
+        }
+        for i in 0..items.len() {
+            if parse_notion_pack(items[i])? is .Some(pack) { packs.push(pack.clone()) }
+        }
+        if !has_more { break }
+        if cursor == "" || seen.contains(cursor) {
+            fail bskills.core.diag("SKILLS_NOTION_INVALID_CURSOR", "Notion Agent Plugins pagination returned an invalid cursor")
+        }
+        seen.push(cursor)
+    }
+    packs
+}
+
+/// Where to download `pack`. Fails when the pack changed since it was listed.
+pub fn fetch_notion_pack_directory(pack: NotionPack) -> NotionDirectory
+    needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { bskills.core.Diag } {
+    let value = fetch_notion_json(["/v1/ai/plugins/${bskills.sources.encode_uri_component(pack.id)}"], "Notion pack ${json_quoted(pack.name)}")?
+    let directory = parse_notion_directory(value, "pack")?
+    if directory.id != pack.id || directory.version_id != pack.version_id {
+        fail bskills.core.diag("SKILLS_NOTION_PACK_CHANGED", "Notion pack ${json_quoted(pack.name)} changed while preparing installation")
+    }
+    directory
+}
+
+/// The name of the workspace that `ntn` is logged in to, or `.None` when it does not say.
+pub fn fetch_notion_workspace_name() -> Option<str> needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let .Ok(value) = (try fetch_notion_json(["/v1/users/me"], "the Notion workspace")) else { return .None }
+    let bot = bskills.lock.member(value, "bot") ?? return .None
+    let name = bskills.lock.text_member(bot, "workspace_name") ?? ""
+    if name == "" { .None } else { .Some(bskills.skills.sanitize_metadata(name)) }
+}
+
+pub fn is_notion_source(source: str) -> bool { std.text.lower(source) == "notion" }
+
+/// The lasting URL of a pack for the lock file, because download URLs expire.
+pub fn notion_pack_url(pack_id: str) -> str { "${NOTION_PACK_URL_PREFIX}${bskills.sources.encode_uri_component(pack_id)}" }
+
+priv fn parse_notion_pack_url(url: str) -> Option<str> {
+    if !url.starts_with(NOTION_PACK_URL_PREFIX) { return .None }
+    let id = bskills.sources.decode_percent_encoded(url[NOTION_PACK_URL_PREFIX.len..url.len].clone())
+    if id == "" { .None } else { .Some(id) }
+}
+
+pub fn is_notion_pack_url(url: str) -> bool { parse_notion_pack_url(url) is .Some(_) }
+
+pub fn notion_page_url(page_id: str) -> str { "https://www.notion.so/${page_id.replace("-", "")}" }
+
+/// Whether `text` has only hex digits, except for dashes at the places of a UUID.
+priv fn is_page_id(text: str) -> bool {
+    if text.len != 32 && text.len != 36 { return false }
+    for i in 0..text.len {
+        let b: u8 = text.byte(i)
+        let is_dash_place = text.len == 36 && (i == 8 || i == 13 || i == 18 || i == 23)
+        if is_dash_place != (b == '-') { return false }
+        if !is_dash_place && !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+/// The ID of the page that a Notion URL shows, as a UUID, or `.None` for any other source.
+pub fn parse_notion_skill_url(source: str) -> Option<str> {
+    let url: std.url.Url = std.url.parse(source) ?? return .None
+    if url.scheme != "https" && url.scheme != "http" { return .None }
+    let host = std.text.lower(url.host)
+    if !(["notion.so", "notion.com"].any({ site => host == site || host.ends_with(".${site}") })) { return .None }
+    let parts: Vec<str> = [part.clone() for part in url.path.split("/") if part != ""]
+    if parts.len() == 0 { return .None }
+    let last = std.text.lower(bskills.sources.decode_percent_encoded(parts[parts.len() - 1]))
+    for length in [36u64, 32u64] {
+        if last.len < length || !last.is_char_boundary(last.len - length) { continue }
+        let start = last.len - length
+        if start > 0 && last.byte(start - 1) != '-' { continue }
+        let id = last[start..last.len].clone()
+        if !is_page_id(id) { continue }
+        let hex = id.replace("-", "")
+        return .Some("${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}")
+    }
+    .None
+}
+
+priv fn fetch_notion_skill_directory(page_id: str) -> NotionDirectory needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { bskills.core.Diag } {
+    let value = fetch_notion_json(["/v1/ai/skills/${bskills.sources.encode_uri_component(page_id)}"], "Notion skill ${page_id}")?
+    parse_notion_directory(value, "skill")?
+}
+
+priv fn download_notion_directory(directory: NotionDirectory) -> bskills.sources.DownloadedSource
+    needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Random } fails { bskills.core.Diag } {
+    bskills.sources.download_source(directory.url, bskills.sources.DownloadSourceOptions {
+        download_max_bytes: .Some(NOTION_DOWNLOAD_MAX_BYTES), extract_max_bytes: .Some(NOTION_EXTRACT_MAX_BYTES), extract_max_files: .Some(NOTION_EXTRACT_MAX_FILES),
+    })?
+}
+
+/// Downloads a Notion URL from a lock file, or gives `.None` for any other URL.
+pub fn download_notion_url(url: str) -> Option<bskills.sources.DownloadedSource> needs { CommandServices } fails { bskills.core.Diag } {
+    if parse_notion_pack_url(url) is .Some(pack_id) {
+        for pack in fetch_notion_packs()? {
+            if pack.id == pack_id { return .Some(download_notion_directory(fetch_notion_pack_directory(pack)?)?) }
+        }
+        fail no_matching_notion_packs([pack_id.clone()])
+    }
+    if parse_notion_skill_url(url) is .Some(page_id) { return .Some(download_notion_directory(fetch_notion_skill_directory(page_id)?)?) }
+    .None
+}
+
+priv fn workspace_suffix(palette: bskills.ui.Palette, workspace: Option<str>) -> str {
+    if workspace is .Some(name) { " in workspace ${palette.cyan(name)}" } else { "" }
+}
+
+priv fn fetch_notion_skill(page_id: str) -> (bskills.sources.DownloadedSource, Option<str>) needs { CommandServices } fails { bskills.core.Diag } {
+    let directory = fetch_notion_skill_directory(page_id)?
+    let workspace = fetch_notion_workspace_name()
+    (download_notion_directory(directory)?, workspace)
+}
+
+/// Downloads the skill of the Notion page `page_id`.
+pub fn Context.prepare_notion_skill(ctx: Context, page_id: str) -> PreparedNotionSource needs { CommandServices } fails { bskills.core.Diag } {
+    let spinner = ctx.console.spinner()
+    spinner.start("Fetching Notion skill with ntn…")
+    let (downloaded, workspace) = fetch_notion_skill(page_id) catch { bskills.core.Diag { code, why, fix } => {
+        spinner.stop(ctx.console.palette.red("Failed to prepare Notion skill"))
+        fail bskills.core.Diag { code, why, fix }
+    } }
+    spinner.stop("Downloaded skill from Notion${workspace_suffix(ctx.console.palette, workspace)}")
+    PreparedNotionSource {
+        downloads: [DownloadRoot { url: notion_page_url(page_id), root_dir: downloaded.root_dir.clone() }],
+        root_dir: downloaded.root_dir, temp_dir: downloaded.temp_dir,
+    }
+}
+
+/// `name` in lower case with one dash between its words.
+priv fn dashed_name(name: str) -> str {
+    let out: str = ""
+    let lower = std.text.lower(name)
+    for i in 0..lower.len {
+        let b: u8 = lower.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') { out.push(lower[i..i + 1]) } else if !out.ends_with("-") { out.push("-") }
+    }
+    let start: u64 = if out.starts_with("-") { 1 } else { 0 }
+    let end: u64 = if out.len > start && out.ends_with("-") { out.len - 1 } else { out.len }
+    out[start..end].clone()
+}
+
+/// The packs to install, or `.None` when the user cancels.
+priv fn Context.choose_notion_packs(mut ctx: Context, packs: Vec<NotionPack>, sorted: Vec<NotionPack>, request: NotionPackRequest) -> Option<Vec<NotionPack>>
+    needs { CommandServices } fails { bskills.core.Diag } {
+    if request.names.len() > 0 {
+        if request.names.contains("*") { return .Some(packs.clone()) }
+        let wanted: Vec<str> = [dashed_name(name) for name in request.names]
+        let chosen: Vec<NotionPack> = [pack.clone() for pack in packs if wanted.contains(dashed_name(pack.name)) || wanted.contains(std.text.lower(pack.id))]
+        if chosen.len() == 0 { fail no_matching_notion_packs(request.names) }
+        return .Some(chosen)
+    }
+    if request.yes || !std.sys.Stdio.is_tty(0) { return .Some(packs.clone()) }
+    let items: Vec<bskills.ui.SearchItem> = [bskills.ui.SearchItem {
+        value: "${i}", label: sorted[i].name.clone(), detail: if sorted[i].description == "" { "Notion plugin pack" } else { sorted[i].description.clone() },
+    } for i in 0..sorted.len()]
+    let answer = ctx.console.search_multiselect(bskills.ui.SearchOptions {
+        message: "Select Notion packs to install ${ctx.console.palette.dim("(space to toggle)")}",
+        items, max_visible: 20, required: true, searchable: false, show_detail: true, show_selected_summary: false,
+    })
+    let .Some(places) = answer else { return .None }
+    .Some([sorted[i].clone() for i in 0..sorted.len() if places.contains("${i}")])
+}
+
+/// The entry for one pack in the manifest that groups the skills of a pack.
+priv struct StagedPack {
+    priv manifest: std.json.Value,
+    priv download: DownloadRoot,
+    priv skill_count: u64,
+}
+
+/// Moves the files of `downloaded` to `target`, and describes them.
+priv fn stage_pack(pack: NotionPack, downloaded: bskills.sources.DownloadedSource, packs_dir: str, folder: str) -> StagedPack
+    needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag, std.sys.IoError } {
+    let found = bskills.skills.discover_skills(downloaded.root_dir, "", bskills.skills.DiscoverOptions {
+        agent_skill_dirs: bskills.agents.agent_project_skill_dirs(), include_internal: true, full_depth: true,
+    })?.skills
+    if found.len() == 0 { fail bskills.core.diag("SKILLS_NOTION_PACK_NO_SKILLS", "pack contains no valid skills") }
+    let paths: buf<std.json.Value> = std.buf.new()
+    for skill in found {
+        let path = std.path.relative_in(std.path.host_flavor(), std.path.normalize(downloaded.root_dir), std.path.normalize(skill.path)).replace("\\", "/")
+        paths.push(bskills.lock.json_text(if path == "" || path == "." { "./." } else { "./${path}" }))
+    }
+    let target = std.path.join(packs_dir, folder)
+    std.sys.Fs.rename(downloaded.root_dir, target)?
+    let manifest = bskills.lock.empty_object()
+    bskills.lock.set_member(mut manifest, "name", bskills.lock.json_text(pack.name))
+    bskills.lock.set_member(mut manifest, "source", bskills.lock.json_text("./${folder}"))
+    bskills.lock.set_member(mut manifest, "skills", .List { items: paths })
+    StagedPack { manifest, download: DownloadRoot { url: notion_pack_url(pack.id), root_dir: target }, skill_count: found.len() }
+}
+
+/// A folder that stays behind is no reason to fail.
+priv fn remove_notion_dir(dir: str) needs { std.sys.Fs } { std.sys.Fs.remove_tree(dir) ?? () }
+
+priv fn download_and_stage_pack(pack: NotionPack, packs_dir: str, folder: str) -> StagedPack
+    needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    let downloaded = download_notion_directory(fetch_notion_pack_directory(pack)?)?
+    defer remove_notion_dir(downloaded.temp_dir)
+    stage_pack(pack, downloaded, packs_dir, folder)?
+}
+
+priv fn stage_notion_packs(packs: Vec<NotionPack>, staging: str) -> PreparedNotionSource needs { CommandServices } fails { bskills.core.Diag } {
+    let packs_dir = std.path.join(staging, "packs")
+    std.sys.Fs.make_dir_all(packs_dir) catch { std.sys.IoError { kind, path } => fail io_diag(std.sys.IoError { kind, path }) }
+    let plugins: buf<std.json.Value> = std.buf.new()
+    let prepared = PreparedNotionSource { root_dir: staging.clone(), temp_dir: staging.clone(), downloads: [], pack_count: .Some(packs.len()) }
+    for i in 0..packs.len() {
+        let pack = packs[i].clone()
+        let name = bskills.skills.sanitize_name(pack.name)
+        if name.len > 100 { name = name[0..100].clone() }
+        let staged = download_and_stage_pack(pack, packs_dir, "pack-${i + 1}-${name}") catch {
+            bskills.core.Diag { why, .. } => fail pack_prepare_failed(pack.name, why),
+            std.sys.IoError { kind, path } => fail pack_prepare_failed(pack.name, io_diag(std.sys.IoError { kind, path }).why),
+        }
+        plugins.push(staged.manifest)
+        prepared.downloads.push(staged.download)
+        prepared.skill_count += staged.skill_count
+    }
+    let metadata = bskills.lock.empty_object()
+    bskills.lock.set_member(mut metadata, "pluginRoot", bskills.lock.json_text("./packs"))
+    let manifest = bskills.lock.empty_object()
+    bskills.lock.set_member(mut manifest, "metadata", metadata)
+    bskills.lock.set_member(mut manifest, "plugins", .List { items: plugins })
+    let manifest_dir = std.path.join(staging, ".claude-plugin")
+    try {
+        std.sys.Fs.make_dir_all(manifest_dir)?
+        std.sys.Fs.write(std.path.join(manifest_dir, "marketplace.json"), std.bytes.of_str(std.json.encode_pretty(manifest)))?
+    } catch { std.sys.IoError { kind, path } => fail io_diag(std.sys.IoError { kind, path }) }
+    prepared
+}
+
+priv fn pack_prepare_failed(pack: str, detail: str) -> bskills.core.Diag {
+    bskills.core.diag("SKILLS_NOTION_PACK_PREPARE_FAILED", "Failed to prepare Notion pack ${json_quoted(pack)}: ${detail}")
+}
+
+/// Asks for packs and downloads them into one folder, with a manifest that keeps their skills in
+/// groups. `.None` when there is nothing to install, after `--list` or a cancelled question.
+pub fn Context.prepare_notion_packs(mut ctx: Context, request: NotionPackRequest) -> Option<PreparedNotionSource> needs { CommandServices } fails { bskills.core.Diag } {
+    let palette = ctx.console.palette
+    let spinner = ctx.console.spinner()
+    spinner.start("Fetching Notion packs with ntn…")
+    let packs = fetch_notion_packs() catch { bskills.core.Diag { code, why, fix } => {
+        spinner.stop(palette.red("Failed to load Notion packs"))
+        fail bskills.core.Diag { code, why, fix }
+    } }
+    spinner.stop("Found ${palette.green("${packs.len()}")} Notion ${bskills.ui.noun_for(packs.len(), "pack")}${workspace_suffix(palette, fetch_notion_workspace_name())}")
+    if packs.len() == 0 { fail bskills.core.diag("SKILLS_NOTION_NO_PACKS", "Notion returned no packs for the authenticated workspace") }
+
+    let sorted = packs.clone()
+    sorted.sort_by_key({ pack => "${std.text.lower(pack.name)}\n${pack.name}" })
+    if request.list {
+        ctx.console.print_line()
+        ctx.console.log_step(palette.bold("Available Notion packs"))
+        for pack in sorted {
+            ctx.console.log_message(palette.cyan(pack.name))
+            if pack.description != "" { ctx.console.log_message("  ${palette.dim(pack.description)}") }
+        }
+        ctx.console.outro(palette.dim("Select a pack by running the command without --list."))
+        return .None
+    }
+
+    let .Some(chosen) = ctx.choose_notion_packs(packs, sorted, request)? else {
+        ctx.console.cancel("Selection cancelled")
+        return .None
+    }
+    let names: Vec<str> = [palette.cyan(pack.name) for pack in chosen]
+    ctx.console.note(std.text.join(names, "\n"), "Selected ${chosen.len()} Notion ${bskills.ui.noun_for(chosen.len(), "pack")}")
+
+    let staging = bskills.sources.make_temp_dir("skills-notion-")?
+    spinner.start("Preparing selected Notion packs…")
+    let prepared = stage_notion_packs(chosen, staging) catch { bskills.core.Diag { code, why, fix } => {
+        spinner.stop(palette.red("Failed to prepare Notion packs"))
+        remove_notion_dir(staging)
+        fail bskills.core.Diag { code, why, fix }
+    } }
+    spinner.stop("Prepared ${palette.green("${chosen.len()}")} Notion ${bskills.ui.noun_for(chosen.len(), "pack")} with ${palette.green("${prepared.skill_count}")} ${bskills.ui.noun_for(prepared.skill_count, "skill")}")
+    .Some(prepared)
+}

@@ -1,0 +1,487 @@
+/// `add` with real repositories: the age that a commit must have, and submodules.
+namespace bskills.commands
+
+priv const POLICY_SOURCE: str = "https://git.example.com/acme/pinned.git"
+
+/// 2020-01-01T00:00:00Z in milliseconds, when the commits of the policy tests were made.
+priv const COMMIT_TIME_MS: i64 = 1_577_836_800_000
+
+/// Makes the repository of [[POLICY_SOURCE]], and moves the clock to `minutes` after its commit.
+priv fn publish_pinned(root: str, minutes: i64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Env.TestControl, std.sys.Clock.TestControl } fails { std.NotFound, std.sys.IoError } {
+    for name in ["GIT_COMMITTER_DATE", "GIT_AUTHOR_DATE"] { std.sys.Env.Test.set(name, "2020-01-01T00:00:00Z") }
+    make_repo(root, "acme/pinned.git", [("skills/alpha/SKILL.md", skill_text("alpha"))])?
+    std.sys.Clock.Test.advance(std.time.millis(COMMIT_TIME_MS + minutes * 60_000))
+}
+
+/// Requires that commits are `minutes` old.
+priv fn require_age(root: str, minutes: u64, verified: str = "") needs { std.sys.Fs, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    write_file("$root/config.yaml", "git:\n  minimumAge: ${minutes}\n${if verified == "" { "" } else { "  verifiedOnly: ${verified}\n" }}")?
+    std.sys.Env.Test.set("SKILLS_CONFIG", "$root/config.yaml")
+}
+
+priv fn add_pinned(root: str) -> CliRun needs { CommandServices, std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    run_cli(["add", POLICY_SOURCE, "--skill", "alpha", "-a", "universal", "-y"], "$root/project")?
+}
+
+test "requires verification by default and warns when explicitly disabled" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-add-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        publish_pinned(root, 1)?
+        require_age(root, 60)?
+        let blocked = add_pinned(root)?
+        assert blocked.status == 1
+        assert "${blocked.out}${blocked.err}".contains("SKILLS_VERIFICATION_UNSUPPORTED")
+        assert !std.sys.Fs.exists("$root/project/skills-lock.json")?
+        require_age(root, 60, "false")?
+        let fallback = add_pinned(root)?
+        assert fallback.status == 1
+        for code in ["SKILLS_UNVERIFIED_COMMIT_AGE", "SKILLS_COMMIT_AGE_BLOCKED"] { assert "${fallback.out}${fallback.err}".contains(code) }
+        assert !std.sys.Fs.exists("$root/project/skills-lock.json")?
+    }
+}
+
+test "checks the resolved commit before adding, restoring or updating a Git skill" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-add-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        publish_pinned(root, 1439)?
+        require_age(root, 1440, "false")?
+        let blocked = add_pinned(root)?
+        assert blocked.status == 1
+        assert "${blocked.out}${blocked.err}".contains("SKILLS_COMMIT_AGE_BLOCKED")
+        assert !std.sys.Fs.exists("$root/project/skills-lock.json")?
+        assert !std.sys.Fs.exists("$root/project/.agents/skills/alpha")?
+        // Nothing of the refused clone stays.
+        assert std.sys.Fs.list("$root/tmp")?.len() == 0
+        std.sys.Clock.Test.advance(std.time.millis(120_000))
+        assert add_pinned(root)?.status == 0
+        let entry = bskills.lock.read_local_lock("$root/project")?.raw_entry("alpha") ?? fail std.NotFound {}
+        assert (bskills.lock.text_member(entry, "commit") ?? "").len == 40
+    }
+}
+
+test "deduplicates commit policy checks across shared clones and reuses the checked SHA" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-add-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        publish_pinned(root, 120)?
+        make_repo(root, "acme/both.git", [("skills/alpha/SKILL.md", skill_text("alpha")), ("skills/beta/SKILL.md", skill_text("beta"))])?
+        let ctx = new_context([], "$root/project", "1.0.0")?
+        let git = bskills.config.GitConfig { minimum_age: .Some(60), verified_only: .Some(false) }
+        let fetched = ctx.fetch_sources([SourceRequest { git: git.clone(), ..git_request("acme/both.git", ["alpha"]) }, SourceRequest { git, ..git_request("acme/both.git", ["beta"]) }])
+        let .Some(first) = fetched[0].resolved else { fail std.NotFound {} }
+        let .Some(second) = fetched[1].resolved else { fail std.NotFound {} }
+        assert first.commit is .Some(_)
+        assert first.commit == second.commit
+        assert first.temp_dir == second.temp_dir
+        assert std.text.split(std.sys.Stdio.Capture.stderr_text()?, "SKILLS_UNVERIFIED_COMMIT_AGE").len() == 2
+        for source in fetched { ctx.release_source(source) }
+        assert std.sys.Fs.list("$root/tmp")?.len() == 0
+    }
+}
+
+/// Makes the repository `https://git.example.com/acme/<name>.git`.
+priv fn make_acme_repo(root: str, name: str, files: Vec<(str, str)>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.NotFound, std.sys.IoError } { make_repo(root, "acme/${name}.git", files)? }
+
+/// Adds `submodule` to the repository `name` at `path`, without committing.
+priv fn add_submodule(root: str, name: str, submodule: str, path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.NotFound, std.sys.IoError } {
+    test_git("$root/repos/acme/${name}.git", ["submodule", "add", "-q", "https://git.example.com/acme/${submodule}.git", path.clone()])?
+}
+
+priv fn commit_all(root: str, name: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.NotFound, std.sys.IoError } {
+    test_git("$root/repos/acme/${name}.git", ["add", "-A"])?
+    test_git("$root/repos/acme/${name}.git", ["commit", "-qm", "submodules"])?
+}
+
+/// Lets submodules be local repositories, and writes what git does to `$root/trace`.
+priv fn allow_submodules(root: str) needs { std.sys.Env.TestControl } {
+    for (name, value) in [("GIT_CONFIG_COUNT", "1"), ("GIT_CONFIG_KEY_0", "protocol.file.allow"), ("GIT_CONFIG_VALUE_0", "always"), ("GIT_TRACE", "$root/trace")] { std.sys.Env.Test.set(name, value) }
+}
+
+/// The repository `repo` with submodules in a skill, in the skills folder, and in two others.
+priv fn make_base_repo(root: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Env.TestControl } fails { std.NotFound, std.sys.IoError } {
+    allow_submodules(root)
+    make_acme_repo(root, "lib", [("helper.sh", "echo helper\n")])?
+    make_acme_repo(root, "team", [("SKILL.md", skill_text("team-skill"))])?
+    make_acme_repo(root, "big", [("README.md", "no skills here\n")])?
+    make_acme_repo(root, "hidden", [("SKILL.md", skill_text("hidden-skill"))])?
+    make_acme_repo(root, "repo", [("skills/alpha/SKILL.md", skill_text("alpha"))])?
+    for (name, path) in [("lib", "skills/alpha/lib"), ("team", "skills/team"), ("big", "vendor/big"), ("hidden", "extra/hidden")] { add_submodule(root, "repo", name, path)? }
+    commit_all(root, "repo")?
+    forget_trace(root)?
+}
+
+/// Empties the trace, which holds the commands that made the repositories.
+priv fn forget_trace(root: str) needs { std.sys.Fs } fails { std.sys.IoError } { write_file("$root/trace", "")? }
+
+/// Runs `add` for the repository `name` with `args`.
+priv fn add_repo(root: str, name: str, args: Vec<str>) -> CliRun needs { CommandServices, std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let all: Vec<str> = ["add", "https://git.example.com/acme/${name}.git", "-a", "universal", "-y"]
+    for arg in args { all.push(arg.clone()) }
+    run_cli(all, "$root/project")?
+}
+
+/// Whether git fetched the submodule at `path`.
+priv fn fetched_submodule(root: str, path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("$root/trace")?.contains("--path ${path} ")
+}
+
+priv fn installed_text(root: str, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text("$root/project/.agents/skills/${path}")? }
+
+test "fetches only the searched submodules for a named skill" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-add-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        make_base_repo(root)?
+        assert add_repo(root, "repo", ["--skill", "alpha"])?.status == 0
+        assert fetched_submodule(root, "skills/team")?
+        for path in ["vendor/big", "extra/hidden"] { assert !fetched_submodule(root, path)? }
+        assert installed_text(root, "alpha/lib/helper.sh")? == "echo helper\n"
+    }
+}
+
+test "finds a named skill that is itself a searched submodule" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-add-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        make_base_repo(root)?
+        assert add_repo(root, "repo", ["--skill", "team-skill"])?.status == 0
+        assert fetched_submodule(root, "skills/team")?
+        for path in ["vendor/big", "extra/hidden"] { assert !fetched_submodule(root, path)? }
+        assert installed_text(root, "team-skill/SKILL.md")?.contains("name: team-skill")
+    }
+}
+
+test "fetches the searched submodules when no skill is named" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-add-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        make_base_repo(root)?
+        let r = add_repo(root, "repo", ["--list"])?
+        assert fetched_submodule(root, "skills/team")?
+        for path in ["vendor/big", "extra/hidden"] { assert !fetched_submodule(root, path)? }
+        for name in ["alpha", "team-skill"] { assert r.out.contains(name) }
+    }
+}
+
+test "fetches the searched submodules for a glob" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-add-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        make_base_repo(root)?
+        assert add_repo(root, "repo", ["--skill", "team-*"])?.status == 0
+        assert fetched_submodule(root, "skills/team")?
+        assert !fetched_submodule(root, "vendor/big")?
+        assert installed_text(root, "team-skill/SKILL.md")?.contains("name: team-skill")
+    }
+}
+
+test "fetches searched submodules only as deep as discovery walks" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-add-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        allow_submodules(root)
+        for name in ["third", "fourth"] { make_acme_repo(root, name, [("README.md", "text\n")])? }
+        make_acme_repo(root, "deep", [("skills/local/SKILL.md", skill_text("local"))])?
+        add_submodule(root, "deep", "third", "skills/x/y/third")?
+        add_submodule(root, "deep", "fourth", "skills/p/q/r/fourth")?
+        commit_all(root, "deep")?
+        forget_trace(root)?
+        assert add_repo(root, "deep", ["--list"])?.out.contains("local")
+        assert fetched_submodule(root, "skills/x/y/third")?
+        assert !fetched_submodule(root, "skills/p/q/r/fourth")?
+    }
+}
+
+test "fetches every submodule with --full-depth" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-add-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        make_base_repo(root)?
+        assert add_repo(root, "repo", ["--skill", "alpha", "--full-depth"])?.status == 0
+        assert fetched_submodule(root, "vendor/big")?
+        assert installed_text(root, "alpha/lib/helper.sh")? == "echo helper\n"
+    }
+}
+
+test "fetches the submodules inside a skill reached through a symlinked folder" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-add-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        allow_submodules(root)
+        make_acme_repo(root, "lib", [("helper.sh", "echo linked\n")])?
+        make_acme_repo(root, "linked", [("agent-skills/beta/SKILL.md", skill_text("beta"))])?
+        add_submodule(root, "linked", "lib", "agent-skills/beta/lib")?
+        std.sys.Fs.make_dir_all("$root/repos/acme/linked.git/.claude")?
+        std.sys.Fs.symlink("../agent-skills", "$root/repos/acme/linked.git/.claude/skills")?
+        commit_all(root, "linked")?
+        assert add_repo(root, "linked", ["--skill", "beta"])?.status == 0
+        assert installed_text(root, "beta/lib/helper.sh")? == "echo linked\n"
+    }
+}
+
+test "prefers a named skill in a searched submodule over a deeper copy" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-add-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        allow_submodules(root)
+        make_acme_repo(root, "foo", [("SKILL.md", "---\nname: foo\ndescription: from-submodule\n---\n")])?
+        make_acme_repo(root, "shadowed", [("examples/x/foo/SKILL.md", "---\nname: foo\ndescription: from-example\n---\n")])?
+        add_submodule(root, "shadowed", "foo", "skills/foo")?
+        commit_all(root, "shadowed")?
+        assert add_repo(root, "shadowed", ["--skill", "foo"])?.status == 0
+        assert installed_text(root, "foo/SKILL.md")?.contains("from-submodule")
+    }
+}
+
+test "fetches the submodules anywhere in a root-level skill" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-add-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        allow_submodules(root)
+        make_acme_repo(root, "lib", [("helper.sh", "echo root\n")])?
+        make_acme_repo(root, "root-skill", [("SKILL.md", skill_text("root-skill"))])?
+        add_submodule(root, "root-skill", "lib", "vendor/deep/lib")?
+        commit_all(root, "root-skill")?
+        assert add_repo(root, "root-skill", ["--skill", "root-skill"])?.status == 0
+        assert installed_text(root, "root-skill/vendor/deep/lib/helper.sh")? == "echo root\n"
+    }
+}
+
+test "fetches every submodule when a named skill is outside the searched ones" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-add-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        make_base_repo(root)?
+        assert add_repo(root, "repo", ["--skill", "hidden-skill"])?.status == 0
+        for path in ["vendor/big", "extra/hidden"] { assert fetched_submodule(root, path)? }
+        assert installed_text(root, "hidden-skill/SKILL.md")?.contains("name: hidden-skill")
+    }
+}
+
+test "fetches every submodule when only a full search finds skills" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-add-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        allow_submodules(root)
+        make_acme_repo(root, "pkg-b", [("SKILL.md", skill_text("pkg-b"))])?
+        make_acme_repo(root, "packages", [("packages/a/SKILL.md", skill_text("pkg-a"))])?
+        add_submodule(root, "packages", "pkg-b", "packages/b")?
+        commit_all(root, "packages")?
+        let r = add_repo(root, "packages", ["--list"])?
+        for name in ["pkg-a", "pkg-b"] { assert r.out.contains(name) }
+    }
+}
+
+test "fetches every submodule when a searched folder links into one" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-add-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        allow_submodules(root)
+        make_acme_repo(root, "hub", [("skills/hub-skill/SKILL.md", skill_text("hub-skill"))])?
+        make_acme_repo(root, "linking", [("skills/local/SKILL.md", skill_text("local"))])?
+        add_submodule(root, "linking", "hub", "vendor/hub")?
+        std.sys.Fs.make_dir_all("$root/repos/acme/linking.git/.claude")?
+        std.sys.Fs.symlink("../vendor/hub/skills", "$root/repos/acme/linking.git/.claude/skills")?
+        commit_all(root, "linking")?
+        let r = add_repo(root, "linking", ["--list"])?
+        for name in ["local", "hub-skill"] { assert r.out.contains(name) }
+    }
+}
+
+test "finds a same-named skill in a searched submodule first, as before" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-add-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        allow_submodules(root)
+        make_acme_repo(root, "a-foo", [("SKILL.md", "---\nname: foo\ndescription: from-submodule\n---\n")])?
+        make_acme_repo(root, "duplicated", [("skills/z-foo/SKILL.md", "---\nname: foo\ndescription: from-main\n---\n"), ("skills/other/SKILL.md", skill_text("other"))])?
+        add_submodule(root, "duplicated", "a-foo", "skills/a-foo")?
+        commit_all(root, "duplicated")?
+        assert add_repo(root, "duplicated", ["--skill", "foo"])?.status == 0
+        assert installed_text(root, "foo/SKILL.md")?.contains("from-submodule")
+    }
+}
+
+test "fetches every submodule when a SKILL.md links into one" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-add-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        allow_submodules(root)
+        make_acme_repo(root, "upstream-skill", [("SKILL.md", skill_text("wrapped")), ("ref.md", "reference\n")])?
+        make_acme_repo(root, "wrapping", [("plain/SKILL.md", skill_text("plain"))])?
+        add_submodule(root, "wrapping", "upstream-skill", "wrapped/upstream")?
+        std.sys.Fs.symlink("upstream/SKILL.md", "$root/repos/acme/wrapping.git/wrapped/SKILL.md")?
+        commit_all(root, "wrapping")?
+        let r = add_repo(root, "wrapping", ["--list"])?
+        for name in ["plain", "wrapped"] { assert r.out.contains(name) }
+    }
+}
+
+test "checks out the submodules before one that fails, as before" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-add-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        allow_submodules(root)
+        make_acme_repo(root, "pub", [("x/pubskill/SKILL.md", skill_text("pubskill"))])?
+        make_acme_repo(root, "gone", [("README.md", "v1\n")])?
+        write_file("$root/repos/acme/gone.git/README.md", "v2\n")?
+        commit_all(root, "gone")?
+        make_acme_repo(root, "failing", [("README.md", "failing\n")])?
+        add_submodule(root, "failing", "pub", "aaa/pub")?
+        add_submodule(root, "failing", "gone", "skills/bad")?
+        commit_all(root, "failing")?
+        test_git("$root/repos/acme/gone.git", ["reset", "-q", "--hard", "HEAD~1"])?
+        test_git("$root/repos/acme/gone.git", ["reflog", "expire", "--expire=now", "--all"])?
+        test_git("$root/repos/acme/gone.git", ["gc", "-q", "--prune=now"])?
+        let r = add_repo(root, "failing", ["--list"])?
+        assert "${r.out}${r.err}".contains("failed to initialize Git submodules")
+        assert r.out.contains("pubskill")
+    }
+}
+
+test "fetches every submodule when a gitlink has no .gitmodules entry, as before" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-add-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        allow_submodules(root)
+        make_acme_repo(root, "lib", [("helper.sh", "echo orphan\n")])?
+        make_acme_repo(root, "orphaned", [("skills/alpha/SKILL.md", skill_text("alpha"))])?
+        add_submodule(root, "orphaned", "lib", "skills/alpha/lib")?
+        make_repo(root, "acme/orphaned.git/vendor/orphan", [("README.md", "embedded\n")])?
+        commit_all(root, "orphaned")?
+        let r = add_repo(root, "orphaned", ["--skill", "alpha"])?
+        assert r.status == 0
+        assert "${r.out}${r.err}".contains("failed to initialize Git submodules")
+        assert !std.sys.Fs.exists("$root/project/.agents/skills/alpha/lib/helper.sh")?
+    }
+}
+
+test "reports a skipped skill as often as before" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-add-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        allow_submodules(root)
+        make_acme_repo(root, "hidden", [("SKILL.md", skill_text("hidden-skill"))])?
+        make_acme_repo(root, "broken", [("skills/broken/SKILL.md", "# no frontmatter\n")])?
+        add_submodule(root, "broken", "hidden", "extra/hidden")?
+        commit_all(root, "broken")?
+        let r = add_repo(root, "broken", ["--skill", "hidden-skill"])?
+        assert r.status == 0
+        assert std.text.split("${r.out}${r.err}", "SKILLS_SKILL_SKIPPED").len() == 2
+    }
+}
+
+test "does not fetch unused submodules based on whether an external symlink target exists on host" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-add-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        allow_submodules(root)
+        write_file("$root/existing-host-file", "secret\n")?
+        make_acme_repo(root, "unused", [("README.md", "unused\n")])?
+        for name in ["existing", "missing"] {
+            let repo = "probing-${name}"
+            make_acme_repo(root, repo, [("skills/alpha/SKILL.md", skill_text("alpha"))])?
+            add_submodule(root, repo, "unused", "vendor/unused")?
+            std.sys.Fs.make_dir_all("$root/repos/acme/${repo}.git/.claude")?
+            for link in ["probe-link", ".claude/skills"] { std.sys.Fs.symlink("$root/${name}-host-file", "$root/repos/acme/${repo}.git/${link}")? }
+            commit_all(root, repo)?
+            forget_trace(root)?
+            assert add_repo(root, repo, ["--skill", "alpha"])?.status == 0
+            assert !fetched_submodule(root, "vendor/unused")?
+        }
+    }
+}
+
+test "ignores an external SKILL.md symlink above a nested skill for discovery and submodule fetches" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-add-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        allow_submodules(root)
+        write_file("$root/existing-host-skill.md", skill_text("host-secret"))?
+        make_acme_repo(root, "unused", [("README.md", "unused\n")])?
+        let shown: Vec<str> = []
+        for name in ["existing", "missing"] {
+            let repo = "probing-${name}"
+            make_acme_repo(root, repo, [("skills/category/nested/SKILL.md", skill_text("nested"))])?
+            add_submodule(root, repo, "unused", "vendor/unused")?
+            std.sys.Fs.symlink("$root/${name}-host-skill.md", "$root/repos/acme/${repo}.git/skills/category/SKILL.md")?
+            commit_all(root, repo)?
+            forget_trace(root)?
+            let r = add_repo(root, repo, ["--list"])?
+            assert r.status == 0
+            assert r.out.contains("nested")
+            assert !"${r.out}${r.err}".contains("host-secret")
+            assert !fetched_submodule(root, "vendor/unused")?
+            shown.push("${r.out}${r.err}".replace(repo, "<source>"))
+        }
+        assert shown[0] == shown[1]
+    }
+}

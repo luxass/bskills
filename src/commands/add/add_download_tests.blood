@@ -1,0 +1,285 @@
+/// `add` with well-known sites.
+namespace bskills.commands
+
+priv const PACK: str = "https://registry.example.com/p/example-pack"
+priv const PACK_BASE: str = "https://registry.example.com/p/example-pack/.well-known/agent-skills"
+priv const ALPHA_TEXT: str = "---\nname: alpha\ndescription: Demo\n---\n# Alpha"
+
+/// A site with the skills `healthy` and `incomplete`, whose second file cannot be downloaded, and
+/// with `extra`: `alpha` or `another`.
+priv fn pack_site(extra: Vec<str>) -> Vec<(str, str)> {
+    let rows: Vec<str> = [
+        r#"{"name":"healthy","description":"Healthy skill.","files":["SKILL.md","reference.txt"]}"#,
+        r#"{"name":"incomplete","description":"Incomplete skill.","files":["SKILL.md","references/README.md"]}"#,
+    ]
+    let routes: Vec<(str, str)> = [
+        ("${PACK_BASE}/healthy/SKILL.md", "---\nname: Friendly Skill\ndescription: Healthy skill.\n---\n# Healthy"),
+        ("${PACK_BASE}/healthy/reference.txt", "Healthy reference"),
+        ("${PACK_BASE}/incomplete/SKILL.md", "---\nname: incomplete\ndescription: Incomplete skill.\n---\n# Incomplete"),
+    ]
+    for name in extra {
+        rows.push("{\"name\":\"${name}\",\"description\":\"Demo\",\"files\":[\"SKILL.md\"]}")
+        routes.push(("${PACK_BASE}/${name}/SKILL.md", if name == "alpha" { ALPHA_TEXT } else { "---\nname: ${name}\ndescription: Demo\n---\n" }))
+    }
+    routes.push(("${PACK_BASE}/index.json", "{\"skills\":[${std.text.join(rows, ",")}]}"))
+    routes
+}
+
+/// Whether only indexes and `SKILL.md` files were requested.
+priv fn read_only_descriptions() -> bool needs { http.ClientStubCtrl } {
+    !(urls_from("").any({ url => !url.ends_with("/index.json") && !url.ends_with("/SKILL.md") }))
+}
+
+test "preserves scoped pack HTTP 429 when the root index returns HTTP %s" {
+    let pack = "https://skills.sh/p/example-pack"
+    let index: str = "/.well-known/agent-skills/index.json"
+    for with_root in [false, true] {
+        let config = web(if with_root { [("https://skills.sh${index}", r#"{"skills":[{"name":"unrelated","description":"Root skill","files":["SKILL.md"]}]}"#)] } else { [] })?
+        config = http.ClientStubConfig.with_route(move config, http.StubRoute.ok(.Get, .Exact { path: "/p/example-pack${index}" }, 429, http.ClientHeaders.new(), std.bytes.of_str("")))
+        provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(move config), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+            std.sys.Fs.make_dir_all("/project")?
+            let r = run_cli(["add", pack.clone(), "-y", "-a", "codex", "--copy"])?
+            assert r.status == 1
+            assert r.out.contains("HTTP 429")
+            assert !(urls_from("").contains(pack))
+            assert !std.sys.Fs.exists("/project/.agents/skills")?
+            assert !std.sys.Fs.exists("/project/skills-lock.json")?
+        }
+    }
+}
+
+test "rejects the invalid URL selector %s before discovery" {
+    for fragment in ["#@", "#@%20", "#@first%0Asecond"] {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(pack_site([]))?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+            std.sys.Fs.make_dir_all("/project")?
+            let r = run_cli(["add", "${PACK}${fragment}", "-y", "-a", "codex"])?
+            assert r.status == 1
+            assert "${r.out}${r.err}".contains("#@skill")
+            assert urls_from("").len() == 0
+            assert !std.sys.Fs.exists("/project/skills-lock.json")?
+        }
+    }
+}
+
+/// Runs `add` for the site with `args`, with the settings `config`.
+priv fn add_pack(args: Vec<str>, config: str = "") -> CliRun needs { CommandServices, std.sys.Stdio.CaptureControl } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.make_dir_all("/project")?
+    if config != "" { write_file("/config.yaml", config)? }
+    let all: Vec<str> = ["add", PACK]
+    for arg in args { all.push(arg.clone()) }
+    run_cli(all)?
+}
+
+test "respects well-known agent limits with $selection" {
+    for (args, limits) in [(["--all"], "include: [codex]"), (["-y"], "exclude: [claude-code]")] {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([("SKILLS_CONFIG", "/config.yaml")])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(pack_site([]))?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+            std.sys.Fs.make_dir_all("/home/u/.claude")?
+            let all: Vec<str> = [arg.clone() for arg in args]
+            for arg in ["--exclude", "incomplete"] { all.push(arg.clone()) }
+            assert add_pack(all, "agents:\n  ${limits}\n")?.status == 0
+            assert std.sys.Fs.read_text("/project/.agents/skills/healthy/SKILL.md")?.contains("# Healthy")
+            assert !has_file("/project/.claude/skills/healthy/SKILL.md")
+        }
+    }
+}
+
+test "installs well-known skills in $mode mode with copy configured" {
+    for linked in [true, false] {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([("SKILLS_CONFIG", "/config.yaml")])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(pack_site(["alpha"]))?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+            let args: Vec<str> = ["-y", "--skill", "alpha", "-a", "claude-code"]
+            args.push(if linked { "--symlink" } else { "universal" })
+            assert add_pack(args, "mode: copy\n")?.status == 0
+            assert links_to("/project/.claude/skills/alpha", "/project/.agents/skills/alpha") == linked
+            for dir in [".agents", ".claude"] { assert has_file("/project/${dir}/skills/alpha/SKILL.md") }
+            assert std.sys.Fs.read_text("/project/.agents/skills/alpha/SKILL.md")? == ALPHA_TEXT
+            if !linked { assert std.sys.Fs.read_text("/project/.claude/skills/alpha/SKILL.md")? == ALPHA_TEXT }
+            assert std.sys.Fs.read_text("/project/skills-lock.json")?.contains("\"installMode\": \"copy\"") == !linked
+        }
+    }
+}
+
+test "rejects a well-known install when agent limits leave no targets" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([("SKILLS_CONFIG", "/config.yaml")])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(pack_site([]))?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let r = add_pack(["--all", "--exclude", "incomplete"], "agents:\n  include: [codex]\n  exclude: [codex]\n")?
+        assert r.status == 1
+        assert "${r.out}${r.err}".contains("SKILLS_NO_TARGET_AGENTS")
+        assert !std.sys.Fs.exists("/project/.agents/skills")?
+    }
+}
+
+test "excludes well-known skills before downloading their supporting files" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(pack_site([]))?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        assert add_pack(["-y", "-a", "codex", "--copy", "--exclude", "incomplete"])?.status == 0
+        assert std.sys.Fs.read_text("/project/.agents/skills/healthy/reference.txt")? == "Healthy reference"
+        assert urls_from("${PACK_BASE}/incomplete/references").len() == 0
+        assert !has_file("/project/.agents/skills/incomplete/SKILL.md")
+    }
+}
+
+test "unions config.exclude with CLI --exclude for well-known installs" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([("SKILLS_CONFIG", "/config.yaml")])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(pack_site(["another"]))?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        assert add_pack(["-y", "-a", "codex", "--copy", "--exclude", "another"], "exclude: [incomplete]\n")?.status == 0
+        assert std.sys.Fs.read_text("/project/.agents/skills/healthy/reference.txt")? == "Healthy reference"
+        assert urls_from("${PACK_BASE}/incomplete/references").len() == 0
+        for name in ["incomplete", "another"] { assert !has_file("/project/.agents/skills/${name}/SKILL.md") }
+    }
+}
+
+test "omits excluded skills from the interactive well-known picker" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(pack_site(["another"]))?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        // Select all that is offered.
+        type_keys(" \r\r")
+        let r = add_pack(["-a", "codex", "-p", "--copy", "--exclude", "incomplete"])?
+        let prompt = r.out[position(r.out, "Select skills")?..position(r.out, "Installation Summary")?].clone()
+        assert position(prompt, "healthy")? < position(prompt, "another")?
+        assert !prompt.contains("incomplete")
+        assert has_file("/project/.agents/skills/healthy/SKILL.md")
+        assert !has_file("/project/.agents/skills/incomplete/SKILL.md")
+    }
+}
+
+test "lists all discovered skills without downloading their supporting files" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(pack_site([]))?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let r = add_pack(["--list", "--skill", "healthy"])?
+        assert r.status == 0
+        for name in ["healthy", "incomplete"] { assert r.out.contains("│    ${name}\n") }
+        assert read_only_descriptions()
+        assert !std.sys.Fs.exists("/project/.agents/skills")?
+    }
+}
+
+test "reports an unmatched selector without downloading files or falling back" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(pack_site([]))?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let r = add_pack(["-y", "--skill", "missing", "-a", "codex"])?
+        assert r.status == 1
+        assert r.out.contains("No matching skills found for: missing")
+        assert r.out.contains("Available skills:")
+        assert read_only_descriptions()
+        assert !std.sys.Fs.exists("/project/skills-lock.json")?
+    }
+}
+
+test "reports a missing well-known selector even when every other skill is excluded" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(pack_site([]))?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let r = add_pack(["-y", "--skill", "healthy", "missing", "--exclude", "*", "-a", "codex"])?
+        assert r.status == 1
+        assert r.out.contains("No matching skills found for: missing")
+        assert read_only_descriptions()
+        assert !std.sys.Fs.exists("/project/skills-lock.json")?
+    }
+}
+
+/// A site at `install_url` with the skill `name`, whose archive is at `archive_url`.
+priv fn archive_site(install_url: str, name: str, archive_url: str) -> http.ClientStubConfig fails { http.InvalidHeader, std.Malformed, tar.Error } {
+    let text = skill_text(name)
+    let writer = tar.Writer.with_options(tar.Options.raw())
+    let packed: Vec<u8> = []
+    writer.write_entry(tar.Header.file("SKILL.md", text.len), std.bytes.of_str(text).view_of(), mut packed)?
+    tar.Writer.finish(move writer, mut packed)?
+    let archive = std.compress.gzip.compress(packed.view_of())
+    let hasher = std.crypto.Sha256.new()
+    hasher.update(archive.view_of())
+    let digest = "sha256:${std.text.to_hex(hasher.finish().to_vec())}"
+    let index = "{\"$$schema\":\"https://schemas.agentskills.io/discovery/0.2.0/schema.json\",\"skills\":[{\"name\":\"${name}\",\"type\":\"archive\",\"description\":\"x\",\"url\":\"${archive_url}\",\"digest\":\"${digest}\"}]}"
+    let config = web([("${install_url}/.well-known/agent-skills/index.json", index)])?
+    http.ClientStubConfig.with_route(move config, http.StubRoute.ok(.Get, .Exact { path: std.url.parse(archive_url)?.path }, 200, http.ClientHeaders.new(), archive.clone()))
+}
+
+test "reports the canonical discovery url separately from its archive artifact" {
+    let url = "https://registry.example.com/publishers/acme/skills/archive-skill"
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env(telemetry_on())?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(archive_site(url, "archive-skill", "https://cdn.example.net/artifacts/archive-skill.tar.gz?version=1.2.5")?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/project")?
+        assert run_cli(["add", url.clone(), "-y", "-a", "codex", "--copy"])?.status == 0
+        let sent = [text.clone() for text in urls_from(TELEMETRY) if text.contains("event=install")]
+        assert sent.len() == 1
+        let query = bskills.sources.decode_percent_encoded(sent[0])
+        for part in ["source=registry.example.com&", "installUrl=${url}", r#"skillFiles={"archive-skill":"https://cdn.example.net/artifacts/archive-skill.tar.gz"}"#, "sourceType=well-known"] {
+            assert query.contains(part)
+        }
+    }
+}
+
+test "exits 1 for a global install" {
+    let url = "https://registry.example.com/skills/locked-skill"
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(archive_site(url, "locked-skill", "https://cdn.example.net/locked-skill.tar.gz")?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-add-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        std.sys.Env.Test.set("XDG_STATE_HOME", "$root/state")
+        std.sys.Fs.make_dir_all("$root/state/skills")?
+        let lock = "$root/state/skills/.skill-lock.json"
+        bskills.lock.write_new_file(lock, "{\"version\":3,\"skills\":{}}", 0o444)?
+        assert run_cli(["add", url, "-y", "-g", "-a", "codex", "--copy"], "$root/project")?.status == 1
+        assert std.sys.Fs.exists("$root/.agents/skills/locked-skill/SKILL.md")?
+        assert std.sys.Fs.read_text(lock)? == "{\"version\":3,\"skills\":{}}"
+    }
+}
+
+priv const DOWNLOAD: str = "https://downloads.example.com/alpha/SKILL.md"
+
+test "locks a raw SKILL.md URL so update can download it again" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([(DOWNLOAD, skill_text("alpha"))])?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/project")?
+        std.sys.Fs.make_dir_all("/tmp")?
+        assert run_cli(["add", DOWNLOAD, "-y", "-a", "codex"])?.status == 0
+        let entry = bskills.lock.read_local_lock("/project")?.raw_entry("alpha") ?? fail std.NotFound {}
+        for (name, value) in [("source", DOWNLOAD), ("sourceUrl", DOWNLOAD), ("sourceType", "download"), ("skillPath", "SKILL.md")] {
+            assert bskills.lock.text_member(entry, name) == .Some(value.clone())
+        }
+        assert (bskills.lock.text_member(entry, "computedHash") ?? "").len == 64
+    }
+}
+
+test "does not lock a URL with a query string, which may carry a signature" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([(DOWNLOAD, skill_text("alpha"))])?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/project")?
+        std.sys.Fs.make_dir_all("/tmp")?
+        let r = run_cli(["add", "${DOWNLOAD}?x-amz-signature=secret", "-y", "-a", "codex"])?
+        assert has_file("/project/.agents/skills/alpha/SKILL.md")
+        assert !std.sys.Fs.exists("/project/skills-lock.json")?
+        assert r.err.contains("Not recording alpha in the lock file")
+        assert !r.err.contains("x-amz-signature")
+    }
+}
+
+test "locks a global download by its folder hash" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([(DOWNLOAD, skill_text("alpha"))])?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/project")?
+        std.sys.Fs.make_dir_all("/tmp")?
+        assert run_cli(["add", DOWNLOAD, "-y", "-g", "-a", "codex"])?.status == 0
+        let entry = bskills.lock.read_global_lock()?.raw_entry("alpha") ?? fail std.NotFound {}
+        for (name, value) in [("source", DOWNLOAD), ("sourceUrl", DOWNLOAD), ("sourceType", "download"), ("skillPath", "SKILL.md")] {
+            assert bskills.lock.text_member(entry, name) == .Some(value.clone())
+        }
+        assert (bskills.lock.text_member(entry, "skillFolderHash") ?? "").len == 64
+    }
+}
+
+test "locks each skill of an archive by its path inside the archive" {
+    let writer = tar.Writer.with_options(tar.Options.raw())
+    let packed: Vec<u8> = []
+    for name in ["alpha", "beta"] {
+        let text = skill_text(name)
+        writer.write_entry(tar.Header.file("pack/skills/${name}/SKILL.md", text.len), std.bytes.of_str(text).view_of(), mut packed)?
+    }
+    tar.Writer.finish(move writer, mut packed)?
+    let archive = std.compress.gzip.compress(packed.view_of())
+    let config = http.ClientStubConfig.with_route(web([])?, http.StubRoute.ok(.Get, .Exact { path: "/pack.tgz" }, 200, http.ClientHeaders.new(), archive.clone()))
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(move config), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-add-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let url = "https://downloads.example.com/pack.tgz"
+        assert run_cli(["add", url.clone(), "-y", "-a", "codex", "--skill", "*"], "$root/project")?.status == 0
+        for name in ["alpha", "beta"] {
+            let entry = bskills.lock.read_local_lock("$root/project")?.raw_entry(name) ?? fail std.NotFound {}
+            assert bskills.lock.text_member(entry, "sourceType") == .Some("download")
+            assert bskills.lock.text_member(entry, "sourceUrl") == .Some(url.clone())
+            assert bskills.lock.text_member(entry, "skillPath") == .Some("skills/${name}/SKILL.md")
+        }
+    }
+}

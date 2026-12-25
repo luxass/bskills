@@ -2,6 +2,7 @@
 /// works like `skills add`, unless `lock_only` is set, as for the old `experimental_install`.
 namespace bskills.commands
 
-pub fn run_install(mut _ctx: Context, _args: Vec<str>, _lock_only: bool) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+pub fn run_install(mut ctx: Context, args: Vec<str>, lock_only: bool) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    if !lock_only && parse_add_options(args).sources.len() > 0 { return run_add(mut ctx, args)? }
     fail not_ported("install")
 }

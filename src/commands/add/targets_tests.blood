@@ -1,0 +1,23 @@
+namespace bskills.commands
+
+test "installs to every agent without a terminal when none is detected, and to the named ones otherwise" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/work")?
+        let ctx = new_context([], "/work", "1.0.0")?
+        let named = ctx.choose_target_agents(AgentRequest { agents: ["claude-code"], yes: true })?
+        assert named.agents == ["claude-code"]
+        // `explicit` is only for a choice that the user made in a prompt.
+        assert !named.explicit
+        let every = ctx.choose_target_agents(AgentRequest { agents: [], yes: true })?
+        assert every.automatic == .Some(.All)
+        assert every.agents.len() == bskills.agents.get_agent_ids().len()
+        let refused: Result<(), bskills.core.Diag> = try ctx.validate_requested_agents(["no-such-agent"])
+        assert refused is .Err(_)
+    }
+}
+
+test "gives each subagent of Eve its own target" {
+    let targets = build_install_targets(["codex", "eve"], [.None, .Some("research")])
+    assert [target.key() for target in targets].len() == 3
+    assert targets.any({ target => target.subagent == .Some("research") })
+}

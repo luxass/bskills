@@ -150,16 +150,20 @@ pub fn find_category_dir_skills(path: str) -> Vec<str> needs { std.sys.Fs } {
     names
 }
 
-/// Refuses to touch a category folder, because replacing it would delete the skills inside.
-priv fn assert_not_category_dir(path: str) needs { std.sys.Fs } fails { bskills.core.Diag } {
-    let skills = find_category_dir_skills(path)
-    if skills.len() == 0 { return }
+/// The category folder `path` stands where a skill should go; `skills` are those inside it.
+pub fn category_dir_conflict(path: str, skills: Vec<str>) -> bskills.core.Diag {
     let more = if skills.len() > 8 { ", ..." } else { "" }
-    skills.truncate(8)
-    let listed = bskills.skills.sanitize_metadata(std.text.join(skills, ", "))
-    fail bskills.core.Diag {
+    let shown: Vec<str> = [skills[i].clone() for i in 0..std.num.min(skills.len(), 8)]
+    let listed = bskills.skills.sanitize_metadata(std.text.join(shown, ", "))
+    bskills.core.Diag {
         code: "SKILLS_CATEGORY_DIR_CONFLICT",
         why: "Refusing to replace $path: it is a category directory with nested skills ($listed$more). Installing would delete them.",
         fix: "Move or rename the category directory, then install again.",
     }
+}
+
+/// Refuses to touch a category folder, because replacing it would delete the skills inside.
+priv fn assert_not_category_dir(path: str) needs { std.sys.Fs } fails { bskills.core.Diag } {
+    let skills = find_category_dir_skills(path)
+    if skills.len() > 0 { fail category_dir_conflict(path, skills) }
 }
