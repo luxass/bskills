@@ -1,0 +1,23 @@
+name: Set up Blood
+description: Installs the pinned Blood toolchain. Blood is pre-alpha, so a new version is a change of its own.
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        BLOOD_VERSION: 0.0.23
+        # The commit of the tag v0.0.23. The installer checks the archive against the release's SHA-256 list.
+        INSTALLER_COMMIT: f3fc22cb0beab5bef698feaf274a7d472deb61af
+      run: |
+        set -euo pipefail
+        installer="$RUNNER_TEMP/blood-install.sh"
+        curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$installer" \
+          "https://raw.githubusercontent.com/anomalyco/blood/$INSTALLER_COMMIT/tools/install/install.sh"
+        sh "$installer" --version "$BLOOD_VERSION" --root "$HOME/.blood" </dev/null
+        echo "$HOME/.blood/bin" >>"$GITHUB_PATH"
+        "$HOME/.blood/bin/blood" --version
+        clang --version
+    # Downloads the packages of package.lock. `blood check` does not do that by itself.
+    - shell: bash
+      run: blood pkg fetch

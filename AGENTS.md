@@ -31,5 +31,8 @@ method only in its own.
 
 Before a commit: `blood check`, `blood test` and `blood lint` pass.
 
+CI runs the tests on Linux and macOS, and `tools/compare-upstream.mjs` against upstream. The live tests run nightly.
+The Blood version is in `package.blood` and `.github/actions/setup-blood/action.yml`; change both together.
+
 `node tools/live-tests.mjs --skip-unreachable -- <program>` runs upstream's e2e cases on a built program with live
 sources. Run it after changes to fetching, installing or lock files. A `SKIPPED` case was not verified.

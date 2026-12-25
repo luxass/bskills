@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+      - run: blood check
+      - run: blood test --slowest 5
+      - run: blood build bskills.main -o ./bskills
+      - run: ./bskills --version
+      # Some findings are known, so this only reports.
+      - name: blood lint (report only)
+        if: runner.os == 'Linux'
+        run: blood lint || true
+
+  # Runs the same commands through upstream and bskills, and compares files, exit codes and JSON.
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # The commit that bskills follows; see AGENTS.md.
+      UPSTREAM_COMMIT: cf40f6eb937e8ec9212250622e95d59b276f6802
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - id: upstream
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          # Outside the checkout: Blood refuses a package folder that holds symbolic links, as node_modules does.
+          path: ${{ runner.temp }}/upstream
+          key: upstream-${{ runner.os }}-node24-${{ env.UPSTREAM_COMMIT }}
+      - name: Build upstream
+        if: steps.upstream.outputs.cache-hit != 'true'
+        run: |
+          git init -q "$RUNNER_TEMP/upstream"
+          cd "$RUNNER_TEMP/upstream"
+          git fetch -q --depth 1 https://github.com/vercel-labs/skills.git "$UPSTREAM_COMMIT"
+          git checkout -q FETCH_HEAD
+          corepack enable
+          pnpm install --frozen-lockfile --ignore-scripts
+          pnpm build
+      - run: blood build bskills.main -o ./bskills
+      - run: node tools/compare-upstream.mjs "$RUNNER_TEMP/upstream/bin/cli.mjs" ./bskills

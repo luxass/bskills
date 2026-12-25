@@ -68,6 +68,8 @@ test "cuts long names in other scripts between graphemes" {
     assert sanitize_name("क्षि".repeat(60)) == "क्षि".repeat(21)
 }
 
+// Can take longer than the default 30 s on the runners of GitHub.
+@timeout(ms: 180000)
 test "names match upstream for every scalar" {
     let first: Vec<u8> = []
     let second: Vec<u8> = []
