@@ -58,9 +58,9 @@ pub fn Palette.start_text(palette: Palette) -> str { palette.start("38;5;145") }
 pub fn Palette.start_cyan(palette: Palette) -> str { palette.start("36") }
 pub fn Palette.start_yellow(palette: Palette) -> str { palette.start("33") }
 
-/// The six greys of the logo, light to dark.
-pub fn Palette.logo_grays(palette: Palette) -> Vec<str> {
-    [palette.start("38;5;${code}") for code in [250u64, 248, 245, 243, 240, 238]]
+/// The six reds of the logo, light to dark.
+pub fn Palette.logo_reds(palette: Palette) -> Vec<str> {
+    [palette.start("38;5;${code}") for code in [210u64, 203, 196, 160, 124, 88]]
 }
 
 /// Moves the cursor to the start of the line and erases it; "" when standard output is no terminal.
