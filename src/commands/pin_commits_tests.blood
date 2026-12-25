@@ -4,7 +4,7 @@ namespace bskills.commands
 priv const PIN_SOURCE: str = "https://git.example.com/owner/skills.git"
 
 /// Commits a new text for the skills `names` in the test repository. Answers the commit.
-priv fn publish(root: str, body: str, names: Vec<str> = ["alpha"]) -> str
+priv fn publish_locked_skills(root: str, body: str, names: Vec<str> = ["alpha"]) -> str
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.NotFound, std.sys.IoError, std.Malformed } {
     let dir = "${root}/repos/owner/skills.git"
     if !path_exists("${dir}/.git") {
@@ -67,11 +67,11 @@ test "restores an old pin even when the branch tip is too recent to use" {
         use_temp_home(root, path)?
         let project = "$root/project"
         std.sys.Env.Test.set("GIT_COMMITTER_DATE", "2020-01-01T00:00:00Z")
-        publish(root, "old pin")?
+        publish_locked_skills(root, "old pin")?
         std.sys.Env.Test.unset("GIT_COMMITTER_DATE")
         set_commit_age(root, "10080")?
         assert add_alpha(project)? == 0
-        publish(root, "recent tip")?
+        publish_locked_skills(root, "recent tip")?
         // The tip itself is refused.
         take_output()?
         assert add_alpha("$root/other")? == 1
@@ -91,7 +91,7 @@ test "checks the resolved commit before restoring a Git skill" {
         use_temp_home(root, path)?
         let project = "$root/project"
         set_commit_age(root, "0")?
-        publish(root, "v1")?
+        publish_locked_skills(root, "v1")?
         assert add_alpha(project)? == 0
         let before = std.sys.Fs.read_text("$project/skills-lock.json")?
         set_commit_age(root, "1440")?
@@ -112,7 +112,7 @@ test "only backfills a missing commit when the policy allows it" {
         let root = td.path().clone()
         use_temp_home(root, path)?
         let project = "$root/project"
-        let commit = publish(root, "v1")?
+        let commit = publish_locked_skills(root, "v1")?
         assert add_alpha(project)? == 0
         drop_commits(project)?
         set_commit_age(root, "60")?
@@ -135,13 +135,13 @@ test "install records missing commits only for matching skills and is idempotent
         use_temp_home(root, path)?
         let project = "$root/project"
         let repo = "$root/repos/owner/skills.git"
-        publish(root, "v1", ["alpha", "outdated", "edited", "missing", "partial"])?
+        publish_locked_skills(root, "v1", ["alpha", "outdated", "edited", "missing", "partial"])?
         test_git(repo, ["branch", "stable"])?
         std.sys.Fs.make_dir_all("$project/.claude")?
         assert add_in(project, ["$PIN_SOURCE#stable", "-a", "universal", "claude-code", "--copy", "-y"])? == 0
-        publish(root, "main changed")?
+        publish_locked_skills(root, "main changed")?
         test_git(repo, ["checkout", "-q", "stable"])?
-        let stable = publish(root, "stable changed", ["outdated"])?
+        let stable = publish_locked_skills(root, "stable changed", ["outdated"])?
         drop_commits(project)?
         let edited_copy = "$project/.claude/skills/edited/SKILL.md"
         let edit = std.text.replace(restored_text(project, "edited")?, "name: edited", "name: locally-renamed")
@@ -178,11 +178,11 @@ test "experimental_sync: restores the locked commit under --frozen-lockfile afte
         use_temp_home(root, path)?
         let project = "$root/project"
         declare_project(project, [], "[\"$PIN_SOURCE\"]")?
-        let v1 = publish(root, "v1")?
+        let v1 = publish_locked_skills(root, "v1")?
         assert sync_in(project, ["-y", "-a", "universal", "--no-frozen-lockfile"])?.status == 0
         assert locked(project, "alpha")?.commit == .Some(v1)
         let before = std.sys.Fs.read_text("$project/skills-lock.json")?
-        publish(root, "v2")?
+        publish_locked_skills(root, "v2")?
         std.sys.Fs.remove_tree("$project/.agents")?
         assert sync_in(project, ["-y", "-a", "universal", "--frozen-lockfile"])?.status == 0
         assert restored_text(project, "alpha")?.contains("v1")
@@ -199,9 +199,9 @@ test "experimental_sync: still fails when a requested skill is missing from the 
         use_temp_home(root, path)?
         let project = "$root/project"
         declare_project(project, [], "[{\"source\":\"$PIN_SOURCE\",\"skills\":[\"alpha\"]}]")?
-        publish(root, "v1")?
+        publish_locked_skills(root, "v1")?
         assert sync_in(project, ["-y", "-a", "universal", "--no-frozen-lockfile"])?.status == 0
-        publish(root, "v2", ["beta"])?
+        publish_locked_skills(root, "v2", ["beta"])?
         declare_project(project, [], "[{\"source\":\"$PIN_SOURCE\",\"skills\":[\"alpha\",\"beta\"]}]")?
         let run = sync_in(project, ["-y", "-a", "universal", "--frozen-lockfile"])?
         assert run.status == 1

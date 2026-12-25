@@ -1,0 +1,386 @@
+/// `migrate` on real folders. Mirrors upstream's `src/commands/migrate.test.ts`.
+namespace bskills.commands
+
+/// The machine as a command in `cwd` sees it.
+priv fn migrate_host(cwd: str) -> bskills.agents.Host needs { CommandServices } fails { bskills.core.Diag } { new_context([], cwd, "1.0.0")?.host }
+
+/// Plans the project in `cwd`.
+priv fn plan_project(cwd: str, all: bool = false) -> MigrationPlan needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    plan_legacy_migration(migrate_host(cwd)?, PlanMigrationOptions { global: false, all })?
+}
+
+/// The kind, skill and paths of `actions`, without the identities.
+priv fn steps_of(actions: Vec<MigrateAction>) -> Vec<(MigrateActionKind, str, str, str)> {
+    [(action.kind, action.skill.clone(), action.from.clone(), action.to.clone()) for action in actions]
+}
+
+test "unlinks redundant canonical symlinks while skipping external, dangling, and escaping symlinks" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-migrate-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        let canonical = "$project/.agents/skills"
+        let alpha = put_removable(canonical, "alpha")?
+        let windsurf = "$project/.windsurf/skills"
+        put_link(alpha, "$windsurf/alpha")?
+        let outside = put_removable("$root/outside", "ext-skill")?
+        put_link(outside, "$windsurf/ext-skill")?
+        put_link("$canonical/does-not-exist", "$windsurf/dangling-skill")?
+        // A linked legacy folder, a linked parent of one, and a legacy folder that is the shared one.
+        let escaped = put_removable("$root/escaped-legacy", "alpha")?
+        put_link("$root/escaped-legacy", "$project/.roo/skills")?
+        let escaped_parent = put_removable("$root/escaped-parent/skills", "alpha")?
+        put_link("$root/escaped-parent", "$project/.junie")?
+        put_link(canonical, "$project/.kiro/skills")?
+
+        let plan = plan_project(project, true)?
+        assert steps_of(plan.actions) == [(.UnlinkSymlink, "alpha", "$windsurf/alpha", alpha.clone())]
+        assert plan.actions[0].source_identity == .Some(identity_of(std.sys.Fs.lstat("$windsurf/alpha")?))
+        for name in ["ext-skill", "dangling-skill"] {
+            assert plan.skipped.contains(MigrateSkipped { reason: .ExternalSymlink, skill: name.clone(), from: "$windsurf/$name" })
+        }
+        let result = execute_migration_plan(migrate_host(project)?, plan)
+        assert result.failed.len() == 0
+        assert result.applied.len() == 1
+        assert is_gone("$windsurf/alpha")
+        assert is_symlink_at("$windsurf/ext-skill") && is_symlink_at("$windsurf/dangling-skill")
+        for skill in [alpha, outside, escaped, escaped_parent] { assert has_file("$skill/SKILL.md") }
+    }
+}
+
+test "copies missing locked skills while leaving all legacy directories intact (duplicates, conflicts, and category dirs)" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-migrate-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        let canonical = "$project/.agents/skills"
+        let (windsurf, roo, augment) = ("$project/.windsurf/skills", "$project/.roo/skills", "$project/.augment/skills")
+        let first = put_removable(roo, "copy-me", "v1")?
+        let second = put_removable(windsurf, "copy-me", "v1")?
+        let same = put_removable(canonical, "same-skill", "identical")?
+        let same_legacy = put_removable(windsurf, "same-skill", "identical")?
+        let extra_file = put_removable(augment, "same-skill", "identical")?
+        write_file("$extra_file/.notes", "user notes")?
+        let differs = put_removable(canonical, "diff-skill", "canonical version")?
+        let differs_legacy = put_removable(windsurf, "diff-skill", "edited legacy version")?
+        let category = "$project/.hermes/skills/research"
+        let nested = put_removable(category, "arxiv")?
+        lock_removable(project, ["copy-me", "same-skill", "diff-skill", "research"])?
+
+        let plan = plan_project(project)?
+        assert steps_of(plan.actions) == [(.Copy, "copy-me", first.clone(), "$canonical/copy-me")]
+        let skipped: Vec<(MigrateSkipReason, str, str, Option<str>)> = [
+            (.Duplicate, "copy-me", second.clone(), .Some("$canonical/copy-me")),
+            (.Duplicate, "same-skill", same_legacy.clone(), .Some(same.clone())),
+            (.Conflict, "same-skill", extra_file.clone(), .Some(same.clone())),
+            (.Conflict, "diff-skill", differs_legacy.clone(), .Some(differs.clone())),
+            (.CategoryDir, "research", category.clone(), .None),
+        ]
+        for (reason, skill, from, to) in skipped {
+            assert plan.skipped.contains(MigrateSkipped { reason, skill: skill.clone(), from: from.clone(), to: to.clone() })
+        }
+        let result = execute_migration_plan(migrate_host(project)?, plan)
+        assert result.failed.len() == 0
+        assert result.applied.len() == 1
+        assert std.sys.Fs.read_text("$canonical/copy-me/SKILL.md")?.contains("v1")
+        for skill in [first, second, same_legacy, nested] { assert has_file("$skill/SKILL.md") }
+        assert std.sys.Fs.read_text("$extra_file/.notes")? == "user notes"
+        assert std.sys.Fs.read_text("$differs/SKILL.md")?.contains("canonical version")
+        assert std.sys.Fs.read_text("$differs_legacy/SKILL.md")?.contains("edited legacy version")
+    }
+}
+
+test "leaves untracked copies untouched by default and copies them with --all; --dry-run writes nothing" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-migrate-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        let own = put_removable("$project/.augment/skills", "handwritten")?
+        let copy = "$project/.agents/skills/handwritten"
+        let plan = plan_project(project)?
+        assert plan.actions.len() == 0
+        assert plan.skipped == [MigrateSkipped { reason: .Untracked, skill: "handwritten", from: own.clone() }]
+
+        let action = "[{\"kind\":\"copy\",\"skill\":\"handwritten\",\"from\":\"$own\",\"to\":\"$copy\"}]"
+        let dry = cli(root, ["migrate", "--all", "--dry-run", "--json"])?
+        assert dry.status == 0
+        assert compact(dry.out)?.contains("\"dryRun\":true")
+        assert compact(dry.out)?.contains("\"actions\":$action,\"applied\":[]")
+        assert has_file("$own/SKILL.md")
+        assert is_gone("$project/.agents")
+
+        let done = cli(root, ["migrate", "--all", "-y", "--json"])?
+        assert done.status == 0
+        assert compact(done.out)?.contains("\"applied\":$action")
+        assert has_file("$own/SKILL.md")
+        assert has_file("$copy/SKILL.md")
+    }
+}
+
+test "excludes active agent directories from getMigratableLegacySkillsDirs" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-migrate-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        let global = bskills.agents.migratable_legacy_skills_dirs(true, migrate_host(project)?)
+        for dir in [".gemini/config", ".claude", ".agents", ".snowflake/cortex"] { assert !global.contains("$root/$dir/skills") }
+        for dir in [".cursor", ".codeium/windsurf", ".forge", ".factory"] { assert global.contains("$root/$dir/skills") }
+        let local = bskills.agents.migratable_legacy_skills_dirs(false, migrate_host(project)?)
+        for dir in [".agents/skills", ".claude/skills", ".forge/skills", "skills"] { assert !local.contains("$project/$dir") }
+        for dir in [".windsurf", ".augment", ".hermes"] { assert local.contains("$project/$dir/skills") }
+    }
+}
+
+test "unlinks redundant canonical symlinks during remove and update without deleting legacy directories" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-migrate-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        let canonical = "$project/.agents/skills"
+        let (windsurf, roo) = ("$project/.windsurf/skills", "$project/.roo/skills")
+        let alpha = put_removable(canonical, "alpha", "v1")?
+        put_link(alpha, "$windsurf/alpha")?
+        let legacy_copy = put_removable(roo, "alpha", "v1")?
+        let unrelated = put_removable(roo, "keep-me", "custom")?
+        lock_removable(project, ["alpha"])?
+        let removed = remove_installed_skills(["alpha"], migrate_host(project)?, RemoveSkillsOptions { global: false, target_agents: ["codex", "windsurf"] })?
+        assert removed.results[0].error is .None
+        assert is_gone(alpha)
+        assert is_gone("$windsurf/alpha")
+        assert has_file("$legacy_copy/SKILL.md") && has_file("$unrelated/SKILL.md")
+
+        publish(root, [team_skill("beta", "# v1")])?
+        add_team(root, ["--skill", "beta", "-a", "codex"])?
+        put_link("$canonical/beta", "$windsurf/beta")?
+        let beta_copy = put_removable(roo, "beta", "v1")?
+        publish(root, [team_skill("beta", "# v2")])?
+        assert cli(root, ["update", "beta", "-p", "-y"])?.status == 0
+        assert std.sys.Fs.read_text("$canonical/beta/SKILL.md")?.contains("# v2")
+        assert is_gone("$windsurf/beta")
+        assert std.sys.Fs.read_text("$beta_copy/SKILL.md")?.contains("v1")
+
+        assert cleanup_legacy_skill_dirs(migrate_host(project)?, [], false)?.applied.len() == 0
+    }
+}
+
+test "blocks canonical destination symlink attacks (.agents/skills and .agents -> outside)" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    for linked in [".agents/skills", ".agents"] {
+        provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+            let td = std.r#test.TempDir.with_prefix("bskills-migrate-")?
+            defer { std.r#test.TempDir.close_quiet(move td) }
+            let root = td.path().clone()
+            use_temp_home(root, path)?
+            let project = "$root/project"
+            let outside = "$root/outside"
+            std.sys.Fs.make_dir_all(outside)?
+            let evil = put_removable("$project/.windsurf/skills", "evil", "payload")?
+            lock_removable(project, ["evil"])?
+            put_link(outside, "$project/$linked")?
+
+            let plan = plan_project(project, true)?
+            assert plan.actions.len() == 0
+            assert plan.skipped == [MigrateSkipped { reason: .UnsafeDestination, skill: "", from: "$project/.agents/skills" }]
+            // A plan made by hand is refused too.
+            let crafted = MigrationPlan {
+                global: false,
+                boundary_root: project.clone(),
+                canonical_dir: "$project/.agents/skills",
+                actions: [MigrateAction { kind: .Copy, skill: "evil", from: evil.clone(), to: "$project/.agents/skills/evil" }],
+            }
+            let result = execute_migration_plan(migrate_host(project)?, crafted)
+            assert result.applied.len() == 0
+            assert result.failed.len() == 1
+            assert std.sys.Fs.list(outside)?.len() == 0
+            assert has_file("$evil/SKILL.md")
+        }
+    }
+}
+
+test "blocks post-plan legacy parent symlink swaps (TOCTOU) for copy and unlink-symlink" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    for kind in [MigrateActionKind.Copy, MigrateActionKind.UnlinkSymlink] {
+        provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+            let td = std.r#test.TempDir.with_prefix("bskills-migrate-")?
+            defer { std.r#test.TempDir.close_quiet(move td) }
+            let root = td.path().clone()
+            use_temp_home(root, path)?
+            let project = "$root/project"
+            let outside = "$root/outside"
+            let canonical = "$project/.agents/skills"
+            let legacy = "$project/.windsurf/skills"
+            if kind == .Copy {
+                let _ = put_removable(legacy, "victim", "v1")?
+                lock_removable(project, ["victim"])?
+            } else {
+                put_link(put_removable(canonical, "victim", "v1")?, "$legacy/victim")?
+            }
+            let plan = plan_project(project)?
+            assert plan.actions.len() == 1
+            assert plan.actions[0].kind == kind
+
+            // The attacker puts a link to `outside` in place of the legacy folder.
+            std.sys.Fs.remove_tree(legacy)?
+            if kind == .Copy { let _ = put_removable(outside, "victim", "precious outside data")? } else {
+                put_link(put_removable("$root/target", "real", "keep")?, "$outside/victim")?
+            }
+            put_link(outside, legacy)?
+            let result = execute_migration_plan(migrate_host(project)?, plan)
+            assert result.applied.len() == 0
+            assert result.failed.len() == 1
+            if kind == .Copy {
+                assert std.sys.Fs.read_text("$outside/victim/SKILL.md")?.contains("precious outside data")
+                assert is_gone("$canonical/victim")
+            } else { assert is_symlink_at("$outside/victim") }
+        }
+    }
+}
+
+test "unlinks redundant global symlinks after update -g, but not after check" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-migrate-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        publish(root, [team_skill("beta", "# v1")])?
+        add_team(root, ["--skill", "beta", "-a", "codex", "-g"])?
+        let link = "$root/.codeium/windsurf/skills/beta"
+        put_link("$root/.agents/skills/beta", link)?
+        publish(root, [team_skill("beta", "# v2")])?
+        let _ = cli(root, ["check", "-g"])?
+        assert is_symlink_at(link)
+        assert cli(root, ["update", "-g", "-y"])?.status == 0
+        assert std.sys.Fs.read_text("$root/.agents/skills/beta/SKILL.md")?.contains("# v2")
+        assert is_gone(link)
+    }
+}
+
+test "refuses a legacy skill or a shared folder that was replaced after planning" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-migrate-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        let canonical = "$project/.agents/skills"
+        let skill = put_removable("$project/.windsurf/skills", "victim")?
+        lock_removable(project, ["victim"])?
+        let plan = plan_project(project)?
+        assert plan.actions.len() == 1
+        let host = migrate_host(project)?
+
+        // Another folder under the same name.
+        std.sys.Fs.rename(skill, "$root/aside")?
+        let _ = put_removable("$project/.windsurf/skills", "victim", "other")?
+        assert execute_migration_plan(host, plan).failed[0].error == "migration source identity changed after planning"
+        assert is_gone("$canonical/victim")
+
+        // The first folder again, but the shared folder now leads elsewhere.
+        std.sys.Fs.remove_tree(skill)?
+        std.sys.Fs.rename("$root/aside", skill)?
+        std.sys.Fs.make_dir_all("$root/outside")?
+        put_link("$root/outside", canonical)?
+        assert execute_migration_plan(host, plan).failed.len() == 1
+        assert std.sys.Fs.list("$root/outside")?.len() == 0
+
+        std.sys.Fs.remove(canonical)?
+        assert execute_migration_plan(host, plan).applied.len() == 1
+        assert has_file("$canonical/victim/SKILL.md")
+    }
+}
+
+test "refuses linked folders whose target is inside the project" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-migrate-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        let inside = "$project/docs"
+        let legacy = "$project/.windsurf/skills"
+        let _ = put_removable(legacy, "victim")?
+        std.sys.Fs.make_dir_all(inside)?
+        let host = migrate_host(project)?
+        let plan = plan_project(project, true)?
+        assert plan.actions.len() == 1
+
+        put_link(inside, "$project/.agents/skills")?
+        assert plan_project(project, true)?.skipped[0].reason == .UnsafeDestination
+        assert execute_migration_plan(host, plan).failed[0].error.contains("canonical path segment is a symlink")
+        assert std.sys.Fs.list(inside)?.len() == 0
+        std.sys.Fs.remove("$project/.agents/skills")?
+
+        // The skill keeps its identity, but the folder above it is now a link.
+        std.sys.Fs.rename(legacy, "$inside/skills")?
+        put_link("$inside/skills", legacy)?
+        assert plan_project(project, true)?.actions.len() == 0
+        assert execute_migration_plan(host, plan).failed[0].error.contains("source ancestor is a symlink")
+        assert is_gone("$project/.agents/skills/victim")
+    }
+}
+
+test "copies permissions and links as they are" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-migrate-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        let skill = put_removable("$project/.windsurf/skills", "tools")?
+        write_file("$skill/private/run.sh", "echo")?
+        put_link("../../nowhere", "$skill/link")?
+        test_chmod("750", "$skill/private/run.sh")?
+        test_chmod("500", "$skill/private")?
+        let r = cli(root, ["migrate", "--all", "-y"])?
+        let copy = "$project/.agents/skills/tools"
+        assert r.status == 0
+        let dir_mode: u16 = std.sys.Fs.lstat("$copy/private")?.mode
+        let file_mode: u16 = std.sys.Fs.lstat("$copy/private/run.sh")?.mode
+        // Writable again, so that the temporary folder can be removed.
+        for dir in [skill, copy.clone()] { test_chmod("700", "$dir/private")? }
+        assert (dir_mode & 0o777) == 0o500
+        assert (file_mode & 0o777) == 0o750
+        assert std.sys.Fs.read_link("$copy/link")? == "../../nowhere"
+    }
+}
+
+test "says why a conflict was skipped, with and without something to migrate" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-migrate-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        let _ = put_removable("$project/.agents/skills", "same", "one")?
+        let _ = put_removable("$project/.windsurf/skills", "same", "two")?
+        assert cli(root, ["migrate", "--all", "-y"])?.out.contains("Skipped 1 conflict (different content already exists in ~/project/.agents/skills):")
+        let _ = put_removable("$project/.windsurf/skills", "other")?
+        assert cli(root, ["migrate", "--all", "-y"])?.out.contains("Skipped 1 conflict (canonical differs):")
+    }
+}
+
+test "plans legacy skills in the order of localeCompare" {
+    let names: Vec<str> = ["b_1", "Z", "a", "_z", "b-1", "B"]
+    bskills.lock.sort_like_locale_compare(mut names)
+    assert names == ["_z", "a", "B", "b_1", "b-1", "Z"]
+}

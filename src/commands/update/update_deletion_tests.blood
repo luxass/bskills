@@ -1,0 +1,79 @@
+/// `update` when a skill is gone from its source. These tests remove skills with the real `remove`.
+namespace bskills.commands
+
+test "keeps the lock and canonical copy when an agent path cannot be removed" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        publish_alpha(root)?
+        add_team(root, ["--skill", "alpha", "-a", "claude-code", "codex"])?
+        let shared = "$root/project/.agents/skills/alpha/SKILL.md"
+        assert std.sys.Fs.exists(shared)?
+        unpublish(root, "skills")?
+        let agent_dir = "$root/project/.claude/skills"
+        test_chmod("555", agent_dir)?
+        let r = prune(root)?
+        test_chmod("755", agent_dir)?
+        assert r.status == 1
+        assert "${r.out}${r.err}".contains("Failed to remove")
+        assert std.sys.Fs.exists(shared)?
+        assert is_kept(root, "alpha")?
+
+        assert prune(root)?.status == 0
+        assert std.sys.Fs.list(agent_dir)?.len() == 0
+        assert !std.sys.Fs.exists(shared)?
+        assert locked_names("$root/project")?.len() == 0
+    }
+}
+
+test "does not prune other skills from the same source when updating one name" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        publish_alpha(root)?
+        publish(root, [team_skill("beta")])?
+        add_team(root, ["--skill", "alpha", "beta", "-a", "claude-code"])?
+        unpublish(root, "skills")?
+        let _ = cli(root, ["update", "alpha", "-p", "-y", "--prune"])?
+        assert locked_names("$root/project")? == ["beta"]
+        assert !std.sys.Fs.exists(claude_file(root, "alpha"))?
+        assert is_kept(root, "beta")?
+    }
+}
+
+test "should prompt to remove deleted skill on global update" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone(clone_of([("skills/skill-a/SKILL.md", skill_text("skill-a"))])), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(catalog_of(["skill-a"]))?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        have_global([("skill-a", same_entry("skill-a")), ("skill-b", global_entry("skills/skill-b/SKILL.md", "def"))])?
+        type_keys("\r")
+        let r = run_cli(["update", "-g"])?
+        assert r.status == 0
+        assert r.out.contains("Would you like to remove the local copies of these deleted skills?")
+        assert !has_file("/home/u/.agents/skills/skill-b/SKILL.md")
+        assert has_file("/home/u/.agents/skills/skill-a/SKILL.md")
+        assert bskills.lock.read_global_lock()?.skill_names() == ["skill-a"]
+    }
+}
+
+test "prints only JSON when --prune removes a deleted skill" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        install_alpha(root)?
+        unpublish(root, "skills")?
+        let r = cli(root, ["update", "-p", "-y", "--prune", "--json"])?
+        assert r.status == 0
+        assert compact(r.out)?.starts_with("[{\"name\":\"alpha\",\"scope\":\"project\"")
+        assert compact(r.out)?.contains("\"reason\":\"Deleted upstream; removed by --prune\"")
+        assert !std.sys.Fs.exists(claude_file(root, "alpha"))?
+        assert locked_names("$root/project")?.len() == 0
+    }
+}

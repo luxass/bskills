@@ -1,0 +1,657 @@
+/// `skills update` and `skills check`: what they report, ask and install.
+namespace bskills.commands
+
+/// GitHub's tree of `owner/repo` with `files`, and their text. The hash of a folder is that of its
+/// `SKILL.md`, after `folder_sha`.
+priv fn catalog(files: Vec<(str, str)>) -> Vec<(str, str)> {
+    let entries: Vec<str> = []
+    let routes: Vec<(str, str)> = [(REPO_INFO, PUBLIC_REPO)]
+    for (path, text) in files {
+        entries.push("{\"path\":\"${path}\",\"type\":\"blob\",\"mode\":\"100644\",\"sha\":\"${blob_sha(text)}\"}")
+        let folder = std.path.parent(path) ?? ""
+        if folder != "" { entries.push("{\"path\":\"${folder}\",\"type\":\"tree\",\"mode\":\"040000\",\"sha\":\"${folder_sha(text)}\"}") }
+        routes.push(("https://raw.githubusercontent.com/owner/repo/HEAD/${path}", text.clone()))
+    }
+    routes.push(("${REPO_INFO}/git/trees/HEAD", "{\"sha\":\"${"a".repeat(40)}\",\"tree\":[${std.text.join(entries, ",")}]}"))
+    routes
+}
+
+priv fn folder_sha(text: str) -> str { blob_sha("folder ${text}") }
+
+/// The files `files` as a clone of `owner/repo`.
+priv fn clone_of(files: Vec<(str, str)>) -> Vec<(str, str)> { [("repo/${path}", text.clone()) for (path, text) in files] }
+
+/// A global lock entry from `source` on GitHub.
+priv fn global_entry(path: str, hash: str, more: str = "", source: str = "owner/repo") -> str {
+    "{\"source\":\"${source}\",\"sourceUrl\":\"https://github.com/${source}.git\",\"sourceType\":\"github\",${more}${if path == "" { "" } else { "\"skillPath\":\"${path}\"," }}\"skillFolderHash\":\"${hash}\",\"installedAt\":\"\",\"updatedAt\":\"\"}"
+}
+
+/// Locks `skills` globally, and puts each on disk.
+priv fn have_global(skills: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_global_entries("/home/u", skills)?
+    for (name, _) in skills { write_file("/home/u/.agents/skills/${bskills.skills.sanitize_name(name)}/SKILL.md", skill_text(name))? }
+    for dir in ["/project", "/tmp"] { std.sys.Fs.make_dir_all(dir)? }
+}
+
+/// Locks `skills` in the project, and puts each on disk.
+priv fn have_project(skills: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_lock_entries("/project", skills)?
+    for (name, _) in skills { write_file("/project/.agents/skills/${bskills.skills.sanitize_name(name)}/SKILL.md", skill_text(name))? }
+    std.sys.Fs.make_dir_all("/tmp")?
+}
+
+/// A project lock entry from `owner/repo`.
+priv fn project_entry(path: str, hash: str, more: str = "") -> str {
+    "{\"source\":\"owner/repo\",\"sourceType\":\"github\",${more}${if path == "" { "" } else { "\"skillPath\":\"${path}\"," }}\"computedHash\":\"${hash}\"}"
+}
+
+/// What the lines with `label` say after it.
+priv fn lines_after(text: str, label: str) -> Vec<str> { [std.text.split(line, label)[1].clone() for line in text.split("\n") if line.contains(label)] }
+
+priv fn installed_alpha() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(ALPHA)? }
+
+test "prints a refresh command for only the project skill that cannot be updated" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        have_project([("alpha", project_entry("", "")), ("local", project_entry("", "", "\"skillName\":\"upstream\",\"installMode\":\"copy\","))])?
+        let r = run_cli(["update", "-p", "-y"])?
+        assert lines_after(r.out, "To refresh: ") == ["npx skills add owner/repo --skill alpha -y", "npx skills add owner/repo --skill upstream --rename local --copy -y"]
+    }
+}
+
+test "omits unsafe Windows refresh commands when legacy lock names or sources contain shell metacharacters" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        have_project([
+            ("evil$$x&calc", project_entry("", "")), ("bad\\\"rename", project_entry("", "", "\"skillName\":\"upstream\",")),
+            ("safe", project_entry("", "").replace("owner/repo", "owner/repo%COMSPEC%")),
+        ])?
+        let ctx = new_context([], "/project", "1.0.0")?
+        ctx.print_legacy_project_skills(locked_skills_of(bskills.lock.read_local_lock("/project")?, false), .Windows)
+        let hints = lines_after(std.sys.Stdio.Capture.stdout_text()?, "To refresh: ")
+        assert hints.len() == 3
+        for hint in hints {
+            assert !hint.contains("npx skills add")
+            assert hint.contains("reinstall manually")
+        }
+    }
+}
+
+/// The skill `alpha` of `owner/repo`, with an older version in the lock.
+priv fn have_old_alpha() needs { std.sys.Fs } fails { std.sys.IoError } { have_project([("alpha", project_entry("skills/alpha/SKILL.md", "old"))])? }
+
+/// The clone with a new version of `alpha`.
+priv fn new_alpha() -> Vec<(str, str)> { clone_of([("skills/alpha/SKILL.md", "${skill_text("alpha")}v2\n")]) }
+
+/// An audit that reports `severity` for `alpha`, with a summary.
+priv fn alpha_audit(severity: str) -> http.ClientStubConfig fails { http.InvalidHeader, std.Malformed } {
+    audited(snyk_audit(severity).replace("\"risk\":", "\"summary\":\"Untrusted shell command execution.\",\"risk\":"))?
+}
+
+test "shows the findings and skips the update when the user declines" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([("DISABLE_TELEMETRY", "")])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone(new_alpha()), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(alpha_audit("high")?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        have_old_alpha()?
+        let lock = std.sys.Fs.read_text("/project/skills-lock.json")?
+        // Enter takes the default, which is No.
+        type_keys("\r")
+        let r = run_cli(["update", "-p"])?
+        let shown = unboxed("${r.out}${r.err}")
+        for text in ["SKILLS_AUDIT_FLAGGED", "https://skills.sh/owner/repo/alpha", "Install the update for alpha anyway?", "Skipped alpha"] { assert shown.contains(text) }
+        assert r.status == 0
+        assert installed_alpha()? == skill_text("alpha")
+        assert std.sys.Fs.read_text("/project/skills-lock.json")? == lock
+    }
+}
+
+test "installs the update with a warning and no prompt under --yes" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([("DISABLE_TELEMETRY", "")])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone(new_alpha()), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(alpha_audit("high")?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        have_old_alpha()?
+        std.sys.Stdio.Capture.set_tty(true)
+        let r = run_cli(["update", "-p", "-y"])?
+        assert r.status == 0
+        assert "${r.out}${r.err}".contains("SKILLS_AUDIT_FLAGGED")
+        assert !r.out.contains("anyway?")
+        assert installed_alpha()?.contains("v2")
+    }
+}
+
+test "prompts on critical findings in interactive TTY and warns without throwing on high in non-TTY / host agent" {
+    for (severity, is_tty, agent) in [("critical", true, ""), ("high", false, ""), ("high", true, "claude-code")] {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([("DISABLE_TELEMETRY", ""), ("AI_AGENT", agent.clone())])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone(new_alpha()), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(alpha_audit(severity)?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+            have_old_alpha()?
+            if is_tty { type_keys("${DOWN}\r") }
+            let r = run_cli(["update", "-p"])?
+            assert r.status == 0
+            assert r.out.contains("Install the update for alpha anyway?") == (severity == "critical")
+            assert "${r.out}${r.err}".contains("SKILLS_AUDIT_FLAGGED")
+            assert installed_alpha()?.contains("v2")
+        }
+    }
+}
+
+test "blocks critical updates in non-TTY or host agent without -y, and allows explicit -y or --bypass-audit" {
+    let cases: Vec<(bool, str, str)> = [(false, "", ""), (true, "claude-code", ""), (false, "", "-y"), (false, "", "--bypass-audit")]
+    for (is_tty, agent, flag) in cases {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([("DISABLE_TELEMETRY", ""), ("AI_AGENT", agent.clone())])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone(new_alpha()), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(alpha_audit("critical")?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+            have_old_alpha()?
+            let lock = std.sys.Fs.read_text("/project/skills-lock.json")?
+            std.sys.Stdio.Capture.set_tty(is_tty)
+            let args: Vec<str> = ["update", "-p"]
+            if flag != "" { args.push(flag.clone()) }
+            let r = run_cli(args)?
+            assert "${r.out}${r.err}".contains("SKILLS_AUDIT_BLOCKED") == (flag == "")
+            assert r.status == (if flag == "" { 1 } else { 0 })
+            assert installed_alpha()?.contains("v2") == (flag != "")
+            assert (std.sys.Fs.read_text("/project/skills-lock.json")? == lock) == (flag == "")
+            assert (urls_from(AUDITS) == []) == (flag == "--bypass-audit")
+            assert std.sys.Fs.list("/tmp")?.len() == 0
+        }
+    }
+}
+
+/// The hash of the installed skill in `dir`.
+priv fn folder_hash(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } { bskills.skills.compute_skill_folder_hash(dir, bskills.sources.CloneRoots.new())? }
+
+test "skips security audits for unchanged skills" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([("DISABLE_TELEMETRY", "")])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone(clone_of([("skills/alpha/SKILL.md", skill_text("alpha"))])), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(alpha_audit("critical")?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        have_old_alpha()?
+        write_lock_entries("/project", [("alpha", project_entry("skills/alpha/SKILL.md", folder_hash("/project/.agents/skills/alpha")?))])?
+        let r = run_cli(["update", "-p"])?
+        assert r.status == 0
+        assert r.out.contains("All project skills are up to date")
+        assert urls_from(AUDITS) == []
+    }
+}
+
+test "blocks critical global updates in non-TTY without -y and releases all fetched sources" {
+    let files: Vec<(str, str)> = [("skills/alpha/SKILL.md", "${skill_text("alpha")}v2\n"), ("skills/gamma/SKILL.md", "${skill_text("gamma")}v2\n")]
+    let routes = catalog(files)
+    routes.push((AUDITS, snyk_audit("critical")))
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([("DISABLE_TELEMETRY", "")])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone(clone_of(files)), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(routes)?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        have_global([(name.clone(), global_entry("skills/${name}/SKILL.md", "b".repeat(40))) for name in ["alpha", "gamma"]])?
+        let r = run_cli(["update", "-g"])?
+        assert r.status == 1
+        let shown = "${r.out}${r.err}"
+        for text in ["SKILLS_AUDIT_BLOCKED", "alpha", "https://skills.sh/owner/repo/alpha"] { assert shown.contains(text) }
+        for name in ["alpha", "gamma"] { assert std.sys.Fs.read_text("/home/u/.agents/skills/${name}/SKILL.md")? == skill_text(name) }
+        assert std.sys.Fs.list("/tmp")?.len() == 0
+    }
+}
+
+test "reinstalls into the Eve subagents recorded at install time" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone(new_alpha()), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        have_old_alpha()?
+        write_lock_entries("/project", [("alpha", project_entry("skills/alpha/SKILL.md", "old", "\"subagents\":[\"\",\"research\"],"))])?
+        std.sys.Fs.remove_tree("/project/.agents/skills/alpha")?
+        std.sys.Fs.make_dir_all("/project/agent/subagents/research")?
+        assert run_cli(["update", "-p", "-y"])?.status == 0
+        for dir in [".agents", "agent", "agent/subagents/research"] { assert std.sys.Fs.read_text("/project/${dir}/skills/alpha/SKILL.md")?.contains("v2") }
+        let entry = std.json.encode(bskills.lock.read_local_lock("/project")?.raw_entry("alpha") ?? fail std.NotFound {})
+        assert entry.contains(r#""subagents":["","research"]"#)
+        assert entry.contains("\"computedHash\":\"${folder_hash("/project/.agents/skills/alpha")?}\"")
+    }
+}
+
+test "does not reinterpret generic git shorthands as GitHub during project update" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone([("skills/skills/alpha/SKILL.md", "${skill_text("alpha")}v2\n")]), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        have_project([("alpha", r#"{"source":"acme/skills","sourceType":"git","skillPath":"skills/alpha/SKILL.md","computedHash":"abc"}"#)])?
+        let r = run_cli(["update", "-p", "-y"])?
+        assert r.status == 1
+        assert r.out.contains("missing sourceUrl")
+        assert installed_alpha()? == skill_text("alpha")
+    }
+}
+
+/// The GitHub API for the repository in `dir`, as it is now.
+priv fn live_tree(dir: str, api: str) -> http.ClientStubConfig needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, http.InvalidHeader, std.Malformed } {
+    let entries: Vec<str> = []
+    for line in git_text(dir, ["ls-tree", "-r", "-t", "HEAD"])?.split("\n") {
+        let parts = std.text.split(line, "\t")
+        let facts = std.text.split(parts[0], " ")
+        entries.push("{\"path\":\"${parts[1]}\",\"mode\":\"${facts[0]}\",\"type\":\"${facts[1]}\",\"sha\":\"${facts[2]}\"}")
+    }
+    web([("${api}/git/trees/HEAD", "{\"sha\":\"${git_text(dir, ["rev-parse", "HEAD"])?}\",\"tree\":[${std.text.join(entries, ",")}]}")])?
+}
+
+priv const TEAM_API: str = "https://api.github.com/repos/team/skills"
+
+/// Locks `skills` of the GitHub repository `team/skills` globally, each on disk with `body`.
+priv fn have_team_skills(root: str, skills: Vec<(str, str, str)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_global_entries(root, [(name.clone(), global_entry(path, hash, "", "team/skills")) for (name, path, hash) in skills])?
+    for (name, _, _) in skills { write_file("$root/.agents/skills/${name}/SKILL.md", skill_text(name))? }
+}
+
+test "compares mixed GitHub hashes in their locked formats when the Trees API recovers" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        use_github_fixtures(root)
+        let repo = team_repo(root)
+        publish(root, [("SKILL.md", skill_text("root")), team_skill("skill-a"), team_skill("skill-b")])?
+        let hash_b = folder_hash("$repo/skills/skill-b")?
+        have_team_skills(root, [("root", "SKILL.md", git_text(repo, ["rev-parse", "HEAD"])?), ("skill-a", "skills\\\\Skill-A\\\\SKILL.md", git_text(repo, ["rev-parse", "HEAD:skills/skill-a"])?), ("skill-b", "skills/skill-b/SKILL.md", hash_b.clone())])?
+        provide { http.Client.Stub(live_tree(repo, TEAM_API)?) } {
+            let check = cli(root, ["check", "-g"])?
+            assert check.status == 0
+            assert !check.out.contains("has an update")
+        }
+
+        publish(root, [("skills/skill-b/SKILL.md", "${skill_text("skill-b")}v2\n")])?
+        provide { http.Client.Stub(live_tree(repo, TEAM_API)?) } { assert cli(root, ["update", "-g", "-y"])?.status == 0 }
+        assert locked_text(root, "root", "skillFolderHash", true)? == git_text(repo, ["rev-parse", "HEAD"])?
+        assert locked_text(root, "skill-a", "skillPath", true)? == "skills/skill-a/SKILL.md"
+        assert locked_text(root, "skill-a", "skillFolderHash", true)? == git_text(repo, ["rev-parse", "HEAD:skills/skill-a"])?
+        assert locked_text(root, "skill-b", "skillFolderHash", true)? != hash_b
+        assert std.sys.Fs.read_text("$root/.agents/skills/skill-b/SKILL.md")?.contains("v2")
+
+        // A named check falls back to Git when the API goes down again.
+        let named = cli(root, ["check", "-g", "root"])?
+        assert named.status == 0
+        assert !named.out.contains("has an update")
+    }
+}
+
+test "checks a private GitHub update by cloning when authenticated API access is unavailable" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        use_github_fixtures(root)
+        publish(root, [team_skill("skill-a", "v2")])?
+        have_team_skills(root, [("skill-a", "skills/skill-a/SKILL.md", "old-content-hash")])?
+        let r = cli(root, ["update", "-g", "-y"])?
+        assert r.status == 0
+        assert r.out.contains("GitHub API unavailable")
+        assert std.sys.Fs.read_text("$root/.agents/skills/skill-a/SKILL.md")?.contains("v2")
+        assert locked_text(root, "skill-a", "skillFolderHash", true)? == folder_hash("$root/.agents/skills/skill-a")?
+    }
+}
+
+test "%s" {
+    // An unchanged Git tree SHA is not an update after an API fallback, but a missing skill comes back.
+    for on_disk in [true, false] {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+            use_github_fixtures(root)
+            publish(root, [team_skill("skill-a")])?
+            let hash = git_text(team_repo(root), ["rev-parse", "HEAD:skills/skill-a"])?
+            have_team_skills(root, [("skill-a", "skills/skill-a/SKILL.md", hash.clone())])?
+            let file = "$root/.agents/skills/skill-a/SKILL.md"
+            if !on_disk {
+                std.sys.Fs.remove_tree("$root/.agents/skills/skill-a")?
+                let check = cli(root, ["check", "-g", "--json"])?
+                assert check.status == 1
+                assert compact(check.out)? == "[{\"name\":\"skill-a\",\"scope\":\"global\",\"source\":\"team/skills\",\"status\":\"missing\",\"hash\":\"${hash}\"}]"
+            }
+            let r = cli(root, ["update", "-g", "-y"])?
+            assert r.status == 0
+            assert r.out.contains("Updated skill-a") == !on_disk
+            assert std.sys.Fs.read_text(file)? == "${skill_text("skill-a")}${if on_disk { "" } else { "\n" }}"
+        }
+    }
+}
+
+test "uses full-depth discovery for non-GitHub global deletion checks" {
+    let deep = "plugins/example/skills/deep-skill/SKILL.md"
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone([("repo/${deep}", skill_text("deep-skill"))]), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let url = "git@gitea.example.com:owner/repo.git"
+        have_global([("deep-skill", "{}")])?
+        let hash = folder_hash("/home/u/.agents/skills/deep-skill")?
+        write_global_entries("/home/u", [("deep-skill", "{\"source\":\"${url}\",\"sourceUrl\":\"${url}\",\"sourceType\":\"git\",\"skillPath\":\"${deep}\",\"skillFolderHash\":\"${hash}\",\"installedAt\":\"\",\"updatedAt\":\"\"}")])?
+        std.sys.Stdio.Capture.set_tty(true)
+        let r = run_cli(["update", "-g"])?
+        assert r.status == 0
+        assert r.out.contains("All global skills are up to date")
+        assert !r.out.contains("deleted upstream")
+    }
+}
+
+test "updates a renamed global skill by its source name and keeps the new name" {
+    let files: Vec<(str, str)> = [("skills/alpha/SKILL.md", "${skill_text("alpha")}v2\n")]
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone(clone_of(files)), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(catalog(files))?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        have_global([("beta", global_entry("skills/alpha/SKILL.md", "b".repeat(40), "\"skillName\":\"alpha\","))])?
+        assert run_cli(["update", "-g", "-y"])?.status == 0
+        assert std.sys.Fs.read_text("/home/u/.agents/skills/beta/SKILL.md")?.contains("v2")
+        assert !has_file("/home/u/.agents/skills/alpha/SKILL.md")
+        let entry = std.json.encode(bskills.lock.read_global_lock()?.raw_entry("beta") ?? fail std.NotFound {})
+        assert entry.contains(r#""skillName":"alpha""#)
+        assert entry.contains("\"skillFolderHash\":\"${folder_sha(files[0].1)}\"")
+    }
+}
+
+/// The catalog of `owner/repo` with `names`, each with its [[skill_text]].
+priv fn catalog_of(names: Vec<str>) -> Vec<(str, str)> { catalog([("skills/${name}/SKILL.md", skill_text(name)) for name in names]) }
+
+/// The entry of `name` that [[catalog_of]] has not changed.
+priv fn same_entry(name: str, source: str = "owner/repo") -> str { global_entry("skills/${name}/SKILL.md", folder_sha(skill_text(name)), "", source) }
+
+test "lists skipped skills instead of reporting all up to date" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone([]), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(catalog_of(["skill-a"]))?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        have_global([("skill-a", same_entry("skill-a")), ("skill-b", global_entry("", "", "", "other/repo"))])?
+        let r = run_cli(["update", "-g", "-y"])?
+        assert r.out.contains("1 skill(s) cannot be checked automatically")
+        assert r.out.contains("skill-b (No skill path recorded)")
+        assert !r.out.contains("All global skills are up to date")
+    }
+}
+
+test "prints reinstall commands that keep the skill selection, name, and copy mode" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let source = "/tmp/my team's skills"
+        let local = "{\"source\":\"x\",\"sourceType\":\"local\",\"sourceUrl\":\"${source}\",\"skillFolderHash\":\"\",\"installedAt\":\"\",\"updatedAt\":\"\"}"
+        let copied = local.replace("\"sourceType\"", "\"installMode\":\"copy\",\"sourceType\"")
+        have_global([("alpha", copied.clone()), ("Beta Two", copied.clone()), ("gamma", local.clone()), ("local", copied.replace("\"sourceType\"", "\"skillName\":\"upstream\",\"sourceType\"")), ("other", global_entry("", "", "", "other/repo"))])?
+        let quoted = r#"'/tmp/my team'\''s skills'"#
+        assert lines_after(run_cli(["update", "-g", "-y"])?.out, "To update: ") == [
+            "npx skills add ${quoted} --skill alpha 'Beta Two' --copy -g -y",
+            "npx skills add ${quoted} --skill gamma -g -y",
+            "npx skills add ${quoted} --skill upstream --rename local --copy -g -y",
+            "npx skills add https://github.com/other/repo.git --skill other -g -y",
+        ]
+    }
+}
+
+test "omits unsafe Windows update hints and falls back to a manual reinstall message" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let entry = global_entry("", "", "", "other/repo")
+        write_global_entries("/home/u", [("alpha", entry.clone()), ("evil$$x&calc", entry.clone()), ("--no-config", entry.clone()), ("badSource", entry.replace("https://github.com/other/repo.git", "C:\\\\skills\\\\$$x&calc"))])?
+        let ctx = new_context([], "/project", "1.0.0")?
+        ctx.print_uncheckable_skills([UncheckableSkill { skill: skill.clone(), reason: uncheckable_reason(skill) } for skill in locked_skills_of(bskills.lock.read_global_lock()?, true)], .Windows)
+        assert lines_after(std.sys.Stdio.Capture.stdout_text()?, "To update: ") == [
+            "npx skills add https://github.com/other/repo.git --skill alpha -g -y",
+            "reinstall evil$$x&calc, --no-config manually; the source or skill name cannot be safely represented as a command.",
+            "reinstall manually; the source or skill name cannot be safely represented as a command.",
+        ]
+    }
+}
+
+test "prints one JSON entry per selected skill with --json" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone(clone_of([("skills/skill-c/SKILL.md", skill_text("skill-c"))])), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(catalog_of(["skill-a", "skill-c"]))?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let old = "b".repeat(40)
+        have_global([("skill-a", same_entry("skill-a")), ("skill-b", global_entry("", "", "", "other/repo")), ("skill-c", global_entry("skills/skill-c/SKILL.md", old))])?
+        let a = "{\"name\":\"skill-a\",\"scope\":\"global\",\"source\":\"owner/repo\",\"status\":\"up_to_date\",\"hash\":\"${folder_sha(skill_text("skill-a"))}\"}"
+        let b = r#"{"name":"skill-b","scope":"global","source":"other/repo","status":"skipped","hash":null,"reason":"No skill path recorded"}"#
+        let c = r#"{"name":"skill-c","scope":"global","source":"owner/repo","status":"#
+        let latest = folder_sha(skill_text("skill-c"))
+        let check = run_cli(["check", "-g", "--json"])?
+        assert check.status == 1
+        assert compact(check.out)? == "[${a},${b},${c}\"outdated\",\"hash\":\"${old}\",\"latestHash\":\"${latest}\"}]"
+
+        let r = run_cli(["update", "-g", "-y", "--json"])?
+        assert r.status == 0
+        assert compact(r.out)? == "[${a},${b},${c}\"updated\",\"hash\":\"${latest}\"}]"
+    }
+}
+
+test "selects a skill by its installed folder name unless another name matches exactly" {
+    let routes = catalog_of(["skill-a"])
+    routes.push(("https://api.github.com/repos/owner/design/git/trees/HEAD", routes[routes.len() - 1].1.clone()))
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone([]), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(routes)?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let web_design = same_entry("skill-a", "owner/design")
+        let same = same_entry("skill-a")
+        let base: Vec<(str, str)> = [("Web Design", web_design.clone()), ("skill-a", same.clone())]
+        let with_exact = base.clone()
+        with_exact.push(("web-design", same.clone()))
+        let with_twin = base.clone()
+        with_twin.push(("Web:Design", same.clone()))
+        let cases: Vec<(Vec<(str, str)>, str, str)> = [
+            (base.clone(), "web-design", "Web Design"), (base.clone(), "web design", "Web Design"), (base.clone(), "web", ""),
+            (with_exact, "web-design", "web-design"),
+            // Both install into `web-design`, so the folder name does not say which one is meant.
+            (with_twin, "web-design", ""),
+            // The typed name has the letters in parts, as macOS writes them.
+            ([("\u{CF54}\u{B4DC} \u{B9AC}\u{BDF0}", web_design.clone())], "\u{110F}\u{1169}\u{1103}\u{1173}-\u{1105}\u{1175}\u{1107}\u{1172}", "\u{CF54}\u{B4DC} \u{B9AC}\u{BDF0}"),
+        ]
+        for (lock, typed, found) in cases {
+            have_global([(name.clone(), entry.clone()) for (name, entry) in lock])?
+            let rows = compact(run_cli(["update", typed.clone(), "-g", "-y", "--json"])?.out)?
+            let source = if found == "web-design" { "owner/repo" } else { "owner/design" }
+            assert rows == if found == "" { "[]" } else { "[{\"name\":\"${found}\",\"scope\":\"global\",\"source\":\"${source}\",\"status\":\"up_to_date\",\"hash\":\"${folder_sha(skill_text("skill-a"))}\"}]" }
+        }
+    }
+}
+
+test "reports failed checks and updates in JSON and requires -y only for update" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, NoClone("offline"), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let refused = run_cli(["update", "--json"])?
+        assert refused.status == 1
+        assert compact(refused.out)? == r#"[{"status":"failed","error":"The --json flag requires --yes to run non-interactively."}]"#
+
+        let failed = r#"{"name":"skill-a","scope":"global","source":"owner/repo","status":"failed","hash":null,"error":"Failed to check skills from owner/repo"}"#
+        have_global([("skill-a", same_entry("skill-a"))])?
+        let update = run_cli(["update", "-g", "-y", "--json"])?
+        assert update.status == 1
+        assert compact(update.out)? == "[${failed}]"
+
+        have_global([
+            ("skill-a", same_entry("skill-a")), ("skill-b", global_entry("", "", "", "other/repo")), ("unselected", same_entry("skill-a")),
+            ("private", r#"{"source":"https://user:secret@example.com/private.git","sourceType":"git","sourceUrl":"https://example.com/private.git","skillPath":"skills/skill-a/SKILL.md","skillFolderHash":"same","installedAt":"","updatedAt":""}"#),
+        ])?
+        let check = run_cli(["check", "-g", "--json", "skill-a", "skill-b", "private"])?
+        assert check.status == 1
+        assert !"${check.out}${check.err}".contains("secret")
+        let skipped = r#"{"name":"skill-b","scope":"global","source":"other/repo","status":"skipped","hash":null,"reason":"No skill path recorded"}"#
+        let private = r#"{"name":"private","scope":"global","source":null,"status":"failed","hash":null,"error":"Failed to check skill source"}"#
+        assert compact(check.out)? == "[${failed},${skipped},${private}]"
+    }
+}
+
+/// Clones in `/tmp` whose own project lock cannot be read, so that the search for skills fails.
+priv layer UnreadableClones: std.sys.Fs needs { std.sys.Fs } {
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+        if path.starts_with("/tmp/") && path.ends_with("skills-lock.json") { fail std.sys.io(.Denied, path) }
+        std.sys.Fs.read_into(path, mut into)?
+    }
+
+    ..
+}
+
+/// The output of `skills <mode> -g`, with its status first.
+priv fn failed_check(mode: str) -> str needs { CommandServices, std.sys.Stdio.CaptureControl } fails { std.sys.IoError, std.Malformed } {
+    have_global([("skill-a", same_entry("skill-a"))])?
+    let r = run_cli([mode.clone(), "-g", "-y"])?
+    "exit ${r.status}\n${r.out}"
+}
+
+test "%s -g exits 1 when the source %s" {
+    for mode in ["update", "check"] {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, NoClone("offline"), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+            let outputs: Vec<str> = [failed_check(mode)?]
+            provide { FakeClone(clone_of([("skills/skill-a/SKILL.md", skill_text("skill-a")), ("skills-lock.json", "{}")])) } {
+                provide { UnreadableClones } { outputs.push(failed_check(mode)?) }
+            }
+            for out in outputs {
+                assert out.starts_with("exit 1\n")
+                assert out.contains("Failed to check skills from owner/repo")
+                assert out.contains("Failed to ${mode} 1 skill(s)")
+                assert !out.contains("All global skills are up to date")
+            }
+        }
+    }
+}
+
+test "picks a scope without prompting and installs no project update" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone(new_alpha()), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        have_old_alpha()?
+        std.sys.Stdio.Capture.set_tty(true)
+        let r = run_cli(["check"])?
+        assert r.status == 1
+        assert !r.out.contains("Update scope")
+        assert r.out.contains("alpha has an update")
+        assert installed_alpha()? == skill_text("alpha")
+    }
+}
+
+test "prints a --prune tip when interactive deletion is declined for project skills" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone(clone_of([("skills/other/SKILL.md", skill_text("other"))])), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        have_old_alpha()?
+        type_keys("${DOWN}\r")
+        let r = run_cli(["update", "-p"])?
+        assert r.out.contains("Would you like to remove the local copies of these deleted skills?")
+        assert r.out.contains("npx skills update -p --prune")
+        assert has_file(ALPHA)
+        assert locked_names()? == ["alpha"]
+    }
+}
+
+test "does not print a --prune tip for global or non-Git deleted skills" {
+    let routes = catalog_of(["other"])
+    for route in versioned_site("other", "x") { routes.push(route.clone()) }
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone(clone_of([("skills/other/SKILL.md", skill_text("other"))])), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(routes)?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        have_global([("alpha", same_entry("alpha"))])?
+        have_project([("alpha", r#"{"source":"skills.example.com","sourceUrl":"https://skills.example.com","sourceType":"well-known","computedHash":"h","wellKnownDigest":"d"}"#)])?
+        for scope in ["-g", "-p"] {
+            let r = run_cli(["update", scope.clone(), "-y"])?
+            assert r.out.contains("appear to have been deleted upstream")
+            assert !r.out.contains("--prune")
+        }
+        assert has_file("/home/u/.agents/skills/alpha/SKILL.md")
+        assert has_file(ALPHA)
+    }
+}
+
+test "sanitizes terminal escape sequences in ambiguous and deleted skill notices" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let hidden = "\\u001b]0;pwned\\u0007\\u001b[2J"
+        write_lock_entries("/project", [("gone-${hidden}skill", project_entry("skills/gone/SKILL.md", "x")), ("dup-${hidden}skill", project_entry("skills/old-dup/SKILL.md", "x", "\"skillName\":\"dup\","))])?
+        let ctx = new_context([], "/project", "1.0.0")?
+        let lock = bskills.lock.read_local_lock("/project")?
+        let run = UpdateRun { options: UpdateOptions { yes: true }, global: false, check_only: false }
+        let found: Vec<DiscoveredLocation> = [DiscoveredLocation { name: "dup", skill_path: "skills/dup-${at}/SKILL.md" } for at in ["a", "b"]]
+        let _ = ctx.check_deletions(mut run, "owner/\x1b]0;pwned\x07\x1b[2Jrepo", lock.skill_names(), lock, found, .None)?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        for text in ["pwned", "\x1b]0;", "\x1b[2J", "\x07"] { assert !out.contains(text) }
+        for text in ["owner/repo", "gone-skill", "dup-skill"] { assert out.contains(text) }
+    }
+}
+
+test "truncates long lists of new skills in the --discover tip" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone([]), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(catalog_of(["skill-a", "s1", "s2", "s3", "s4", "s5", "s6", "s7"]))?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        have_global([("skill-a", same_entry("skill-a"))])?
+        let r = run_cli(["update", "-g", "-y"])?
+        assert r.out.contains("7 new skills available from owner/repo: s1, s2, s3, s4, s5, and 2 more")
+        assert r.out.contains("npx skills update -g --discover")
+    }
+}
+
+priv fn internal_text(name: str) -> str { "---\nname: ${name}\ndescription: x\nmetadata:\n  internal: true\n---\n" }
+
+test "reads tree candidates, omits internal/unreadable/duplicate skills, and keeps public .agents/skills entries" {
+    let routes = catalog([
+        ("skills/skill-a/SKILL.md", skill_text("skill-a")), ("skills/public-folder/SKILL.md", skill_text("public-skill")),
+        (".agents/skills/dev-copy/SKILL.md", internal_text("dev-copy")), (".agents/skills/agent-public/SKILL.md", skill_text("agent-public")),
+        ("skills/unreadable/SKILL.md", "no frontmatter"), ("skills/dup-one/SKILL.md", skill_text("ambiguous-skill")),
+        ("skills/dup-two/SKILL.md", skill_text("Ambiguous Skill")), (".agents/skills/internal-same-name/SKILL.md", internal_text("public-skill")),
+    ])
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone([]), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(routes)?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        have_global([("skill-a", same_entry("skill-a"))])?
+        let out = run_cli(["update", "-g", "-y"])?.out
+        assert out.contains("2 new skills available from owner/repo: public-skill, agent-public")
+        for name in ["dev-copy", "unreadable", "ambiguous-skill", "Ambiguous Skill"] { assert !out.contains(name) }
+        let read = urls_from("https://raw.githubusercontent.com/")
+        assert read.len() == 7
+        assert !(read.any({ url => url.contains("skills/skill-a/") }))
+    }
+}
+
+test "checks root SKILL.md frontmatter for internal/public status and caps large candidate catalogs" {
+    let locked = ("skills/skill-a/SKILL.md", skill_text("skill-a"))
+    let many: Vec<str> = ["skill-a"]
+    for i in 0..50 { many.push("extra-${i}") }
+    let cap = MAX_TREE_TIP_CANDIDATES
+    let cases: Vec<(Vec<(str, str)>, str, u64)> = [
+        (catalog([("SKILL.md", internal_text("internal-root")), locked.clone()]), "", 1),
+        // A public skill at the root hides the others.
+        (catalog([("SKILL.md", skill_text("root-public")), locked.clone(), ("skills/nested/SKILL.md", skill_text("nested"))]), "1 new skill available from owner/repo: root-public", 1),
+        (catalog_of(many), "${cap} new skills available from owner/repo: extra-0, extra-1, extra-2, extra-3, extra-4, and ${cap - 5} more", cap),
+    ]
+    for (routes, tip, reads) in cases {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone([]), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(routes)?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+            have_global([("skill-a", same_entry("skill-a"))])?
+            let out = run_cli(["update", "-g", "-y"])?.out
+            if tip == "" { assert !out.contains("new skill") } else { assert out.contains(tip) }
+            for name in ["internal-root", "nested"] { assert !out.contains(name) }
+            assert urls_from("https://raw.githubusercontent.com/").len() == reads
+        }
+    }
+}
+
+test "prints a --discover tip when a project Git repo contains new skills" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone(clone_of([("skills/alpha/SKILL.md", skill_text("alpha")), ("skills/skill-b/SKILL.md", skill_text("skill-b"))])), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        have_old_alpha()?
+        write_lock_entries("/project", [("alpha", project_entry("skills/alpha/SKILL.md", folder_hash("/project/.agents/skills/alpha")?))])?
+        let r = run_cli(["update", "-p", "-y"])?
+        assert r.out.contains("1 new skill available from owner/repo: skill-b")
+        assert r.out.contains("npx skills update -p --discover")
+        assert !has_file("/project/.agents/skills/skill-b/SKILL.md")
+    }
+}
+
+/// Git whose remotes are all at [[FAKE_COMMIT]], and that fails the test when it clones.
+priv layer PinnedRemote: std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        assert !cmd.args.contains("clone")
+        std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: "${FAKE_COMMIT}\tHEAD\n", stderr: "" }
+    }
+
+    ..
+}
+
+test "skips cloning project repos when getRemoteHeadCommit matches all pinned commits" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, PinnedRemote, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        have_old_alpha()?
+        write_lock_entries("/project", [("alpha", project_entry("skills/alpha/SKILL.md", folder_hash("/project/.agents/skills/alpha")?, "\"commit\":\"${FAKE_COMMIT}\","))])?
+        let r = run_cli(["update", "-p", "-y"])?
+        assert r.status == 0
+        assert r.out.contains("All project skills are up to date")
+    }
+}
+
+test "updates via GitHub Trees API and heals skillPath when repo file casing differs" {
+    let files: Vec<(str, str)> = [("logs-support/skill.md", "${skill_text("logs-support")}v2\n")]
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone(clone_of(files)), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(catalog(files))?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        have_global([("logs-support", global_entry("logs-support/SKILL.md", "b".repeat(40)))])?
+        let r = run_cli(["update", "-g", "-y"])?
+        assert r.status == 0
+        assert !r.out.contains("via Git clone")
+        let entry = bskills.lock.read_global_lock()?.raw_entry("logs-support") ?? fail std.NotFound {}
+        assert bskills.lock.text_member(entry, "skillPath") == .Some("logs-support/skill.md")
+        assert bskills.lock.text_member(entry, "skillFolderHash") == .Some(folder_sha(files[0].1))
+    }
+}
+
+test "heals skillPath in place when hash is unchanged during update but not during check" {
+    let text = skill_text("logs-support")
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, PinnedRemote, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(catalog([("logs-support/skill.md", text.clone())]))?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        have_global([("logs-support", global_entry("Logs-Support/SKILL.md", folder_sha(text)))])?
+        let before = std.sys.Fs.read_text("/home/u/.agents/.skill-lock.json")?
+        assert run_cli(["check", "-g"])?.status == 0
+        assert std.sys.Fs.read_text("/home/u/.agents/.skill-lock.json")? == before
+        assert run_cli(["update", "-g", "-y"])?.status == 0
+        let entry = bskills.lock.read_global_lock()?.raw_entry("logs-support") ?? fail std.NotFound {}
+        assert bskills.lock.text_member(entry, "skillPath") == .Some("logs-support/skill.md")
+        assert bskills.lock.text_member(entry, "skillFolderHash") == .Some(folder_sha(text))
+    }
+}
+
+test "rejects unknown short options" {
+    let parsed: Result<UpdateOptions, bskills.core.Diag> = try parse_update_options(["-z"])
+    assert parsed is .Err(d) && d.why.contains("Unknown option: -z")
+}
+
+test "accepts the documented scope flags and skill names" {
+    assert parse_update_options(["-g", "-y", "alpha"])? == (UpdateOptions { global: true, yes: true, skills: ["alpha"] })
+}
+
+test "parses --bypass-audit across add, update, and use" {
+    assert parse_use_options(["acme/skills@beta", "--bypass-audit"]).bypass_audit
+    assert parse_add_options(["acme/skills", "--bypass-audit"]).options.bypass_audit
+    assert parse_update_options(["--bypass-audit"])?.bypass_audit
+}

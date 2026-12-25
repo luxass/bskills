@@ -1,0 +1,54 @@
+/// Global skills of agents whose profile is not in its usual folder. Mirrors upstream's
+/// `tests/agent-profile-paths.test.ts`, with the commands in place of the Node API.
+namespace bskills.commands
+
+test "$$agent installs, lists, and removes in the active profile without touching the default profile" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    for (agent, default_dir, profile_dir, key) in [("openclaw", ".openclaw", "work/openclaw", "OPENCLAW_STATE_DIR"), ("hermes-agent", ".hermes", ".hermes-work", "HERMES_DATA_DIR_SUFFIX")] {
+        provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+            let td = std.r#test.TempDir.with_prefix("bskills-profile-")?
+            defer { std.r#test.TempDir.close_quiet(move td) }
+            let root = td.path().clone()
+            use_temp_home(root, path)?
+            let source = put_removable("$root/source", "profile-probe", "Active profile test")?
+            let active = "$root/$profile_dir/skills/profile-probe"
+            let inactive = put_removable("$root/$default_dir/skills", "profile-probe", "Inactive profile")?
+            let manifest = std.sys.Fs.read_text("$source/SKILL.md")?
+            let inactive_manifest = std.sys.Fs.read_text("$inactive/SKILL.md")?
+            std.sys.Env.Test.set(key, if key == "HERMES_DATA_DIR_SUFFIX" { "-work" } else { "$root/$profile_dir" })
+            assert cli(root, ["add", source.clone(), "-g", "-a", agent.clone(), "-y"])?.status == 0
+            assert std.sys.Fs.read_text("$active/SKILL.md")? == manifest
+            assert std.sys.Fs.read_text("$inactive/SKILL.md")? == inactive_manifest
+            let listed = bskills.agents.list_installed_skills(migrate_host("$root/project")?, [agent.clone()], bskills.agents.ListOptions { global: .Some(true) }).skills
+            assert listed.len() == 1
+            assert listed[0].name == "profile-probe" && listed[0].agents.contains(agent)
+            assert cli(root, ["remove", "profile-probe", "-g", "-a", agent.clone(), "-y"])?.status == 0
+            assert is_gone(active)
+            assert std.sys.Fs.read_text("$inactive/SKILL.md")? == inactive_manifest
+        }
+    }
+}
+
+test "qwen-code detects QWEN_HOME and installs globally into ~/.agents/skills without touching ~/.qwen" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-profile-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let source = put_removable("$root/source", "profile-probe", "Active profile test")?
+        let inactive = put_removable("$root/.qwen/skills", "profile-probe", "Inactive profile")?
+        let shared = "$root/.agents/skills/profile-probe"
+        let inactive_manifest = std.sys.Fs.read_text("$inactive/SKILL.md")?
+        std.sys.Env.Test.set("QWEN_HOME", "$root/work/qwen")
+        assert !bskills.agents.detect_installed_agents(migrate_host("$root/project")?).contains("qwen-code")
+        std.sys.Fs.make_dir_all("$root/work/qwen")?
+        assert bskills.agents.detect_installed_agents(migrate_host("$root/project")?).contains("qwen-code")
+        assert cli(root, ["add", source.clone(), "-g", "-a", "qwen-code", "-y"])?.status == 0
+        assert std.sys.Fs.read_text("$shared/SKILL.md")? == std.sys.Fs.read_text("$source/SKILL.md")?
+        assert std.sys.Fs.read_text("$inactive/SKILL.md")? == inactive_manifest
+        assert cli(root, ["remove", "profile-probe", "-g", "-a", "qwen-code", "-y"])?.status == 0
+        assert is_gone(shared)
+        assert std.sys.Fs.read_text("$inactive/SKILL.md")? == inactive_manifest
+    }
+}

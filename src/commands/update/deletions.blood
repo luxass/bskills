@@ -1,0 +1,86 @@
+/// Tells about skills that their source deleted, and removes them when asked to. Mirrors
+/// `promptDeletions` of upstream's `src/commands/update/update.ts`.
+namespace bskills.commands
+
+pub fn Context.print_prune_tip(ctx: Context) needs { std.sys.Stdio } {
+    let palette = ctx.console.palette
+    ctx.console.print_line("  ${palette.start_dim()}Tip: To remove verified deleted skills, run${palette.reset()} ${palette.start_text()}npx skills update -p --prune${palette.reset()}")
+}
+
+/// Handles the skills `deleted` that `source` no longer has. `lock` is the lock of the scope, when
+/// the deletion can be verified, and `checkout` the current clone. Without `--prune`, nothing is
+/// removed unless a person agrees.
+pub fn Context.prompt_deletions(mut ctx: Context, mut run: UpdateRun, source: str, deleted: Vec<str>, lock: Option<bskills.lock.LockDocument>, checkout: Option<str>)
+    needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    let options = run.options.clone()
+    let names: Vec<str> = []
+    for name in deleted {
+        if options.source is .Some(wanted) && lock is .Some(document) {
+            let .Some(entry) = locked_skill_of(document, name, run.global) else { continue }
+            if !matches_update_source(entry.source, wanted)? || !matches_skill_filter(name, options.skills) { continue }
+        } else if options.prune && !matches_skill_filter(name, options.skills) { continue }
+        names.push(name.clone())
+    }
+    if names.len() == 0 { return }
+    for name in names { run.record_skipped(name, DELETED_UPSTREAM) }
+
+    let palette = ctx.console.palette
+    ctx.console.print_line()
+    ctx.console.print_line("${palette.start_dim()}Warning:${palette.reset()} The following skills from ${palette.start_dim()}${bskills.skills.sanitize_metadata(source)}${palette.reset()} appear to have been deleted upstream:")
+    for name in names { ctx.console.print_line("  ${palette.start_dim()}•${palette.reset()} ${bskills.skills.sanitize_metadata(name)}") }
+
+    if options.prune {
+        for name in names {
+            let reason: Option<str> = if lock is .Some(document) { ctx.prune_skip_reason(name, run.global, document, checkout) } else { .Some("no trusted installed-content hash is available") }
+            if reason is .Some(text) { ctx.warn_skill_skipped(name, "cannot prune: ${text}") } else { ctx.remove_deleted_skill(mut run, name, true)? }
+        }
+        return
+    }
+    let can_prune = !run.global && checkout is .Some(_)
+    if options.yes || !std.sys.Stdio.is_tty(0) {
+        ctx.say_dim("Skipping deletion in non-interactive mode.")
+        if can_prune { ctx.print_prune_tip() }
+        return
+    }
+    let answer = ctx.console.confirm("Would you like to remove the local copies of these deleted skills?")
+    if answer == .Some(true) {
+        for name in names { ctx.remove_deleted_skill(mut run, name, false)? }
+    } else if answer is .Some(_) && can_prune {
+        ctx.print_prune_tip()
+    }
+}
+
+/// How `--json` explains a deleted skill.
+priv const DELETED_UPSTREAM: str = "Deleted upstream"
+
+/// Removes `name`. When `strict`, a copy that cannot be removed keeps the skill locked and fails the
+/// run.
+priv fn Context.remove_deleted_skill(mut ctx: Context, mut run: UpdateRun, name: str, strict: bool) needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    let palette = ctx.console.palette
+    ctx.console.print_line("${palette.start_dim()}Removing${palette.reset()} ${bskills.skills.sanitize_metadata(name)}…")
+    if ctx.remove_for_update(name, run.global, strict)? != 0 { run.has_removal_error = true }
+}
+
+/// Matches the locked skills `names` with what their source has now, and tells about those that it
+/// deleted or that several paths match.
+pub fn Context.check_deletions(mut ctx: Context, mut run: UpdateRun, source: str, names: Vec<str>, lock: bskills.lock.LockDocument, discovered: Vec<DiscoveredLocation>, checkout: Option<str>) -> LocationResolution
+    needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    let locked: Vec<LockedLocation> = []
+    for name in names {
+        if locked_skill_of(lock, name, run.global) is .Some(entry) {
+            locked.push(LockedLocation { name: name.clone(), skill_path: .Some(entry.source.skill_path.clone()), skill_name: entry.skill_name.clone() })
+        }
+    }
+    let resolution = resolve_skill_locations(locked, discovered)
+    if resolution.ambiguous.len() > 0 {
+        let palette = ctx.console.palette
+        ctx.console.print_line()
+        ctx.console.print_line("${palette.start_dim()}Warning:${palette.reset()} Multiple current paths match these skills from ${palette.start_dim()}${bskills.skills.sanitize_metadata(source)}${palette.reset()}; skipping them rather than deleting or migrating the wrong skill:")
+        for name in resolution.ambiguous {
+            ctx.console.print_line("  ${palette.start_dim()}•${palette.reset()} ${bskills.skills.sanitize_metadata(name)}")
+            run.record_skipped(name, "Multiple current paths match this skill")
+        }
+    }
+    ctx.prompt_deletions(mut run, source, resolution.deleted, .Some(lock.clone()), checkout)?
+    resolution
+}

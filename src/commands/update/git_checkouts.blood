@@ -1,0 +1,223 @@
+/// Fetches the repositories of locked Git skills and finds the skills in them. Mirrors that part of
+/// upstream's `src/commands/update/update.ts`.
+namespace bskills.commands
+
+/// The locked skills of one repository and ref.
+pub struct GitGroup {
+    pub key: str,
+    /// The skills to update.
+    pub items: Vec<LockedSkill>,
+    /// Every locked skill of the source, also those that were not asked for.
+    pub locked: Vec<LockedSkill>,
+    /// `.None` for an old project entry whose repository is unknown.
+    pub clone_url: Option<str>,
+    pub uses_tree_api: bool,
+    /// The lock may name internal or linked skills, which discovery leaves out.
+    pub has_content_hashes: bool,
+}
+
+pub enum SourceCheckout {
+    /// The pinned commit is still the newest.
+    Unchanged
+    MissingUrl
+    FetchFailed
+    /// The file list from the GitHub API. `root_hash` is the tree of the root folder, when the list
+    /// cannot tell it.
+    Tree { tree: bskills.sources.RepoTree, root_hash: Option<str> }
+    Clone { dir: str, note: str }
+}
+
+/// A checkout with the warnings to print once all are done.
+priv struct FetchedCheckout {
+    priv checkout: SourceCheckout,
+    priv warnings: Vec<bskills.core.Diag> = [],
+}
+
+/// GitHub skills that were added without a tree have a SHA-256 of their files.
+priv fn is_content_hash(hash: str) -> bool { hash.len == 64 && is_hex(hash) }
+
+priv fn is_hex(text: str) -> bool {
+    for i in 0..text.len {
+        let b = text.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) { return false }
+    }
+    true
+}
+
+priv fn is_root_skill(path: str) -> bool { std.text.ascii_lower_str(path) == "skill.md" }
+
+/// A root skill that is locked to the tree of its repository, where the API may give the commit.
+priv fn is_root_tree_lock(item: LockedSkill) -> bool {
+    is_root_skill(item.source.skill_path) && bskills.sources.is_commit_sha(item.hash) && item.hash != item.commit
+}
+
+priv fn tree_file_paths(tree: bskills.sources.RepoTree) -> Vec<str> { [entry.path.clone() for entry in tree.entries if entry.kind is .Blob] }
+
+pub fn SourceFetcher.clone_group(mut f: SourceFetcher, group: GitGroup, url: str, git: bskills.config.GitConfig) -> Option<str> needs { CommandServices } {
+    let parsed = bskills.core.ParsedSource { kind: .Git, url: url.clone(), git_ref: group.items[0].source.git_ref.clone() }
+    try f.clone_source(parsed, ResolveOptions { git: git.clone() })
+}
+
+pub fn SourceFetcher.checkout_clone(mut f: SourceFetcher, group: GitGroup, url: str, git: bskills.config.GitConfig, note: str) -> SourceCheckout needs { CommandServices } {
+    let .Some(dir) = f.clone_group(group, url, git) else { return .FetchFailed }
+    if !bskills.sources.fetch_submodules(f.clones, dir, bskills.sources.SubmoduleOptions { }, mut f.warnings) {
+        std.sys.Stdio.eprintln(bskills.sources.SUBMODULES_FAILED_WARNING)
+    }
+    .Clone { dir, note: note.clone() }
+}
+
+/// Uses the GitHub API when it can answer for every locked path, and a clone otherwise.
+pub fn SourceFetcher.checkout_global(mut f: SourceFetcher, group: GitGroup, git: bskills.config.GitConfig) -> SourceCheckout needs { CommandServices } {
+    let source = group.items[0].source.clone()
+    let url = if source.source_url != "" { source.source_url.clone() } else { source.source.clone() }
+    if !group.uses_tree_api { return f.checkout_clone(group, url, git, "") }
+    let found = f.github.fetch_repo_tree(source.source, source.git_ref, bskills.sources.github_host())
+    let .Some(tree) = found else { return f.checkout_clone(group, url, git, "GitHub API unavailable; checking via Git clone") }
+    let paths = tree_file_paths(tree)
+    for skill in group.locked {
+        if skill.source.skill_path != "" && resolve_tree_skill_path(paths, skill.source.skill_path) is .None {
+            return f.checkout_clone(group, url, git, "Skill paths changed; resolving via Git clone")
+        }
+    }
+    if !(group.items.any({ item => is_root_tree_lock(item) && item.commit != tree.sha && item.hash != tree.sha })) { return .Tree { tree, root_hash: .None } }
+    let .Some(dir) = f.clone_group(group, url, git) else { return .FetchFailed }
+    let root_hash = bskills.sources.git_tree_hash(dir, "SKILL.md")
+    remove_temp_dir(mut f.clones, dir)
+    .Tree { tree, root_hash }
+}
+
+/// Runs in a task, which cannot use the environment of the process, so it gets a copy.
+priv fn checkout_with_env(env: std.sys.EnvMap, f: SourceFetcher, group: GitGroup, git: bskills.config.GitConfig, global: bool) -> FetchedCheckout
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Random, http.Client, std.tasks.Tasks } {
+    provide { std.sys.Env.Fixed(env.clone()), bskills.ui.FixedTty(80, 24) } {
+        let fetcher = f.clone()
+        let checkout: SourceCheckout = if global { fetcher.checkout_global(group, git) } else if group.clone_url is .Some(url) {
+            fetcher.checkout_clone(group, url, git, "")
+        } else { .MissingUrl }
+        FetchedCheckout { checkout, warnings: fetcher.warnings.clone() }
+    }
+}
+
+/// Fetches the groups, several at a time. `unchanged` holds the places of those that need no fetch.
+/// Every `Clone` must be given back with [[Context.release_temp_dir]].
+pub fn Context.fetch_checkouts(mut ctx: Context, groups: Vec<GitGroup>, global: bool, unchanged: Vec<u64>) -> Vec<SourceCheckout> needs { CommandServices } {
+    let base = ctx.new_fetcher()
+    base.in_background = true
+    let env = environment_copy()
+    let git = ctx.policy.git.clone()
+    let places: Vec<u64> = [i for i in 0..groups.len() if !unchanged.contains(i)]
+    let limit = if groups.any({ group => !group.uses_tree_api }) { bskills.utils.fetch_concurrency() } else { bskills.utils.http_concurrency() }
+    let fetched = bskills.utils.map_concurrent(places, limit, { i: u64 => checkout_with_env(env, base, groups[i], git, global) })
+    let checkouts: Vec<SourceCheckout> = [.Unchanged for _ in groups]
+    for at in 0..places.len() {
+        for warning in fetched[at].warnings { ctx.console.warn(warning) }
+        if fetched[at].checkout is .Clone { dir, .. } { ctx.clones.mark(dir) }
+        checkouts[places[at]] = fetched[at].checkout.clone()
+    }
+    checkouts
+}
+
+/// The places of the project groups whose pinned commit is still the newest and whose installed
+/// files match the lock. They need no clone.
+pub fn Context.find_unchanged_groups(ctx: Context, groups: Vec<GitGroup>, on_disk: Vec<str>) -> Vec<u64>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let places: Vec<u64> = []
+    for i in 0..groups.len() {
+        let group = groups[i].clone()
+        let pin = std.text.ascii_lower_str(group.items[0].commit)
+        if group.clone_url is .None || !bskills.sources.is_commit_sha(pin) { continue }
+        if group.locked.any({ skill => std.text.ascii_lower_str(skill.commit) != pin }) { continue }
+        let is_ready = for item in group.items {
+            if item.hash == "" || !on_disk.contains(item.name) || bskills.lock.locked_skill_state(item.hash, bskills.lock.installed_skill_dir(item.name, ctx.host.cwd)) != .Tracked { break false }
+        } else { true }
+        if is_ready { places.push(i) }
+    }
+    let env = environment_copy()
+    let heads = bskills.utils.map_concurrent(places, bskills.utils.http_concurrency(), { i: u64 => remote_head_with_env(env, groups[i]) })
+    [places[at] for at in 0..places.len() if heads[at] == .Some(std.text.ascii_lower_str(groups[places[at]].items[0].commit))]
+}
+
+/// Runs in a task, which cannot use the environment of the process, so it gets a copy.
+priv fn remote_head_with_env(env: std.sys.EnvMap, group: GitGroup) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    provide { std.sys.Env.Fixed(env.clone()) } { bskills.sources.remote_head_commit(group.clone_url.clone() ?? "", group.items[0].source.git_ref) }
+}
+
+/// The skills in a clone and the paths of their `SKILL.md`, in the same order.
+pub struct CloneSkills {
+    pub skills: Vec<bskills.core.Skill> = [],
+    pub locations: Vec<DiscoveredLocation> = [],
+}
+
+priv fn CloneSkills.add(mut found: CloneSkills, dir: str, skill: bskills.core.Skill) {
+    let skill_path = relative_skill_path(dir, skill) ?? return
+    found.locations.push(DiscoveredLocation { name: skill.name.clone(), skill_path })
+    found.skills.push(skill.clone())
+}
+
+priv fn split_skill_path(dir: str, skill_path: str) -> (str, str) {
+    let file = std.path.normalize(std.path.join(dir, skill_path))
+    (std.path.parent(file) ?? "", std.path.file_name(file) ?? "")
+}
+
+/// Reads exactly the locked skills, or answers `.None` when one of them is not where it was.
+pub fn Context.read_locked_skills(ctx: Context, dir: str, locked: Vec<LockedSkill>) -> Option<CloneSkills> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let real_root = resolved_or_none(dir) ?? return .None
+    let found = CloneSkills {}
+    let warnings: Vec<bskills.core.Diag> = []
+    for item in locked {
+        let path = item.source.skill_path.clone()
+        if path == "" || !bskills.skills.is_subpath_safe(dir, path) { return .None }
+        let (folder, name) = split_skill_path(dir, path)
+        if resolved_or_none(std.path.join(folder, name)) is .None { return .None }
+        // The file system may ignore letter case, and then the lock takes over the real name.
+        let entries = try { std.sys.Fs.list(folder)? } catch { std.sys.IoError { .. } => return .None }
+        let names: Vec<str> = [entry.name.clone() for entry in entries]
+        if !names.contains(name) {
+            let lower = bskills.utils.to_lowercase(name)
+            let same: Vec<str> = [other.clone() for other in names if bskills.utils.to_lowercase(other) == lower]
+            if same.len() != 1 { return .None }
+            name = same[0].clone()
+        }
+        if !is_skill_file_inside(real_root, folder, name) { return .None }
+        let skill = bskills.skills.parse_skill_md(std.path.join(folder, name), true, mut warnings)
+        if skill is .Some(read) { found.add(dir, read) }
+    }
+    for warning in warnings { ctx.console.warn(warning) }
+    if found.skills.len() == locked.len() { .Some(found) } else { .None }
+}
+
+/// Searches the whole clone. With `check_locked`, it also reads locked skills that a search leaves
+/// out, such as internal ones, so that they do not look deleted.
+pub fn Context.discover_clone_skills(ctx: Context, dir: str, locked: Vec<LockedSkill>, check_locked: bool) -> CloneSkills
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { bskills.core.Diag, std.sys.IoError } {
+    let known: Vec<str> = []
+    for item in locked { if item.source.skill_path != "" { known.push(std.path.parent(normalize_skill_path(item.source.skill_path)) ?? ".") } }
+    let discovered = bskills.skills.discover_skills(dir, "", bskills.skills.DiscoverOptions {
+        agent_skill_dirs: bskills.agents.agent_project_skill_dirs(), full_depth: true, include_duplicate_names: true, known_skill_dirs: known,
+    })?
+    let warnings = discovered.warnings.clone()
+    let real_root = bskills.utils.real_path(dir)?
+    let found = CloneSkills {}
+    for skill in discovered.skills { if is_skill_file_inside(real_root, skill.path, entry_file(skill)) { found.add(dir, skill) } }
+    if check_locked {
+        for item in locked {
+            let path = normalize_skill_path(item.source.skill_path)
+            let (folder, name) = split_skill_path(dir, path)
+            if path == "" || bskills.utils.to_lowercase(name) != "skill.md" || found.locations.any({ location => location.skill_path == path }) { continue }
+            if !bskills.skills.is_subpath_safe(dir, path) || !is_skill_file_inside(real_root, folder, name) { continue }
+            // A wrong letter case can still lead to a skill that was found.
+            let id = std.sys.Fs.stat(std.path.join(folder, name))?.file_id()
+            let is_known = false
+            for location in found.locations {
+                if bskills.utils.to_lowercase(location.skill_path) == bskills.utils.to_lowercase(path) && std.sys.Fs.stat(std.path.join(dir, location.skill_path))?.file_id() == id { is_known = true }
+            }
+            if is_known { continue }
+            if bskills.skills.parse_skill_md(std.path.join(folder, name), true, mut warnings) is .Some(skill) {
+                found.skills.push(skill.clone())
+                found.locations.push(DiscoveredLocation { name: skill.name.clone(), skill_path: path })
+            }
+        }
+    }
+    for warning in warnings { ctx.console.warn(warning) }
+    found
+}

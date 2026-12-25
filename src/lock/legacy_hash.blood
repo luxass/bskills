@@ -36,6 +36,11 @@ priv fn is_printable_ascii(text: str) -> bool {
     true
 }
 
+/// Sorts `names` as JavaScript's `localeCompare` does. By code point when one is not ASCII.
+pub fn sort_like_locale_compare(mut names: Vec<str>) {
+    if names.any({ name => !is_printable_ascii(name) }) { names.sort() } else { names.sort_by { a, b => compare_ascii_locale(a, b) } }
+}
+
 /// The printable ASCII characters in the order of the Unicode root collation, letters aside.
 priv const COLLATION_ORDER: str = " _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$0123456789"
 

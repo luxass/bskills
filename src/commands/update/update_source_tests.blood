@@ -1,0 +1,158 @@
+/// `update` after an `add` that came without a clone: from a direct download or a snapshot. The
+/// tests named `...: update` continue tests of `add` with the same name.
+namespace bskills.commands
+
+/// The site of the download, which serves the skill `name` with `body`.
+priv fn download_of(name: str, body: str) -> http.ClientStubConfig fails { http.InvalidHeader, std.Malformed } { web([(DOWNLOAD, "${skill_text(name)}${body}\n")])? }
+
+/// Installs the download for Codex, with `more` arguments.
+priv fn add_download(more: Vec<str>) needs { CommandServices, std.sys.Stdio.CaptureControl } fails { std.sys.IoError, std.Malformed } {
+    for dir in ["/project", "/tmp"] { std.sys.Fs.make_dir_all(dir)? }
+    let args: Vec<str> = ["add", DOWNLOAD, "-y", "-a", "codex"]
+    for arg in more { args.push(arg.clone()) }
+    assert run_cli(args)?.status == 0
+}
+
+/// The member `key` of the skill `name` in the project lock.
+priv fn project_text(name: str, key: str) -> str needs { std.sys.Fs } fails { bskills.core.Diag, std.sys.IoError, std.NotFound } {
+    bskills.lock.text_member(bskills.lock.read_local_lock("/project")?.raw_entry(name) ?? fail std.NotFound {}, key) ?? ""
+}
+
+test "locks a raw SKILL.md URL so update can download it again: update" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(download_of("alpha", "v1")?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        add_download([])?
+        let v1 = project_text("alpha", "computedHash")?
+        assert run_cli(["update", "-p", "-y"])?.out.contains("All project skills are up to date")
+
+        provide { http.Client.Stub(download_of("alpha", "v2")?) } {
+            let check = run_cli(["check", "-p"])?
+            assert check.status == 1
+            assert check.out.contains("alpha has an update")
+            assert installed_alpha()?.contains("v1")
+            assert run_cli(["update", "-p", "-y"])?.status == 0
+            assert installed_alpha()?.contains("v2")
+        }
+        let v2 = project_text("alpha", "computedHash")?
+        assert v2 != v1
+
+        std.sys.Fs.remove_tree("/project/.agents/skills/alpha")?
+        let row = "[{\"name\":\"alpha\",\"scope\":\"project\",\"source\":\"${DOWNLOAD}\",\"status\":"
+        provide { http.Client.Stub(download_of("alpha", "v2")?) } {
+            assert compact(run_cli(["check", "-p", "--json"])?.out)? == "${row}\"missing\",\"hash\":\"${v2}\"}]"
+        }
+        provide { http.Client.Stub(download_of("alpha", "v3")?) } {
+            let rows = compact(run_cli(["check", "-p", "--json"])?.out)?
+            assert rows.starts_with("${row}\"outdated\",\"hash\":\"${v2}\",\"latestHash\":\"")
+            assert !rows.ends_with("\"latestHash\":\"${v2}\"}]")
+        }
+    }
+}
+
+test "reports a download that no longer serves the locked skill" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(download_of("alpha", "v1")?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        add_download([])?
+        let lock = std.sys.Fs.read_text("/project/skills-lock.json")?
+        provide { http.Client.Stub(download_of("renamed", "v1")?) } {
+            let r = run_cli(["update", "-p", "-y"])?
+            assert r.out.contains("alpha is no longer in this download")
+            assert r.status == 1
+        }
+        assert installed_alpha()?.contains("v1")
+        assert std.sys.Fs.read_text("/project/skills-lock.json")? == lock
+    }
+}
+
+test "reports a structured failure entry without discarding earlier scope results on invalid lock" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(download_of("alpha", "v1")?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        add_download(["-g"])?
+        provide { http.Client.Stub(download_of("alpha", "v2")?) } {
+            let before = compact(run_cli(["check", "-g", "-p", "--json"])?.out)?
+            assert before.starts_with("[{\"name\":\"alpha\",\"scope\":\"global\",\"source\":\"${DOWNLOAD}\",\"status\":\"outdated\",\"hash\":\"")
+            assert before.contains("\"latestHash\":\"")
+            assert !before.contains("},{")
+
+            write_file("/project/skills-lock.json", "{")?
+            let r = run_cli(["check", "-g", "-p", "--json"])?
+            assert r.status == 1
+            let after = compact(r.out)?
+            assert after.starts_with("${before[0..before.len - 1]},{\"status\":\"failed\",\"error\":\"")
+            assert after.ends_with("\"code\":\"SKILLS_INVALID_LOCAL_LOCK\"}]")
+        }
+    }
+}
+
+test "locks a global download by its folder hash: update" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(download_of("alpha", "v1")?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        add_download(["-g"])?
+        provide { http.Client.Stub(download_of("alpha", "v2")?) } {
+            let r = run_cli(["update", "-g", "-y"])?
+            assert r.status == 0
+            assert r.out.contains("Updated alpha")
+        }
+        assert std.sys.Fs.read_text("/home/u/.agents/skills/alpha/SKILL.md")?.contains("v2")
+        let entry = bskills.lock.read_global_lock()?.raw_entry("alpha") ?? fail std.NotFound {}
+        assert bskills.lock.text_member(entry, "skillFolderHash") == .Some(folder_hash("/home/u/.agents/skills/alpha")?)
+    }
+}
+
+test "keeps $label blob installs unchanged on update: update" {
+    let repo = "vercel-labs/hash-fixture"
+    let text = skill_text("example")
+    let guide = "# Guide\n"
+    for (path, extra, renamed) in [("SKILL.md", "docs/guide.md", ""), ("SKILL.md", "docs/guide.md", "renamed-example"), ("skills/example/SKILL.md", "skills/example/references/guide.md", "")] {
+        let is_root = path == "SKILL.md"
+        let entries = "{\"path\":\"${path}\",\"type\":\"blob\",\"sha\":\"${blob_sha(text)}\"},{\"path\":\"${extra}\",\"type\":\"blob\",\"sha\":\"${blob_sha(guide)}\"}"
+        let routes: Vec<(str, str)> = [
+            ("https://api.github.com/repos/${repo}/git/trees/HEAD", "{\"sha\":\"tree-sha\",\"tree\":[${entries}]}"),
+            ("https://raw.githubusercontent.com/${repo}/HEAD/${path}", text.clone()),
+            ("${SNAPSHOTS}${repo}/example", "{\"hash\":\"server-hash\",\"files\":[{\"path\":\"SKILL.md\",\"contents\":${json_quote(text)}},{\"path\":\"${if is_root { extra } else { "references/guide.md" }}\",\"contents\":${json_quote(guide)}}]}"),
+        ]
+        let old: Vec<(str, str)> = [("hash-fixture/${path}", text.clone()), ("hash-fixture/${extra}", guide.clone())]
+        let new: Vec<(str, str)> = if is_root { [("hash-fixture/${path}", "${text}Changed\n"), old[1].clone()] } else { [old[0].clone(), ("hash-fixture/${extra}", "# Changed\n")] }
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone(old), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(routes)?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+            for dir in ["/project", "/tmp"] { std.sys.Fs.make_dir_all(dir)? }
+            let args: Vec<str> = ["add", repo.clone(), "-y", "-a", "codex", "--bypass-audit"]
+            if renamed != "" { for arg in ["--rename", renamed.clone()] { args.push(arg.clone()) } }
+            assert !run_cli(args)?.out.contains("Repository cloned")
+            let name = if renamed == "" { "example" } else { renamed.clone() }
+            let update: Vec<str> = ["update", "-p", "-y", "--bypass-audit"]
+            assert run_cli(update)?.out.contains("All project skills are up to date")
+            provide { FakeClone(new) } {
+                let r = run_cli(update)?
+                assert r.status == 0
+                assert r.out.contains("Updated ${name}")
+                let dir = "/project/.agents/skills/${name}"
+                assert std.sys.Fs.read_text("${dir}/${if is_root { "SKILL.md" } else { "references/guide.md" }}")?.contains("Changed")
+                // The clone's whole folder was installed, and the lock now has its hash.
+                assert project_text(name, "computedHashScope")? == ""
+                assert project_text(name, "computedHash")? == folder_hash(dir)?
+                assert run_cli(update)?.out.contains("All project skills are up to date")
+            }
+        }
+    }
+}
+
+test "installs current clone bytes before recording the current tree and reporting up to date" {
+    let current = snapshot_skill("snapshot-test", "snapshot-test")
+    let prefix = "skills/snapshot-test"
+    let folder = "c".repeat(40)
+    // The snapshot is older than the tree of the repository, so `add` has to clone.
+    let entries = "{\"path\":\"${prefix}\",\"type\":\"tree\",\"sha\":\"${folder}\"},{\"path\":\"${prefix}/SKILL.md\",\"type\":\"blob\",\"sha\":\"${blob_sha(current.text)}\"},{\"path\":\"${prefix}/reference.md\",\"type\":\"blob\",\"sha\":\"${blob_sha(current.reference)}\"}"
+    let routes = snapshot_web(COLLECTION, [snapshot_skill("snapshot-test", "snapshot-test")], [
+        ("https://api.github.com/repos/${COLLECTION}/git/trees/HEAD", "{\"sha\":\"${"a".repeat(40)}\",\"tree\":[${entries}]}"),
+        ("${SNAPSHOTS}${COLLECTION}/snapshot-test", "{\"hash\":\"old\",\"files\":[{\"path\":\"SKILL.md\",\"contents\":${json_quote(current.text.replace("# Current", "# Older"))}},{\"path\":\"reference.md\",\"contents\":\"# Old reference\"}]}"),
+    ])
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone([("snapshot-test/${prefix}/SKILL.md", current.text.clone()), ("snapshot-test/${prefix}/reference.md", current.reference.clone())]), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(routes)?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        for dir in ["/project", "/tmp"] { std.sys.Fs.make_dir_all(dir)? }
+        assert run_cli(["add", COLLECTION, "-g", "-y", "-a", "universal"])?.status == 0
+        let entry = bskills.lock.read_global_lock()?.raw_entry("snapshot-test") ?? fail std.NotFound {}
+        assert bskills.lock.text_member(entry, "skillFolderHash") == .Some(folder.clone())
+        assert bskills.lock.text_member(entry, "skillPath") == .Some("${prefix}/SKILL.md")
+
+        // The update needs no clone.
+        provide { PinnedRemote } { assert run_cli(["update", "--global", "--yes"])?.out.contains("All global skills are up to date") }
+        let installed = "/home/u/.agents/skills/snapshot-test"
+        assert std.sys.Fs.read_text("${installed}/SKILL.md")? == current.text
+        assert std.sys.Fs.read_text("${installed}/reference.md")? == current.reference
+    }
+}

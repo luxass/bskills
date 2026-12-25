@@ -1,0 +1,54 @@
+/// The errors and warnings of `remove`.
+namespace bskills.commands
+
+priv fn remove_all_with_names(example: str) -> bskills.core.Diag {
+    bskills.core.Diag {
+        code: "SKILLS_REMOVE_ALL_WITH_NAMES",
+        why: "Cannot combine --all with specific skill names.",
+        fix: "Use `skills remove --all` to remove every skill, or omit --all to remove only the named skills.\n   Example: skills remove ${example} -y",
+    }
+}
+
+priv fn remove_globally_tracked(skills: Vec<str>) -> bskills.core.Diag {
+    bskills.core.Diag {
+        code: "SKILLS_REMOVE_GLOBALLY_TRACKED",
+        why: "Tracked in the global lock: ${std.text.join(skills, ", ")}",
+        fix: "Remove globally with: skills remove ${std.text.join(skills, " ")} -g",
+    }
+}
+
+priv fn remove_untracked_skipped(skills: Vec<str>) -> bskills.core.Diag {
+    bskills.core.Diag {
+        code: "SKILLS_REMOVE_UNTRACKED_SKIPPED",
+        why: "Skipped ${skills.len()} untracked skill(s) not recorded in the lock file: ${std.text.join(skills, ", ")}",
+        fix: "Remove them by name, e.g. skills remove <name>",
+    }
+}
+
+priv fn remove_unmanaged_dir_kept(path: str) -> bskills.core.Diag {
+    bskills.core.Diag {
+        code: "SKILLS_REMOVE_UNMANAGED_DIR_KEPT",
+        why: "Kept ${path}: it is not an unmodified copy installed by skills",
+        fix: "Delete it by hand if you no longer need it",
+    }
+}
+
+priv fn remove_no_matching_skills(requested: Vec<str>) -> bskills.core.Diag {
+    bskills.core.diag("SKILLS_NO_MATCHING_SKILLS", "No matching skills found for: ${std.text.join(requested, ", ")}")
+}
+
+priv fn remove_agents_not_allowed(agents: Vec<str>) -> bskills.core.Diag {
+    bskills.core.diag("SKILLS_AGENT_NOT_ALLOWED", "Not allowed by config.agents: ${std.text.join(agents, ", ")}")
+}
+
+priv fn remove_no_target_agents() -> bskills.core.Diag {
+    bskills.core.Diag {
+        code: "SKILLS_NO_TARGET_AGENTS",
+        why: "No allowed agents to target.",
+        fix: "Name agents that config.agents allows, or widen config.agents.include.",
+    }
+}
+
+priv fn remove_failed(skill: str, detail: str) -> bskills.core.Diag {
+    bskills.core.diag("SKILLS_REMOVE_FAILED", "Failed to remove ${skill}: ${detail}")
+}

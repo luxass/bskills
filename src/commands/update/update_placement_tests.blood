@@ -1,0 +1,113 @@
+/// `update` refreshes a skill where it is installed, and adds it nowhere else.
+namespace bskills.commands
+
+priv const TEAM_SOURCE: str = "https://git.example.com/team/skills.git"
+
+priv fn team_repo(root: str) -> str { "$root/repos/team/skills.git" }
+
+/// Commits `files` to the repository of [[TEAM_SOURCE]], which the first call makes.
+priv fn publish(root: str, files: Vec<(str, str)>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.NotFound, std.sys.IoError } {
+    let dir = team_repo(root)
+    if !std.sys.Fs.exists("$dir/.git")? { make_repo(root, "team/skills.git", files)?; return }
+    for (path, text) in files { write_file("$dir/$path", text)? }
+    test_git(dir, ["add", "-A"])?
+    test_git(dir, ["commit", "-qm", "change"])?
+}
+
+/// The file of the skill `name` in a repository, with `body` below its description.
+priv fn team_skill(name: str, body: str = "") -> (str, str) { ("skills/${name}/SKILL.md", "${skill_text(name)}${body}\n") }
+
+/// Removes `path` from the repository of [[TEAM_SOURCE]].
+priv fn unpublish(root: str, path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.NotFound, std.sys.IoError } {
+    test_git(team_repo(root), ["rm", "-rq", path.clone()])?
+    test_git(team_repo(root), ["commit", "-qm", "remove"])?
+}
+
+/// Runs `skills` with `args` in the project of the test.
+priv fn cli(root: str, args: Vec<str>) -> CliRun needs { CommandServices, std.sys.Stdio.CaptureControl } fails { std.Malformed } { run_cli(args, "$root/project")? }
+
+/// Runs `add` for [[TEAM_SOURCE]] with `args` and `-y`. It has to succeed.
+priv fn add_team(root: str, args: Vec<str>) needs { CommandServices, std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let all: Vec<str> = ["add", TEAM_SOURCE, "-y"]
+    for arg in args { all.push(arg.clone()) }
+    let r = cli(root, all)?
+    assert r.status == 0
+}
+
+/// The lock entry `name` of the project, or of the global scope.
+priv fn entry_of(root: str, name: str, global: bool = false) -> std.json.Value needs { std.sys.Fs, std.sys.Env } fails { bskills.core.Diag, std.sys.IoError, std.NotFound } {
+    let lock = if global { bskills.lock.read_global_lock()? } else { bskills.lock.read_local_lock("$root/project")? }
+    lock.raw_entry(name) ?? fail std.NotFound {}
+}
+
+/// The text member `key` of the lock entry `name`, or nothing.
+priv fn locked_text(root: str, name: str, key: str, global: bool = false) -> str needs { std.sys.Fs, std.sys.Env } fails { bskills.core.Diag, std.sys.IoError, std.NotFound } {
+    bskills.lock.text_member(entry_of(root, name, global)?, key) ?? ""
+}
+
+test "respects $rule when restoring a missing skill" {
+    for (rule, copies) in [("exclude: [claude-code]", false), ("include: [codex]", true)] {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        publish(root, [team_skill("alpha", "v1")])?
+        std.sys.Fs.make_dir_all("$root/project/.claude")?
+        write_file("$root/project/skills.config.yaml", "agents:\n  ${rule}\n")?
+        add_team(root, if copies { ["-a", "codex", "--copy"] } else { ["-a", "codex"] })?
+        std.sys.Fs.remove_tree("$root/project/.agents/skills/alpha")?
+
+        assert cli(root, ["update", "-p", "-y"])?.status == 0
+        assert installed_text(root, "alpha/SKILL.md")?.contains("v1")
+        assert locked_names("$root/project")? == ["alpha"]
+        assert !std.sys.Fs.exists("$root/project/.claude/skills")?
+        }
+    }
+}
+
+test "refreshes a root-only Eve install alongside Universal without adding other agents" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        publish(root, [team_skill("alpha", "v1")])?
+        let project = "$root/project"
+        std.sys.Fs.make_dir_all("$project/agent")?
+        write_file("$project/package.json", r#"{"dependencies":{"eve":"1"}}"#)?
+        add_team(root, ["--skill", "alpha", "-a", "eve", "universal"])?
+        std.sys.Fs.make_dir_all("$project/.continue")?
+        publish(root, [team_skill("alpha", "v2")])?
+
+        assert cli(root, ["update", "-y"])?.status == 0
+        assert !std.sys.Fs.exists("$project/.continue/skills/alpha")?
+        assert installed_text(root, "alpha/SKILL.md")?.contains("v2")
+        assert std.sys.Fs.read_text("$project/agent/skills/alpha/SKILL.md")?.contains("v2")
+    }
+}
+
+/// A site with the skill `name` that says `body`.
+priv fn versioned_site(name: str, body: str) -> Vec<(str, str)> {
+    let base = "https://skills.example.com/.well-known/agent-skills"
+    [("$base/index.json", "{\"skills\":[{\"name\":\"${name}\",\"description\":\"x\",\"files\":[\"SKILL.md\"]}]}"), ("$base/${name}/SKILL.md", "${skill_text(name)}${body}\n")]
+}
+
+test "refreshes independent copies for well-known --copy installs" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(versioned_site("alpha", "v1"))?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        assert cli(root, ["add", "https://skills.example.com", "--skill", "alpha", "-a", "claude-code", "universal", "--copy", "-y"])?.status == 0
+        std.sys.Fs.make_dir_all("$project/.continue")?
+        provide { http.Client.Stub(web(versioned_site("alpha", "v2"))?) } { assert cli(root, ["update", "-p", "-y"])?.status == 0 }
+        assert !std.sys.Fs.exists("$project/.continue/skills/alpha")?
+        assert kind_at("$project/.claude/skills/alpha")? == .Dir
+        for dir in [".claude", ".agents"] { assert std.sys.Fs.read_text("$project/${dir}/skills/alpha/SKILL.md")?.contains("v2") }
+    }
+}

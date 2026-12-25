@@ -1,0 +1,171 @@
+/// Decides where an update writes a skill: where it is installed now, and to no new agent. Mirrors
+/// the placement part of upstream's `src/commands/update/update.ts`.
+namespace bskills.commands
+
+/// Places the skills of one scope. The agents are detected once, when a skill needs them.
+pub struct PlacementPlanner {
+    pub global: bool,
+    pub detected: Option<Vec<str>> = .None,
+}
+
+/// Whether the nearest folder above `path` that exists is in `project_root`. A broken link counts
+/// as something that is there, so nothing is created behind it.
+priv fn has_project_parent(path: str, project_root: str) -> bool needs { std.sys.Fs } {
+    let parent = std.path.parent(path) ?? return false
+    loop {
+        if resolved_or_none(parent) is .Some(resolved) { return is_inside(project_root, resolved) }
+        if !(path_state(parent) is .Missing) { return false }
+        let above = std.path.parent(parent) ?? return false
+        if above == parent { return false }
+        parent = above
+    }
+}
+
+/// `path` without links when it exists and, for a project, it and its folder are below the project.
+priv fn resolve_contained_path(path: str, project_root: Option<str>) -> Option<str> needs { std.sys.Fs } {
+    let resolved = resolved_or_none(path) ?? return .None
+    let .Some(root) = project_root else { return .Some(resolved) }
+    let parent = resolved_or_none(std.path.parent(path) ?? "") ?? return .None
+    let is_below = parent != root && is_inside(root, parent) && resolved != root && is_inside(root, resolved)
+    if is_below { .Some(resolved) } else { .None }
+}
+
+priv fn is_entry_of_kind(path: str, kind: std.sys.FileKind) -> bool needs { std.sys.Fs } {
+    if path_state(path) is .Present { stat } { stat.kind == kind } else { false }
+}
+
+/// The real path of a copied skill folder: neither the folder nor its `SKILL.md` is a link.
+priv fn resolve_existing_copy(path: str, project_root: Option<str>) -> Option<str> needs { std.sys.Fs } {
+    if !is_entry_of_kind(path, .Dir) { return .None }
+    let resolved = resolve_contained_path(path, project_root) ?? return .None
+    let skill_md = bskills.skills.find_skill_md_file(resolved) ?? return .None
+    if is_entry_of_kind(skill_md, .File) { .Some(resolved) } else { .None }
+}
+
+/// Whether the agent, which keeps its own copy of each skill, has `name`.
+priv fn has_own_canonical_skill(name: str, spec: bskills.agents.AgentSpec, subagent: Option<str>, project_root: str, host: bskills.agents.Host) -> bool
+    needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
+    let path = bskills.agents.get_install_path(name, spec, false, host, subagent)?
+    if resolve_existing_copy(path, .Some(project_root.clone())) is .Some(_) { return true }
+    if !spec.supports_flat_markdown_skill { return false }
+    let flat = "$path.md"
+    is_entry_of_kind(flat, .File) && resolve_contained_path(flat, .Some(project_root.clone())) is .Some(_)
+}
+
+/// Whether the shared folder of the scope has `name`.
+priv fn has_canonical_install(name: str, project_root: Option<str>, global: bool, host: bskills.agents.Host) -> bool
+    needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
+    let canonical = bskills.agents.get_canonical_path(name, global, host)?
+    let skill_md = bskills.skills.find_skill_md_file(canonical) ?? return false
+    if global { return true }
+    let .Some(root) = project_root else { return false }
+    resolve_contained_path(canonical, .Some(root.clone())) is .Some(_) && resolve_contained_path(skill_md, .Some(root.clone())) is .Some(_)
+}
+
+priv fn agent_specs(ids: Vec<str>) -> Vec<bskills.agents.AgentSpec> {
+    let specs: Vec<bskills.agents.AgentSpec> = []
+    for id in ids { if bskills.agents.get_agent(id) is .Some(spec) { specs.push(spec) } }
+    specs
+}
+
+/// The agents that have a copy of `name`, one for each folder. `subagent_targets` are the locked
+/// subagents.
+priv fn existing_copies(name: str, global: bool, subagent_targets: Vec<InstallTarget>, project_root: Option<str>, host: bskills.agents.Host) -> Vec<InstallTarget>
+    needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
+    let targets: Vec<InstallTarget> = []
+    if !global && project_root is .None { return targets }
+    let seen: Vec<str> = []
+    for spec in agent_specs(bskills.agents.get_agent_ids()) {
+        if spec.owns_canonical_dir || (global && !spec.supports_global_install()) { continue }
+        let path = bskills.agents.get_install_path(name, spec, global, host)?
+        let resolved = resolve_existing_copy(path, project_root) ?? continue
+        if seen.contains(resolved) { continue }
+        seen.push(resolved)
+        targets.push(InstallTarget { agent: spec.id.clone() })
+    }
+    let .Some(root) = project_root else { return targets }
+    for spec in agent_specs(bskills.agents.get_own_canonical_agents()) {
+        let locked: Vec<InstallTarget> = [target.clone() for target in subagent_targets if target.agent == spec.id]
+        if locked.len() == 0 {
+            if has_own_canonical_skill(name, spec, .None, root, host)? { targets.push(InstallTarget { agent: spec.id.clone() }) }
+            continue
+        }
+        let is_installed = targets.len() > 0
+        for target in locked {
+            if !is_installed { is_installed = has_own_canonical_skill(name, spec, target.subagent, root, host)? }
+        }
+        if is_installed { for target in locked { targets.push(target.clone()) } }
+    }
+    targets
+}
+
+/// Leaves out the project targets that would be written outside the project.
+priv fn targets_in_project(name: str, targets: Vec<InstallTarget>, mode: bskills.agents.InstallMode, project_root: Option<str>, host: bskills.agents.Host) -> Vec<InstallTarget>
+    needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
+    let kept: Vec<InstallTarget> = []
+    let .Some(root) = project_root else { return kept }
+    if mode != .Copy && !has_project_parent(bskills.agents.get_canonical_path(name, false, host)?, root) { return kept }
+    for target in targets {
+        let spec = bskills.agents.get_agent(target.agent) ?? continue
+        if has_project_parent(bskills.agents.get_install_path(name, spec, false, host, target.subagent)?, root) { kept.push(target.clone()) }
+    }
+    kept
+}
+
+/// Drops the locked subagents of a forbidden agent that has no copy there now.
+pub fn Context.refresh_targets(ctx: Context, name: str, targets: Vec<InstallTarget>, creates_subagents: bool, project_root: Option<str>) -> Vec<InstallTarget>
+    needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
+    let kept: Vec<InstallTarget> = []
+    for target in targets {
+        let spec = bskills.agents.get_agent(target.agent) ?? continue
+        let keep = !(creates_subagents && spec.has_subagents) || ctx.is_agent_allowed(target.agent)
+        if !keep && project_root is .Some(root) { keep = has_own_canonical_skill(name, spec, target.subagent, root, ctx.host)? }
+        if keep { kept.push(target.clone()) }
+    }
+    kept
+}
+
+/// Where to write the skill `name`, or a new skill when it is `.None`. An installed skill is
+/// refreshed where it is; a missing one goes where `add -y` puts it. `subagents` are the locked
+/// ones, with `""` for the root agent, and `copied` says that the lock asks for copies.
+pub fn Context.plan_placement(ctx: Context, mut planner: PlacementPlanner, name: Option<str>, subagents: Vec<str>, copied: bool) -> InstallPlacement
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { bskills.core.Diag } {
+    let global = planner.global
+    let project_root: Option<str> = if global { .None } else { resolved_or_none(ctx.host.cwd) }
+    let has_subagents = !global && subagents.len() > 0
+    let wanted_subagents: Vec<Option<str>> = [.None]
+    if has_subagents { wanted_subagents = [if id == "" { .None } else { .Some(id.clone()) } for id in subagents] }
+    let subagent_agents = bskills.agents.get_subagent_agents()
+    let own_agents = bskills.agents.get_own_canonical_agents()
+    let creates: Vec<str> = if has_subagents { subagent_agents.clone() } else { [] }
+    let refresh_creates = union_of(creates, own_agents)
+
+    if name is .Some(skill) {
+        if !copied && has_canonical_install(skill, project_root, global, ctx.host)? {
+            let agents: Vec<str> = [bskills.agents.UNIVERSAL_AGENT_ID.clone()]
+            if project_root is .Some(root) {
+                for spec in agent_specs(own_agents) {
+                    if (has_subagents && spec.has_subagents) || has_own_canonical_skill(skill, spec, .None, root, ctx.host)? { agents.push(spec.id.clone()) }
+                }
+            }
+            let targets = build_install_targets(agents, wanted_subagents)
+            if !global { targets = targets_in_project(skill, targets, .Symlink, project_root, ctx.host)? }
+            return InstallPlacement { global, targets: ctx.refresh_targets(skill, targets, has_subagents, project_root)?, mode: .Symlink, create_roots_of: refresh_creates }
+        }
+        let locked: Vec<InstallTarget> = []
+        if has_subagents { locked = targets_in_project(skill, build_install_targets(subagent_agents, wanted_subagents), .Copy, project_root, ctx.host)? }
+        let copies = existing_copies(skill, global, locked, project_root, ctx.host)?
+        let targets = ctx.refresh_targets(skill, copies, has_subagents, project_root)?
+        if targets.len() > 0 { return InstallPlacement { global, targets, mode: .Copy, create_roots_of: refresh_creates } }
+    }
+
+    if planner.detected is .None {
+        planner.detected = .Some(skip_agents_without_global_dir(ctx.console, ctx.non_interactive_target_agents(!global), global))
+    }
+    let agents = planner.detected ?? []
+    if has_subagents { agents = union_of(agents, ctx.allowed_agents(subagent_agents)) }
+    let targets = build_install_targets(agents, wanted_subagents)
+    let mode: bskills.agents.InstallMode = if copied { .Copy } else { default_install_mode(targets, global, ctx.host) }
+    if !global && name is .Some(skill) { targets = targets_in_project(skill, targets, mode, project_root, ctx.host)? }
+    InstallPlacement { global, targets, mode, create_roots_of: creates }
+}
