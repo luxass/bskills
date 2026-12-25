@@ -96,6 +96,7 @@ pub fn Context.update_scope(mut ctx: Context, mut run: UpdateRun) -> u64 needs {
     let git = ctx.process_git_updates(mut run, git_skills, current_lock)?
 
     if !run.global {
+        ctx.clean_updated_legacy_links(run)?
         let up_to_date = current_downloads + git.up_to_date
         if up_to_date > 0 {
             if git.printed_notice { ctx.console.print_line() }
@@ -120,8 +121,15 @@ pub fn Context.update_scope(mut ctx: Context, mut run: UpdateRun) -> u64 needs {
             ctx.report_outdated(mut run, SkillReport { name: update.skill.name.clone(), status: update.status, latest_hash: if has_hash { .Some(update.hash.clone()) } else { .None } })
         }
     } else { ctx.apply_global_updates(mut run, current_lock, git.global_updates)? }
+    ctx.clean_updated_legacy_links(run)?
     ctx.print_uncheckable_skills(uncheckable, std.path.host_flavor())
     checked
+}
+
+/// Unlinks the symlinks in legacy agent folders that lead to the shared copies of updated skills.
+priv fn Context.clean_updated_legacy_links(ctx: Context, run: UpdateRun) needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag, std.sys.IoError } {
+    if run.check_only { return }
+    let _ = cleanup_legacy_skill_dirs(ctx.host, run.updated_names, run.global)?
 }
 
 /// Names the agents whose folders the project uses.
