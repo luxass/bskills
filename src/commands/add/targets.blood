@@ -324,7 +324,7 @@ pub fn Context.confirm_proceed(mut ctx: Context, message: str = "Proceed with in
     if ctx.console.confirm(message, initial) != .Some(true) { fail cancel_installation(ctx.console) }
 }
 
-priv fn Context.detect_agents_with_spinner(ctx: Context) -> Vec<str> needs { CommandServices } {
+pub fn Context.detect_agents_with_spinner(ctx: Context) -> Vec<str> needs { CommandServices } {
     let spinner = ctx.console.spinner()
     spinner.start("Loading agents…")
     let installed = bskills.agents.detect_installed_agents(ctx.host)

@@ -1,0 +1,357 @@
+namespace bskills.commands
+
+/// The source of the pin tests, which git reads from `$root/repos/owner/skills.git`.
+priv const PIN_SOURCE: str = "https://git.example.com/owner/skills.git"
+
+/// Commits a new text for the skills `names` in the test repository. Answers the commit.
+priv fn publish(root: str, body: str, names: Vec<str> = ["alpha"]) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.NotFound, std.sys.IoError, std.Malformed } {
+    let dir = "${root}/repos/owner/skills.git"
+    if !path_exists("${dir}/.git") {
+        std.sys.Fs.make_dir_all(dir)?
+        test_git(dir, ["init", "-q", "-b", "main"])?
+    }
+    for name in names { write_file("${dir}/skills/${name}/SKILL.md", "---\nname: ${name}\ndescription: ${name}\n---\n${body}\n")? }
+    test_git(dir, ["add", "-A"])?
+    test_git(dir, ["commit", "-qm", body.clone()])?
+    let branch = std.text.trim(std.sys.Fs.read_text("${dir}/.git/HEAD")?)
+    std.text.trim(std.sys.Fs.read_text("${dir}/.git/${std.text.replace(branch, "ref: ", "")}")?)
+}
+
+/// Sets how old a commit must be, in minutes, without asking for a verified one.
+priv fn set_commit_age(root: str, minutes: str) needs { std.sys.Env.TestControl, std.sys.Fs } fails { std.sys.IoError } {
+    write_file("${root}/config.yaml", "git:\n  minimumAge: ${minutes}\n  verifiedOnly: false\n")?
+    std.sys.Env.Test.set("SKILLS_CONFIG", "${root}/config.yaml")
+}
+
+/// Runs `skills add` in `cwd`.
+priv fn add_in(cwd: str, args: Vec<str>) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    let ctx = new_context(args, cwd, "1.0.0")?
+    run_add(mut ctx, args)?
+}
+
+priv fn add_alpha(cwd: str) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    add_in(cwd, [PIN_SOURCE.clone(), "--skill", "alpha", "-a", "universal", "-y"])?
+}
+
+/// Everything that was printed since the last call.
+priv fn take_output() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let text = "${std.sys.Stdio.Capture.stdout_text()?}${std.sys.Stdio.Capture.stderr_text()?}"
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    text
+}
+
+priv fn restored_text(cwd: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("${cwd}/.agents/skills/${name}/SKILL.md")?
+}
+
+/// Rewrites the lock without the commits, as an older version left it.
+priv fn drop_commits(cwd: str) needs { std.sys.Fs } fails { bskills.core.Diag, std.sys.IoError } {
+    let lock = bskills.lock.read_local_lock(cwd)?
+    let entries: Vec<(str, str)> = []
+    for name in lock.skill_names() {
+        let .Some(.Object { keys, values }) = lock.raw_entry(name) else { continue }
+        let members: Vec<str> = ["\"${keys[i]}\":${std.json.encode(values[i])}" for i in 0..keys.len() if keys[i] != "commit"]
+        entries.push((name.clone(), "{${std.text.join(members, ",")}}"))
+    }
+    write_lock_entries(cwd, entries)?
+}
+
+test "restores an old pin even when the branch tip is too recent to use" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-pin-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        std.sys.Env.Test.set("GIT_COMMITTER_DATE", "2020-01-01T00:00:00Z")
+        publish(root, "old pin")?
+        std.sys.Env.Test.unset("GIT_COMMITTER_DATE")
+        set_commit_age(root, "10080")?
+        assert add_alpha(project)? == 0
+        publish(root, "recent tip")?
+        // The tip itself is refused.
+        take_output()?
+        assert add_alpha("$root/other")? == 1
+        assert take_output()?.contains("SKILLS_COMMIT_AGE_BLOCKED")
+        std.sys.Fs.remove_tree("$project/.agents")?
+        assert install_in(project, ["--frozen-lockfile"])? == 0
+        assert restored_text(project, "alpha")?.contains("old pin")
+    }
+}
+
+test "checks the resolved commit before restoring a Git skill" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-pin-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        set_commit_age(root, "0")?
+        publish(root, "v1")?
+        assert add_alpha(project)? == 0
+        let before = std.sys.Fs.read_text("$project/skills-lock.json")?
+        set_commit_age(root, "1440")?
+        std.sys.Fs.remove_tree("$project/.agents")?
+        take_output()?
+        assert install_in(project, ["--frozen-lockfile"])? == 1
+        assert take_output()?.contains("1440 minutes")
+        assert !path_exists("$project/.agents/skills/alpha")
+        assert std.sys.Fs.read_text("$project/skills-lock.json")? == before
+    }
+}
+
+test "only backfills a missing commit when the policy allows it" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-pin-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        let commit = publish(root, "v1")?
+        assert add_alpha(project)? == 0
+        drop_commits(project)?
+        set_commit_age(root, "60")?
+        take_output()?
+        assert install_in(project, [])? == 0
+        assert take_output()?.contains("SKILLS_COMMIT_AGE_BLOCKED")
+        assert locked(project, "alpha")?.commit is .None
+        set_commit_age(root, "0")?
+        assert install_in(project, [])? == 0
+        assert locked(project, "alpha")?.commit == .Some(commit)
+    }
+}
+
+test "install records missing commits only for matching skills and is idempotent" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-pin-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        let repo = "$root/repos/owner/skills.git"
+        publish(root, "v1", ["alpha", "outdated", "edited", "missing", "partial"])?
+        test_git(repo, ["branch", "stable"])?
+        std.sys.Fs.make_dir_all("$project/.claude")?
+        assert add_in(project, ["$PIN_SOURCE#stable", "-a", "universal", "claude-code", "--copy", "-y"])? == 0
+        publish(root, "main changed")?
+        test_git(repo, ["checkout", "-q", "stable"])?
+        let stable = publish(root, "stable changed", ["outdated"])?
+        drop_commits(project)?
+        let edited_copy = "$project/.claude/skills/edited/SKILL.md"
+        let edit = std.text.replace(restored_text(project, "edited")?, "name: edited", "name: locally-renamed")
+        write_file(edited_copy, edit)?
+        std.sys.Fs.remove_tree("$project/.agents/skills/missing")?
+        std.sys.Fs.remove_tree("$project/.claude/skills/missing")?
+        std.sys.Fs.remove_tree("$project/.claude/skills/partial/SKILL.md")?
+        let before: Vec<str> = [restored_text(project, name)? for name in ["alpha", "outdated", "edited"]]
+        let entries: Vec<str> = [locked_json(project, name)? for name in ["alpha", "edited", "missing", "outdated", "partial"]]
+
+        take_output()?
+        assert install_in(project, ["-a", "universal", "claude-code"])? == 0
+        assert take_output()?.contains("Recorded the installed commit for 1 skill in skills-lock.json")
+        for (i, name) in [(0u64, "alpha"), (1, "edited"), (2, "missing"), (3, "outdated"), (4, "partial")] {
+            let is_pinned = name == "alpha" || name == "missing"
+            assert locked_json(project, name)? == (if is_pinned { "\"commit\":\"${stable}\",${entries[i]}" } else { entries[i].clone() })
+        }
+        let after: Vec<str> = [restored_text(project, name)? for name in ["alpha", "outdated", "edited"]]
+        assert after == before
+        assert std.sys.Fs.read_text(edited_copy)? == edit
+        assert is_installed_in(project, "missing")
+        let first = std.sys.Fs.read_text("$project/skills-lock.json")?
+        assert install_in(project, ["-a", "universal", "claude-code"])? == 0
+        assert std.sys.Fs.read_text("$project/skills-lock.json")? == first
+    }
+}
+
+test "experimental_sync: restores the locked commit under --frozen-lockfile after upstream moves on" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-pin-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        declare_project(project, [], "[\"$PIN_SOURCE\"]")?
+        let v1 = publish(root, "v1")?
+        assert sync_in(project, ["-y", "-a", "universal", "--no-frozen-lockfile"])?.status == 0
+        assert locked(project, "alpha")?.commit == .Some(v1)
+        let before = std.sys.Fs.read_text("$project/skills-lock.json")?
+        publish(root, "v2")?
+        std.sys.Fs.remove_tree("$project/.agents")?
+        assert sync_in(project, ["-y", "-a", "universal", "--frozen-lockfile"])?.status == 0
+        assert restored_text(project, "alpha")?.contains("v1")
+        assert std.sys.Fs.read_text("$project/skills-lock.json")? == before
+    }
+}
+
+test "experimental_sync: still fails when a requested skill is missing from the lock" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-pin-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        declare_project(project, [], "[{\"source\":\"$PIN_SOURCE\",\"skills\":[\"alpha\"]}]")?
+        publish(root, "v1")?
+        assert sync_in(project, ["-y", "-a", "universal", "--no-frozen-lockfile"])?.status == 0
+        publish(root, "v2", ["beta"])?
+        declare_project(project, [], "[{\"source\":\"$PIN_SOURCE\",\"skills\":[\"alpha\",\"beta\"]}]")?
+        let run = sync_in(project, ["-y", "-a", "universal", "--frozen-lockfile"])?
+        assert run.status == 1
+        assert "${run.out}${run.err}".contains("beta")
+    }
+}
+
+/// Writes the lock of the parallel tests: two git sources and a well-known site.
+priv fn write_three_sources_lock(project: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_lock_entries(project, [
+        ("alpha", r#"{"source":"acme/alpha","sourceUrl":"https://git.example.com/acme/alpha.git","sourceType":"git","computedHash":"x"}"#),
+        ("beta", r#"{"source":"acme/beta","sourceUrl":"https://git.example.com/acme/beta.git","sourceType":"git","computedHash":"x"}"#),
+        ("gamma", r#"{"source":"skills.example.com","sourceUrl":"https://skills.example.com","sourceType":"well-known","computedHash":"x","wellKnownDigest":"stale"}"#),
+    ])?
+}
+
+/// Makes git write its calls to `$root/git.log`.
+priv fn log_git_calls(root: str) needs { std.sys.Env.TestControl } { std.sys.Env.Test.set("GIT_TRACE", "${root}/git.log") }
+
+/// Makes each clone write `start` and `end` to `$root/clones.log`, and wait in between until a
+/// second one has started, for a few seconds at most.
+priv fn make_clones_meet(root: str, path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.NotFound, std.sys.IoError } {
+    let log = "${root}/clones.log"
+    write_file("${root}/hook.sh", "PATH='${path}'\necho start >> '${log}'\ni=0\nwhile [ \"$$(grep -c start '${log}')\" -lt 2 ] && [ $$i -lt 50 ]; do sleep 0.1; i=$$((i+1)); done\n\"$$@\"; status=$$?\necho end >> '${log}'\nexit $$status\n")?
+    // Git takes this setting only from the user's own configuration.
+    test_git(root, ["config", "--global", "uploadpack.packObjectsHook", "sh ${root}/hook.sh"])?
+}
+
+/// The lines of the git log that contain `part`.
+priv fn git_calls(root: str, part: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    [line.clone() for line in std.text.split(std.sys.Fs.read_text("${root}/git.log")?, "\n") if line.contains("built-in: ") && line.contains(part)]
+}
+
+/// The site of the skill `gamma`.
+priv fn gamma_site() -> http.ClientStubConfig {
+    site_stub([
+        ("https://skills.example.com/.well-known/agent-skills/index.json", r#"{"skills":[{"name":"gamma","description":"gamma skill","files":["SKILL.md"]}]}"#),
+        ("https://skills.example.com/.well-known/agent-skills/gamma/SKILL.md", skill_text("gamma")),
+    ])
+}
+
+test "skills install fetches sources in parallel: overlaps clones and still installs every skill" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-pin-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        for name in ["alpha", "beta"] { make_repo(root, "acme/${name}.git", [("skills/${name}/SKILL.md", skill_text(name))])? }
+        write_three_sources_lock(project)?
+        make_clones_meet(root, path)?
+        let status = provide { http.Client.Stub(gamma_site()) } { install_in(project, [])? }
+        assert status == 0
+        let marks: Vec<str> = [line.clone() for line in std.text.split(std.sys.Fs.read_text("$root/clones.log")?, "\n") if line == "start" || line == "end"]
+        assert marks == ["start", "start", "end", "end"]
+        for name in ["alpha", "beta", "gamma"] { assert restored_text(project, name)?.contains("name: $name") }
+    }
+}
+
+test "skills install fetches sources in parallel: records the well-known digest so `update` can track the skill" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-pin-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        for name in ["alpha", "beta"] { make_repo(root, "acme/${name}.git", [("skills/${name}/SKILL.md", skill_text(name))])? }
+        write_three_sources_lock(project)?
+        provide { http.Client.Stub(gamma_site()) } { install_in(project, [])? }
+        let entry = locked(project, "gamma")?
+        assert entry.source == "skills.example.com" && entry.source_type == "well-known"
+        assert entry.source_url == .Some("https://skills.example.com")
+        assert (entry.well_known_digest ?? "").starts_with("sha256:")
+        assert entry.computed_hash != "x"
+    }
+}
+
+test "skills install fetches sources in parallel: restores a named nested skill even when its repository has a root skill" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-pin-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        make_repo(root, "acme/alpha.git", [("SKILL.md", skill_text("root-skill")), ("skills/alpha/SKILL.md", skill_text("alpha"))])?
+        make_repo(root, "acme/beta.git", [("skills/beta/SKILL.md", skill_text("beta"))])?
+        write_three_sources_lock(project)?
+        log_git_calls(root)
+        provide { http.Client.Stub(gamma_site()) } { install_in(project, [])? }
+        assert restored_text(project, "alpha")?.contains("name: alpha")
+        assert [line.clone() for line in git_calls(root, " clone ")? if line.contains("acme/alpha.git")].len() == 1
+    }
+}
+
+test "skills install fetches sources in parallel: installs the sources that succeeded when another clone fails" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-pin-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        make_repo(root, "acme/beta.git", [("skills/beta/SKILL.md", skill_text("beta"))])?
+        write_three_sources_lock(project)?
+        let status = provide { http.Client.Stub(gamma_site()) } { install_in(project, [])? }
+        assert status == 1
+        assert restored_text(project, "beta")?.contains("name: beta")
+    }
+}
+
+test "skills install fetches sources in parallel: verifies a well-known skill against the lock under --frozen-lockfile" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-pin-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        for name in ["alpha", "beta"] { make_repo(root, "acme/${name}.git", [("skills/${name}/SKILL.md", skill_text(name))])? }
+        write_three_sources_lock(project)?
+        let before = std.sys.Fs.read_text("$project/skills-lock.json")?
+        let status = provide { http.Client.Stub(gamma_site()) } { install_in(project, ["--frozen-lockfile"])? }
+        assert status == 1
+        assert take_output()?.contains("gamma has changed")
+        assert std.sys.Fs.read_text("$project/skills-lock.json")? == before
+    }
+}
+
+/// Runs `skills add <source>` for Codex in `cwd`, as its own program would. Answers whether it worked.
+priv fn adds_in_own_context(home: str, cwd: str, source: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    let env = try { std.sys.EnvMap.from([("HOME", home.clone()), ("DISABLE_TELEMETRY", "1")])? } catch { std.Malformed { .. } => return false }
+    provide { std.sys.Env.Fixed(env), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()) } {
+        try { add_in(cwd, [source.clone(), "-a", "codex", "--copy", "-y"])? == 0 } catch { bskills.core.Diag { .. } | std.sys.IoError { .. } => false }
+    }
+}
+
+test "retains all entries across concurrent installSkills calls" {
+    provide { std.sys.Env.Fixed(list_env()?), std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-race-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        std.sys.Fs.make_dir_all("$root/project")?
+        let names = ["alpha", "bravo", "charlie", "delta"]
+        for name in names { write_file("$root/$name/SKILL.md", skill_text(name))? }
+        let worked = std.tasks.par_map(names, { name => adds_in_own_context(root, "$root/project", "$root/$name") })
+        assert !worked.contains(false)
+        assert bskills.lock.read_local_lock("$root/project")?.skill_names() == names
+    }
+}

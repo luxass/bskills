@@ -1,0 +1,191 @@
+/// What sync may replace or remove: only what it installed itself, never the folders of
+/// `skills add` or of the user.
+namespace bskills.commands
+
+/// Where a skill can be: the shared folder and the folders of agents, each once.
+pub struct SkillDestinations { pub shared: str, pub all: Vec<str> }
+
+pub fn Context.skill_destinations(ctx: Context, name: str, agents: Vec<str>) -> SkillDestinations needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
+    let shared = bskills.agents.get_canonical_path(name, false, ctx.host)?
+    let all: Vec<str> = [shared.clone()]
+    for id in agents {
+        let .Some(spec) = bskills.agents.get_agent(id) else { continue }
+        let path = bskills.agents.get_install_path(name, spec, false, ctx.host)?
+        if !all.contains(path) { all.push(path) }
+    }
+    SkillDestinations { shared, all }
+}
+
+/// Where the symlink at `path` points, as an absolute path, or `.None` when it is no symlink.
+priv fn link_target(path: str) -> Option<str> needs { std.sys.Fs } {
+    if entry_kind_at(path) != .Some(.Symlink) { return .None }
+    let target = std.sys.Fs.read_link(path) catch { std.sys.IoError { .. } => return .None }
+    .Some(if std.path.is_abs(target) { std.path.normalize(target) } else { std.path.normalize(std.path.join(dir_name(path), target)) })
+}
+
+priv fn is_under_node_modules(path: str) -> bool {
+    for part in path.split("/") { if part == "node_modules" { return true } }
+    false
+}
+
+/// Whether `path` is a symlink to a folder in `node_modules`, which only sync makes.
+pub fn links_into_node_modules(path: str) -> bool needs { std.sys.Fs } {
+    if link_target(path) is .Some(target) { is_under_node_modules(target) } else { false }
+}
+
+/// Whether the folder still holds exactly what sync wrote.
+priv fn matches_sync_hash(path: str, entry: bskills.lock.LocalLockEntry) -> bool needs { std.sys.Fs } {
+    let eve_hash = entry.eve_hash ?? ""
+    if entry.computed_hash == "" && eve_hash == "" { return false }
+    let hash = bskills.skills.compute_skill_folder_hash(path, bskills.sources.CloneRoots.new()) catch { std.sys.IoError { .. } => return false }
+    hash == entry.computed_hash || hash == eve_hash
+}
+
+/// Why what stands at `path` is not from sync, or `.None` when it is, or when nothing is there.
+/// Older versions gave all names without ASCII letters the same folder, so the lock alone does not
+/// prove whose such a folder is.
+pub fn Context.foreign_reason(ctx: Context, path: str, shared: str, entry: Option<bskills.lock.LocalLockEntry>) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(kind) = entry_kind_at(path) else { return .None }
+    let shown = bskills.ui.shorten_path(path, ctx.host.cwd)
+    if kind == .Symlink {
+        let target = link_target(path) ?? ""
+        if is_under_node_modules(target) || target == shared { return .None }
+        return .Some("${shown} is a symlink to ${bskills.skills.sanitize_metadata(bskills.ui.shorten_path(target, ctx.host.cwd))}")
+    }
+    if entry is .Some(locked) {
+        let folder = base_name(path)
+        let is_ascii = true
+        for i in 0..folder.len() { if folder.byte(i) >= 128 { is_ascii = false } }
+        if is_owned_by_sync(locked) && (is_ascii || matches_sync_hash(path, locked)) { return .None }
+    }
+    .Some("${shown} already exists and was not installed by sync")
+}
+
+/// Whether `path` is a folder outside the hidden agent folders, such as `skills/`, that differs
+/// from what sync wrote. The repository may well keep its own files there.
+priv fn Context.is_unmanaged_dir(ctx: Context, path: str, entry: Option<bskills.lock.LocalLockEntry>) -> bool needs { std.sys.Fs } {
+    if std.path.relative(ctx.host.cwd, path).starts_with(".") { return false }
+    let .Some(kind) = entry_kind_at(path) else { return false }
+    if kind == .Symlink { return false }
+    if entry is .Some(locked) { !matches_sync_hash(path, locked) } else { true }
+}
+
+/// Why sync must leave the skill alone, or `.None` when it may install it.
+pub fn Context.blocked_reason(ctx: Context, name: str, agents: Vec<str>, entry: Option<bskills.lock.LocalLockEntry>) -> Option<str>
+    needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
+    if entry is .Some(locked) {
+        if !is_owned_by_sync(locked) { return .Some("installed with `skills add` from ${bskills.skills.sanitize_metadata(locked.source)}") }
+    }
+    let places = ctx.skill_destinations(name, agents)?
+    for path in places.all { if ctx.foreign_reason(path, places.shared, entry) is .Some(reason) { return .Some(reason) } }
+    .None
+}
+
+/// A skill that no dependency provides any more. `lock_key` is missing for a link without an entry.
+@derive(Eq)
+pub struct StaleSkill { pub name: str, pub lock_key: Option<str> }
+
+/// The names in the shared folder that link into `node_modules`.
+pub fn Context.linked_package_skills(ctx: Context) -> Vec<str> needs { std.sys.Fs } {
+    let base = bskills.agents.get_canonical_skills_dir(false, ctx.host)
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(base) ?? []
+    [entry.name.clone() for entry in entries if links_into_node_modules(std.path.join(base, entry.name))]
+}
+
+/// The skills to remove, sorted. `provided` holds the folder names of the skills found now.
+pub fn Context.find_stale_skills(ctx: Context, lock: bskills.lock.LockDocument, provided: Vec<str>, sources: Vec<DeclaredSource>, options: SyncOptions) -> Vec<StaleSkill>
+    needs { std.sys.Fs } {
+    let stale: Vec<StaleSkill> = []
+    let kept = provided.clone()
+    for key in lock.skill_names() {
+        let .Some(entry) = lock.local_entry(key) else { continue }
+        let folder = bskills.skills.sanitize_name(key)
+        let is_kept_remote = entry.source_type != "node_modules"
+            && (!options.remote || (sources.any({ source => source.requests(key, entry) && source.allows(key, options) })))
+        if !is_owned_by_sync(entry) || is_kept_remote { kept.push(folder); continue }
+        // Of several keys for one folder, the last one counts.
+        if stale.find_index({ item => item.name == folder }) is .Some(at) { stale[at].lock_key = .Some(key.clone()) } else {
+            stale.push(StaleSkill { name: folder, lock_key: .Some(key.clone()) })
+        }
+    }
+    for name in ctx.linked_package_skills() {
+        if !(stale.any({ item => item.name == name })) { stale.push(StaleSkill { name: name.clone(), lock_key: .None }) }
+    }
+    let found: Vec<StaleSkill> = [item.clone() for item in stale if !kept.contains(item.name)]
+    found.sort_by_key({ item => item.name.clone() })
+    found
+}
+
+/// The paths, relative to the project, that removing the skills would delete.
+pub fn Context.stale_paths(ctx: Context, stale: Vec<StaleSkill>, lock: bskills.lock.LockDocument) -> Vec<str>
+    needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
+    let paths: Vec<str> = []
+    for item in stale {
+        let entry = lock.local_entry(item.lock_key ?? "")
+        let places = ctx.skill_destinations(item.name, bskills.agents.get_agent_ids())?
+        for path in places.all {
+            if entry_kind_at(path) is .None || (path != places.shared && ctx.is_unmanaged_dir(path, entry)) { continue }
+            if ctx.foreign_reason(path, places.shared, entry) is .None { paths.push(std.path.relative(ctx.host.cwd, path)) }
+        }
+    }
+    paths
+}
+
+/// Whether two JSON values mean the same. The order of members does not count, because every write of
+/// the lock may change it.
+priv fn is_same_json(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (.Object { keys, values }, .Object { keys: other_keys, .. }) => {
+            if keys.len() != other_keys.len() { return false }
+            for i in 0..keys.len() {
+                let .Some(other) = bskills.lock.member(b, keys[i]) else { return false }
+                if !is_same_json(values[i], other) { return false }
+            }
+            true
+        },
+        (.List { items }, .List { items: others }) => {
+            if items.len() != others.len() { return false }
+            for i in 0..items.len() { if !is_same_json(items[i], others[i]) { return false } }
+            true
+        },
+        _ => a == b,
+    }
+}
+
+priv fn is_same_locked(a: Vec<bskills.lock.NamedLocalEntry>, b: Vec<bskills.lock.NamedLocalEntry>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].name != b[i].name || !is_same_json(a[i].entry.raw, b[i].entry.raw) { return false } }
+    true
+}
+
+/// Removes the skills and their lock entries. Answers those that it left alone because another
+/// process changed their entries since `lock` was read.
+pub fn Context.remove_stale_skills(ctx: Context, stale: Vec<StaleSkill>, lock: bskills.lock.LockDocument) -> Vec<str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bskills.core.Diag, std.sys.IoError } {
+    let skipped: Vec<str> = []
+    if stale.len() == 0 { return skipped }
+    let console = ctx.console.clone()
+    let current = bskills.lock.read_local_lock(ctx.host.cwd)?
+    for item in stale {
+        if !is_same_locked(locked_in_folder(current, item.name), locked_in_folder(lock, item.name)) { skipped.push(item.name.clone()); continue }
+        let entry = lock.local_entry(item.lock_key ?? "")
+        let is_owned = if entry is .Some(locked) { is_owned_by_sync(locked) } else { false }
+        let places = ctx.skill_destinations(item.name, bskills.agents.get_agent_ids())?
+        for path in places.all {
+            if entry_kind_at(path) is .None { continue }
+            if is_owned && path != places.shared && ctx.is_unmanaged_dir(path, entry) {
+                console.warn(bskills.core.Diag {
+                    code: "SKILLS_REMOVE_UNMANAGED_DIR_KEPT",
+                    why: "Kept ${bskills.ui.shorten_path(path, ctx.host.cwd)}: it is not an unmodified copy installed by skills",
+                    fix: "Delete it by hand if you no longer need it",
+                })
+                continue
+            }
+            if ctx.foreign_reason(path, places.shared, entry) is .None { std.sys.Fs.remove_tree(path)? }
+        }
+        // Under the file lock, so that entries that others add meanwhile stay.
+        if item.lock_key is .Some(key) { let _ = bskills.lock.remove_from_local_lock(ctx.host.cwd, key)? }
+        console.log_info("Removed ${console.palette.cyan(bskills.skills.sanitize_metadata(item.name))} ${console.palette.dim("(no longer provided by a dependency)")}")
+    }
+    skipped
+}
