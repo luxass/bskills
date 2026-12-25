@@ -61,13 +61,17 @@ test "allows loopback http directory URLs" {
     }
 }
 
-test "stages selected packs as one grouped local install source" {
-    let text = skill_text("write-update")
+/// The gzipped tar archive of one text file.
+priv fn notion_archive(path: str, text: str) -> Vec<u8> fails { tar.Error } {
     let writer = tar.Writer.with_options(tar.Options.raw())
     let packed: Vec<u8> = []
-    writer.write_entry(tar.Header.file("company-wide/skills/write-update/SKILL.md", text.len), std.bytes.of_str(text).view_of(), mut packed)?
+    writer.write_entry(tar.Header.file(path, text.len), std.bytes.of_str(text).view_of(), mut packed)?
     tar.Writer.finish(move writer, mut packed)?
-    let archive = std.compress.gzip.compress(packed.view_of())
+    std.compress.gzip.compress(packed.view_of())
+}
+
+test "stages selected packs as one grouped local install source" {
+    let archive = notion_archive("company-wide/skills/write-update/SKILL.md", skill_text("write-update"))?
     let config = http.ClientStubConfig.with_route(http.ClientStubConfig.empty(), http.StubRoute.ok(.Get, .Exact { path: "/company-wide.tgz" }, 200, http.ClientHeaders.new(), archive.clone()))
     provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeNtn([("/v1/users/me", me_json("\"Acme HQ\"")), ("/v1/ai/plugins ", list_page([pack_json(">tO?", "Company-wide", "a")])), ("/v1/ai/plugins/", directory_json(">tO?", "https://downloads.example/company-wide.tgz"))]), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(move config), std.sys.Random.Fixed, std.tasks.PoolTasks } {
         for dir in ["/project", "/tmp"] { std.sys.Fs.make_dir_all(dir)? }
@@ -135,5 +139,40 @@ test "returns null rather than throwing on %s" {
 test "fails when the locked pack is no longer in the workspace" {
     provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeNtn([("/v1/ai/plugins", list_page([]))]), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
         assert reason_of(try download_notion_url("notion://packs/pack-gone")).contains("No matching Notion packs found for: pack-gone")
+    }
+}
+
+// From upstream's e2e/notion.e2e.ts.
+test "locks Notion installs so update and restore fetch them through ntn again" {
+    let page = "0123456789abcdef0123456789abcdef"
+    let config = http.ClientStubConfig.empty()
+    let archives: Vec<(str, Vec<u8>)> = [
+        ("/team.tgz", notion_archive("team/skills/notion-alpha/SKILL.md", skill_text("notion-alpha"))?),
+        ("/page.tgz", notion_archive("page/SKILL.md", skill_text("release-notes"))?),
+    ]
+    for (path, archive) in archives {
+        config = http.ClientStubConfig.with_route(move config, http.StubRoute.ok(.Get, .Exact { path: path.clone() }, 200, http.ClientHeaders.new(), archive.clone()))
+    }
+    // Two downloads run at once, so their temporary folders need different names.
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeNtn([("/v1/users/me", me_json("\"Acme HQ\"")), ("/v1/ai/plugins ", list_page([pack_json("pack-team", "Team Pack", "a")])), ("/v1/ai/plugins/", directory_json("pack-team", "https://downloads.example/team.tgz")), ("/v1/ai/skills/", directory_json("01234567-89ab-cdef-0123-456789abcdef", "https://downloads.example/page.tgz"))]), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(move config), std.sys.Random.Live, std.tasks.PoolTasks } {
+        for dir in ["/project", "/tmp"] { std.sys.Fs.make_dir_all(dir)? }
+        assert run_cli(["add", "notion", "--skill", "team-pack", "-a", "codex", "-y"])?.status == 0
+        assert run_cli(["add", "https://www.notion.so/acme/Release-Notes-${page}", "-a", "codex", "-y"])?.status == 0
+        assert project_text("notion-alpha", "source")? == "notion"
+        assert project_text("notion-alpha", "sourceUrl")? == "notion://packs/pack-team"
+        assert project_text("release-notes", "sourceUrl")? == "https://www.notion.so/${page}"
+        let updated = run_cli(["update", "-p", "-y"])?
+        assert updated.status == 0
+        assert updated.out.contains("All project skills are up to date")
+
+        // As after a fresh clone, which has the lock file only.
+        std.sys.Fs.remove_tree("/project/.agents")?
+        let calls_before = ntn_calls().len()
+        assert run_cli(["install"])?.status == 0
+        assert has_file("/project/.agents/skills/notion-alpha/SKILL.md")
+        assert has_file("/project/.agents/skills/release-notes/SKILL.md")
+        let calls = std.text.join([call.clone() for call in ntn_calls()[calls_before..]], "\n")
+        assert calls.contains("/v1/ai/plugins/pack-team")
+        assert calls.contains("/v1/ai/skills/01234567-89ab-cdef-0123-456789abcdef")
     }
 }
