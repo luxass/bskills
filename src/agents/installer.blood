@@ -176,59 +176,39 @@ priv fn install_to_dirs(
 ) -> InstallResult
     needs { std.sys.Fs } fails { bskills.core.Diag, std.sys.IoError, std.Malformed, yaml.Error } {
     let folder = source.folder()
-    // Upstream reports every in-memory install that is not a copy as a symlink install.
-    let mode: InstallMode = if folder is .Some(_) { options.mode } else { .Symlink }
     if folder is .Some(path) {
         if host.paths_overlap(path, agent_dir) || destroys_source(path, agent_dir, canonical_dir, options.mode, host) {
             return InstallResult { success: true, path: agent_dir.clone(), mode: options.mode, skipped: true }
         }
     }
+    // Upstream reports every in-memory install that is not a copy as a symlink install.
+    let mode: InstallMode = if folder is .Some(_) || options.mode == .Copy { options.mode } else { .Symlink }
     let skip_agent_dir = should_skip_project_agent_dir(spec, host.cwd, options)
-    if options.mode == .Copy {
+    if options.mode == .Copy || (spec.owns_canonical_dir && options.mode == .Symlink && skip_agent_dir) {
         if !skip_agent_dir { source.write_to(agent_dir, spec, host, options, mut warnings)? }
         return InstallResult {
             success: true,
             path: agent_dir.clone(),
-            mode: .Copy,
+            mode,
             skipped: skip_agent_dir,
             missing_agent_project_directory: skip_agent_dir,
         }
     }
-    if spec.owns_canonical_dir && options.mode == .Symlink && skip_agent_dir {
-        return InstallResult {
-            success: true,
-            path: agent_dir.clone(),
-            mode,
-            skipped: true,
-            missing_agent_project_directory: true,
-        }
-    }
 
     let result = InstallResult { success: true, path: canonical_dir.clone(), canonical_path: .Some(canonical_dir.clone()), mode }
-    let source_is_canonical = false
-    if folder is .Some(path) {
-        let real = bskills.utils.real_path(path) catch { std.sys.IoError { .. } => path.clone() }
-        let real_canonical = resolve_parent_symlinks(canonical_dir)
-        source_is_canonical = path == canonical_dir || real == real_canonical
-        if !source_is_canonical && (host.paths_overlap(path, canonical_dir) || host.paths_overlap(real, real_canonical)) {
-            result.skipped = true
-            return result
-        }
+    let place = canonical_place(folder, canonical_dir, host)
+    if place == .Overlapping {
+        result.skipped = true
+        return result
     }
 
     let reads_canonical = options.global && spec.reads_canonical_globally()
-    let skip_canonical_write = source_is_canonical || options.canonical_already_prepared
+    let skip_canonical_write = place == .Source || options.canonical_already_prepared
     // Both targets are checked before the first write, so that a refusal changes nothing.
     if !skip_canonical_write { assert_not_category_dir(canonical_dir)? }
     if !reads_canonical && !skip_agent_dir { assert_not_category_dir(agent_dir)? }
 
-    if !skip_canonical_write {
-        let linked = false
-        if options.mode == .Link {
-            if folder is .Some(path) { linked = create_symlink(path, canonical_dir, host)? }
-        }
-        if !linked { source.write_to(canonical_dir, spec, host, options, mut warnings)? }
-    }
+    if !skip_canonical_write { source.write_canonical(canonical_dir, spec, host, options, mut warnings)? }
     if reads_canonical { return result }
     if skip_agent_dir {
         result.skipped = true
@@ -241,6 +221,41 @@ priv fn install_to_dirs(
         result.symlink_failed = true
     }
     result
+}
+
+/// How the shared folder of a skill relates to the skill's source.
+@derive(Eq, Copy)
+priv enum CanonicalPlace {
+    /// Apart from the source, or the source is not a folder.
+    Separate,
+    /// The shared folder is the source.
+    Source,
+    /// One is inside the other, so writing would damage the source.
+    Overlapping,
+}
+
+priv fn canonical_place(folder: Option<str>, canonical_dir: str, host: Host) -> CanonicalPlace needs { std.sys.Fs } {
+    let .Some(path) = folder else { return .Separate }
+    let real = bskills.utils.real_path(path) catch { std.sys.IoError { .. } => path.clone() }
+    let real_canonical = resolve_parent_symlinks(canonical_dir)
+    if path == canonical_dir || real == real_canonical { return .Source }
+    if host.paths_overlap(path, canonical_dir) || host.paths_overlap(real, real_canonical) { return .Overlapping }
+    .Separate
+}
+
+/// Writes the shared copy, or links it to the source for [[InstallMode]] `Link`.
+priv fn InstallSource.write_canonical(
+    source: InstallSource,
+    canonical_dir: str,
+    spec: AgentSpec,
+    host: Host,
+    options: InstallOptions,
+    mut warnings: Vec<bskills.core.Diag>,
+) needs { std.sys.Fs } fails { bskills.core.Diag, std.sys.IoError, std.Malformed, yaml.Error } {
+    if options.mode == .Link {
+        if source.folder() is .Some(path) { if create_symlink(path, canonical_dir, host)? { return } }
+    }
+    source.write_to(canonical_dir, spec, host, options, mut warnings)?
 }
 
 /// Replaces `dir` with the skill.

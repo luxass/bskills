@@ -21,39 +21,30 @@ pub struct SyncPlan {
     stale: Vec<StaleSkill>,
 }
 
+/// The package skills and git sources that the options allow.
+priv struct SyncCandidates {
+    found: Vec<PackageSkill>,
+    sources: Vec<DeclaredSource>,
+    /// A manifest could not be read, so a skill that is not found may still have its package.
+    is_incomplete: bool,
+}
+
 /// Finds out what to do, and prints it. Changes nothing but `.gitignore`, and that only when
 /// there is nothing to sync.
 pub fn Context.plan_sync(mut ctx: Context, options: SyncOptions) -> SyncPlan needs { CommandServices } fails { SyncEnded, bskills.core.Diag, std.sys.IoError } {
     let console = ctx.console.clone()
     let palette = console.palette
-    let cwd = ctx.host.cwd.clone()
-    console.print_line()
-    if ctx.running_agent is .Some(agent) {
-        console.agent_detected_note(agent, "installing")
-    } else { console.intro(palette.bg_cyan(palette.black(" skills sync "))) }
+    let candidates = ctx.find_sync_candidates(options)?
+    let found = candidates.found.clone()
+    let sources = candidates.sources.clone()
 
-    let spinner = console.spinner()
-    spinner.start("Scanning node_modules for skills…")
-    let discovery = discover_package_skills(cwd, options.recursive)?
-    if discovery.errors.len() > 0 {
-        spinner.stop(palette.red("Could not discover skills from package.json"))
-        for error in discovery.errors { console.log_error(palette.format_diag(error)) }
-        console.error_outro(palette.red("Fix the package.json error and run sync again."))
-        fail SyncEnded { status: 1 }
-    }
-    let found: Vec<PackageSkill> = [item.clone() for item in discovery.skills if options.allows(item.skill.name, item.package)]
-    let sources = options.filter_sources(discovery.remote)
-    spinner.stop(if found.len() > 0 { "Found ${bskills.ui.pluralize(found.len(), "skill")} in node_modules" } else { palette.yellow("No skills found") })
-    for warning in discovery.warnings { console.log_warn(palette.format_diag(warning)) }
-
-    let lock = bskills.lock.read_local_lock(cwd)?
+    let lock = bskills.lock.read_local_lock(ctx.host.cwd)?
     let frozen = options.frozen_lockfile ?? bskills.utils.is_ci()
     let gitignore = options.gitignore ?? ctx.config.gitignore ?? bskills.utils.GitignoreMode.Auto
     let provided: Vec<str> = [bskills.skills.sanitize_name(item.skill.name) for item in found]
 
-    // With an unreadable manifest, a skill that is not found may still have its package.
     let stale: Vec<StaleSkill> = []
-    if options.cleanup && !discovery.is_incomplete {
+    if options.cleanup && !candidates.is_incomplete {
         stale = ctx.find_stale_skills(lock, provided, sources, options)
         if frozen && ctx.refuses_changes(["${item.name} is no longer provided by a dependency" for item in stale]) { fail SyncEnded { status: 1 } }
     }
@@ -70,30 +61,14 @@ pub fn Context.plan_sync(mut ctx: Context, options: SyncOptions) -> SyncPlan nee
         if item.skill.description != "" { console.log_message(palette.dim("  ${item.skill.description}")) }
     }
 
-    let agents: Vec<str> = []
-    if has_candidates {
-        agents = ctx.choose_sync_agents(options) catch {
-            InstallCancelled { status } => fail SyncEnded { status },
-            bskills.core.Diag { code, why, fix } => {
-                console.log_error(palette.format_diag(bskills.core.Diag { code, why, fix }))
-                fail SyncEnded { status: 1 }
-            },
-        }
-    }
+    let agents = if has_candidates { ctx.settle_sync_agents(options)? } else { [] }
     let plan = SyncPlan {
         is_copy: options.copy || (!options.symlink && ctx.config.mode == .Some(.Copy)),
         skills: ctx.choose_package_skills(found, agents, lock)?,
         cached: ctx.choose_cached_skills(cached, agents, lock)?,
         agents, frozen, gitignore, lock, provided, sources: missing, stale,
     }
-    if frozen {
-        let changes: Vec<str> = []
-        for item in plan.skills {
-            let hash = bskills.skills.compute_skill_folder_hash(item.skill.path, bskills.sources.CloneRoots.new())?
-            if bskills.lock.lock_change_reason(plan.lock, item.skill.name, hash, item.version) is .Some(reason) { changes.push(reason) }
-        }
-        if ctx.refuses_changes(changes) { fail SyncEnded { status: 1 } }
-    }
+    if frozen { ctx.check_frozen_sync(plan)? }
     if !plan.has_installs() && plan.stale.len() == 0 {
         ctx.sync_gitignore(gitignore, frozen, plan.lock, GitignorePlan { dry_run: options.dry_run })
         console.print_line()
@@ -104,6 +79,52 @@ pub fn Context.plan_sync(mut ctx: Context, options: SyncOptions) -> SyncPlan nee
     console.print_line()
     console.note(std.text.join(ctx.sync_summary(plan, options.dry_run)?, "\n"), "Sync Summary")
     plan
+}
+
+/// Prints the title, and looks for skills in the project's packages.
+priv fn Context.find_sync_candidates(ctx: Context, options: SyncOptions) -> SyncCandidates needs { CommandServices } fails { SyncEnded, bskills.core.Diag } {
+    let console = ctx.console.clone()
+    let palette = console.palette
+    console.print_line()
+    if ctx.running_agent is .Some(agent) {
+        console.agent_detected_note(agent, "installing")
+    } else { console.intro(palette.bg_cyan(palette.black(" skills sync "))) }
+
+    let spinner = console.spinner()
+    spinner.start("Scanning node_modules for skills…")
+    let discovery = discover_package_skills(ctx.host.cwd, options.recursive)?
+    if discovery.errors.len() > 0 {
+        spinner.stop(palette.red("Could not discover skills from package.json"))
+        for error in discovery.errors { console.log_error(palette.format_diag(error)) }
+        console.error_outro(palette.red("Fix the package.json error and run sync again."))
+        fail SyncEnded { status: 1 }
+    }
+    let found: Vec<PackageSkill> = [item.clone() for item in discovery.skills if options.allows(item.skill.name, item.package)]
+    let sources = options.filter_sources(discovery.remote)
+    spinner.stop(if found.len() > 0 { "Found ${bskills.ui.pluralize(found.len(), "skill")} in node_modules" } else { palette.yellow("No skills found") })
+    for warning in discovery.warnings { console.log_warn(palette.format_diag(warning)) }
+    SyncCandidates { found, sources, is_incomplete: discovery.is_incomplete }
+}
+
+/// Chooses the agents, and ends the sync when that fails or the user cancels.
+priv fn Context.settle_sync_agents(mut ctx: Context, options: SyncOptions) -> Vec<str> needs { CommandServices } fails { SyncEnded } {
+    ctx.choose_sync_agents(options) catch {
+        InstallCancelled { status } => fail SyncEnded { status },
+        bskills.core.Diag { code, why, fix } => {
+            ctx.console.log_error(ctx.console.palette.format_diag(bskills.core.Diag { code, why, fix }))
+            fail SyncEnded { status: 1 }
+        },
+    }
+}
+
+/// Ends a frozen sync that would change the lock.
+priv fn Context.check_frozen_sync(ctx: Context, plan: SyncPlan) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { SyncEnded, bskills.core.Diag, std.sys.IoError } {
+    let changes: Vec<str> = []
+    for item in plan.skills {
+        let hash = bskills.skills.compute_skill_folder_hash(item.skill.path, bskills.sources.CloneRoots.new())?
+        if bskills.lock.lock_change_reason(plan.lock, item.skill.name, hash, item.version) is .Some(reason) { changes.push(reason) }
+    }
+    if ctx.refuses_changes(changes) { fail SyncEnded { status: 1 } }
 }
 
 pub fn SyncPlan.has_installs(plan: SyncPlan) -> bool { plan.skills.len() > 0 || plan.sources.len() > 0 || plan.cached.len() > 0 }
