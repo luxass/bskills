@@ -30,15 +30,23 @@ pub fn MigrateSkipReason.id(reason: MigrateSkipReason) -> str {
     }
 }
 
+/// Which file a path led to. Another file under the same path has another identity.
+@derive(Eq, Show)
+pub struct SourceIdentity {
+    pub dev: u64,
+    pub inode: u64,
+}
+
+priv fn identity_of(stat: std.sys.Stat) -> SourceIdentity { SourceIdentity { dev: stat.dev, inode: stat.inode } }
+
 @derive(Eq, Show)
 pub struct MigrateAction {
     pub kind: MigrateActionKind,
     pub skill: str,
     pub from: str,
     pub to: str,
-    /// The inode of `from` when the plan was made. Upstream compares the device too, which
-    /// `std.sys.Stat` does not have.
-    pub source_inode: Option<u64> = .None,
+    /// The device and inode of `from` when the plan was made.
+    pub source_identity: Option<SourceIdentity> = .None,
 }
 
 @derive(Eq, Show)
@@ -122,16 +130,12 @@ priv fn check_canonical_destination(host: bskills.agents.Host, dir: str, boundar
     if !host.is_path_safe(boundary, dir) { fail UnsafePath { reason: "canonical destination is outside the boundary root" } }
     let .Some(real_boundary) = real_path_or_none(boundary) else { fail UnsafePath { reason: "boundary root does not exist" } }
     let current = boundary.clone()
-    let missing = false
-    for segment in path_segments(boundary, dir) {
+    let missing = for segment in path_segments(boundary, dir) {
         let next = bskills.agents.join_path(current, segment)
-        let .Some(stat) = lstat_or_none(next) else {
-            missing = true
-            break
-        }
+        let .Some(stat) = lstat_or_none(next) else { break true }
         if stat.kind != .Dir { fail UnsafePath { reason: "canonical path segment is a symlink or non-directory: ${next}" } }
         current = next
-    }
+    } else { false }
     let real = real_path_or_none(current) ?? ""
     if real == "" || !host.is_path_safe(real_boundary, real) {
         fail UnsafePath { reason: "canonical destination resolves outside the boundary root" }
@@ -251,6 +255,7 @@ pub fn plan_legacy_migration(host: bskills.agents.Host, options: PlanMigrationOp
         // The shared folder itself is never a legacy source.
         if destination.real_dir is .Some(real) && checked.real_dir == .Some(real.clone()) { continue }
         let names: Vec<str> = sorted_names(legacy_dir) ?? []
+        bskills.lock.sort_like_locale_compare(mut names)
         for name in names {
             if wanted is .Some(some) && !some.contains(name) { continue }
             plan.add_entry(host, bskills.agents.join_path(legacy_dir, name), name, locked, options)
@@ -267,7 +272,7 @@ priv fn MigrationPlan.add_entry(mut plan: MigrationPlan, host: bskills.agents.Ho
     if stat.kind == .Symlink {
         let target = real_path_or_none(from)
         if target is .Some(_) && target == real_path_or_none(to) {
-            plan.actions.push(MigrateAction { kind: .UnlinkSymlink, skill: name.clone(), from: from.clone(), to, source_inode: .Some(stat.inode) })
+            plan.actions.push(MigrateAction { kind: .UnlinkSymlink, skill: name.clone(), from: from.clone(), to, source_identity: .Some(identity_of(stat)) })
         } else {
             plan.skipped.push(MigrateSkipped { reason: .ExternalSymlink, skill: name.clone(), from: from.clone() })
         }
@@ -296,7 +301,7 @@ priv fn MigrationPlan.add_entry(mut plan: MigrationPlan, host: bskills.agents.Ho
         plan.skipped.push(MigrateSkipped { reason, skill: name.clone(), from: from.clone(), to: .Some(to) })
         return
     }
-    plan.actions.push(MigrateAction { kind: .Copy, skill: name.clone(), from: from.clone(), to, source_inode: .Some(stat.inode) })
+    plan.actions.push(MigrateAction { kind: .Copy, skill: name.clone(), from: from.clone(), to, source_identity: .Some(identity_of(stat)) })
 }
 
 /// Whether `dir` has a `SKILL.md` that is a real file inside it.
@@ -336,7 +341,7 @@ priv fn apply_action(host: bskills.agents.Host, plan: MigrationPlan, action: Mig
         fail UnsafePath { reason: "migration source parent resolves to the canonical directory" }
     }
     let stat = std.sys.Fs.lstat(action.from)?
-    if action.source_inode is .Some(inode) && inode != stat.inode {
+    if action.source_identity is .Some(identity) && identity != identity_of(stat) {
         fail UnsafePath { reason: "migration source identity changed after planning" }
     }
     if !host.is_path_safe(plan.canonical_dir, action.to) || action.to == plan.canonical_dir {
@@ -349,6 +354,7 @@ priv fn apply_action(host: bskills.agents.Host, plan: MigrationPlan, action: Mig
             if !plan.global && !host.is_path_safe(parent.real_boundary, real_from) {
                 fail UnsafePath { reason: "migration source resolves outside the boundary root" }
             }
+            if destination.real_dir == .Some(real_from.clone()) { fail UnsafePath { reason: "migration source resolves to the canonical directory" } }
             std.sys.Fs.make_dir_all(plan.canonical_dir)?
             let real_parent = bskills.utils.real_path(std.path.parent(action.to) ?? "/")?
             if !host.is_path_safe(destination.real_boundary, real_parent) {
@@ -375,8 +381,12 @@ priv fn apply_action(host: bskills.agents.Host, plan: MigrationPlan, action: Mig
 /// that fails halfway is taken away again, so that it never passes for the whole skill.
 priv fn copy_new_directory(from: str, to: str) needs { std.sys.Fs } fails { UnsafePath, std.sys.IoError } {
     // Fails when `to` appeared in the meantime, so the clean-up below only ever removes our copy.
-    std.sys.Fs.create_dir(to)?
-    try { copy_entries(from, to)? } catch {
+    std.sys.Fs.create_dir_mode(to, PRIVATE_DIR)?
+    try {
+        copy_entries(from, to)?
+        // Last, because a folder that allows no writing could not be filled or taken away again.
+        copy_dir_modes(from, to)?
+    } catch {
         UnsafePath { reason } => {
             discard_copy(to)
             fail UnsafePath { reason }
@@ -392,6 +402,10 @@ priv fn discard_copy(dir: str) needs { std.sys.Fs } {
     try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => {} }
 }
 
+/// The mode of a copied folder until everything is in it.
+priv const PRIVATE_DIR: u32 = 0o700
+
+/// Copies what is in the folder `from` to the new folder `to`.
 priv fn copy_entries(from: str, to: str) needs { std.sys.Fs } fails { UnsafePath, std.sys.IoError } {
     for name in sorted_names(from)? {
         let source = bskills.agents.join_path(from, name)
@@ -402,12 +416,25 @@ priv fn copy_entries(from: str, to: str) needs { std.sys.Fs } fails { UnsafePath
                 let _ = std.sys.Fs.copy_file(source, target)?
             },
             .Dir => {
-                std.sys.Fs.create_dir(target)?
+                std.sys.Fs.create_dir_mode(target, PRIVATE_DIR)?
                 copy_entries(source, target)?
             },
             .Other => fail UnsafePath { reason: "cannot copy a special file: ${source}" },
         }
     }
+}
+
+/// Gives the folder `to` and the folders in it the permissions that they have in `from`.
+priv fn copy_dir_modes(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mode = std.sys.Fs.lstat(from)?.mode
+    // File systems without permissions answer 0.
+    if mode == 0 { return }
+    for entry in std.sys.Fs.list(to)? {
+        if entry.kind == .Dir { copy_dir_modes(bskills.agents.join_path(from, entry.name), bskills.agents.join_path(to, entry.name))? }
+    }
+    let fd = std.sys.Fs.open(to, .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode.to_u32() & 0o777)?
 }
 
 /// Unlinks the symlinks in legacy folders that lead to the shared copies of `names`. `remove` and
@@ -568,7 +595,8 @@ priv fn Context.print_plan(ctx: Context, plan: MigrationPlan, target: str) needs
     let conflicts = plan.skipped_for(.Conflict)
     if conflicts.len() > 0 {
         ctx.console.print_line()
-        ctx.console.print_line("${palette.start_yellow()}Skipped ${bskills.ui.pluralize(conflicts.len(), "conflict")} (different content already exists in ${target}):${palette.reset()}")
+        let problem = if has_actions { "canonical differs" } else { "different content already exists in $target" }
+        ctx.console.print_line("${palette.start_yellow()}Skipped ${bskills.ui.pluralize(conflicts.len(), "conflict")} (${problem}):${palette.reset()}")
         ctx.print_skipped_paths(conflicts)
     }
     let untracked = plan.skipped_for(.Untracked).len()
