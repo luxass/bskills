@@ -173,7 +173,7 @@ priv fn Context.clean_updated_legacy_links(ctx: Context, run: UpdateRun) needs {
 }
 
 /// Names the agents whose folders the project uses.
-pub fn Context.print_project_agents(ctx: Context) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+pub fn Context.print_project_agents(ctx: Context) needs { std.sys.Fs, std.sys.Stdio } {
     let names: Vec<str> = []
     if std.sys.Fs.exists(std.path.join(ctx.host.cwd, bskills.core.AGENTS_DIR)) ?? false { names.push("Universal") }
     for id in bskills.agents.get_agent_ids() {

@@ -85,7 +85,7 @@ priv fn Context.report_empty_lock(ctx: Context, frozen: bool) -> u8 needs { std.
 
 /// Sorts the locked skills by what they need. A skill that cannot be restored fails here already.
 priv fn Context.plan_restore(ctx: Context, mut progress: RestoreProgress, lock: bskills.lock.LockDocument, agents: Vec<str>, options: InstallFromLockOptions) -> RestorePlan
-    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Stdio } {
     let palette = ctx.console.palette
     let plan = RestorePlan {
         agents: agents.clone(), linked_agents: [id.clone() for id in agents if !agent_has(id, { spec => spec.is_universal() })], override_mode: ctx.restore_mode(options.copy),

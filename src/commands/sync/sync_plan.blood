@@ -118,7 +118,7 @@ priv fn Context.settle_sync_agents(mut ctx: Context, options: SyncOptions) -> Ve
 }
 
 /// Ends a frozen sync that would change the lock.
-priv fn Context.check_frozen_sync(ctx: Context, plan: SyncPlan) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { SyncEnded, bskills.core.Diag, std.sys.IoError } {
+priv fn Context.check_frozen_sync(ctx: Context, plan: SyncPlan) needs { std.sys.Fs, std.sys.Stdio } fails { SyncEnded, std.sys.IoError } {
     let changes: Vec<str> = []
     for item in plan.skills {
         let hash = bskills.skills.compute_skill_folder_hash(item.skill.path, bskills.sources.CloneRoots.new())?

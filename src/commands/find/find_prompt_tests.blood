@@ -257,8 +257,9 @@ priv layer SilentServer(answered: u64): http.Client needs { http.Client, std.sys
     let asked: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
     fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
         let before = asked.with { mut n => n += 1; n - 1 }
-        try { std.sys.Stdio.write_out("<asked>")? } catch { std.sys.IoError { .. } => {} }
-        if before >= answered { try { std.tasks.sleep(std.time.millis(20_000))? } catch { std.tasks.Cancelled { .. } => {} } }
+        // The test counts these marks, so a write that failed shows there.
+        std.sys.Stdio.write_out("<asked>") ?? ()
+        if before >= answered { std.tasks.sleep(std.time.millis(20_000)) ?? () }
         http.Client.open(req)?
     }
     fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } { http.Client.read_body(mut handle, max_bytes)? }

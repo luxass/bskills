@@ -82,7 +82,7 @@ priv fn has_snapshots(slug: str) -> bool {
 
 /// Removes a temporary folder and stops trusting it. An error does not matter.
 priv fn remove_temp_dir(mut clones: bskills.sources.GitClones, dir: str) needs { std.sys.Env, std.sys.Fs } {
-    let _: Option<()> = try bskills.sources.cleanup_temp_dir(mut clones, dir)
+    bskills.sources.cleanup_temp_dir(mut clones, dir) ?? ()
 }
 
 /// The skills to install with these exclusions and requests, as `add` chooses them.
@@ -250,7 +250,7 @@ pub fn SourceFetcher.fetch_request(mut f: SourceFetcher, request: SourceRequest)
         full_depth: request.full_depth,
         requested_skills: request.skills.clone(),
         include_duplicate_names: request.include_duplicate_names,
-        git: request.git.clone(),
+        git: request.git,
         skill_paths: request.skill_paths.clone(),
     })?
 }

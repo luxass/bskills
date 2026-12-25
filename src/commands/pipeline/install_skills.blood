@@ -280,7 +280,8 @@ priv fn Context.staged_well_known_hash(ctx: Context, source: SourceSkill, fetche
     let .Some(random) = bytes else { fail bskills.core.diag("", "Could not make a temporary folder: no random bytes") }
     let dir = bskills.utils.join_path_like_node(std.sys.temp_dir(), "skills-frozen-${std.enc.hex_str(random.view_of())}")
     let hash: Result<str, std.sys.IoError> = try ctx.write_and_hash(dir, source, fetched, spec)
-    let _: Option<()> = try std.sys.Fs.remove_tree(dir)
+    // The hash is what counts. A folder that stays behind is in the temporary folder of the system.
+    std.sys.Fs.remove_tree(dir) ?? ()
     match hash { .Ok(text) => text, .Err(e) => fail io_diag(e) }
 }
 

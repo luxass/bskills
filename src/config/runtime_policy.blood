@@ -20,7 +20,7 @@ pub struct RuntimePolicy {
 /// The policy for `config`. `audit` is what `--audit` or `--no-audit` asks for, if given.
 pub fn runtime_policy(config: SkillsConfig, no_telemetry: bool, audit: Option<bool>) -> RuntimePolicy {
     let settings = config.audit.clone() ?? AuditConfig { }
-    let git = config.git.clone() ?? GitConfig { }
+    let git = config.git ?? GitConfig { }
     let telemetry: Option<bool> = if no_telemetry { .Some(false) } else { config.telemetry }
     let audit_enabled: Option<bool> = if audit is .Some(_) { audit } else if settings != (AuditConfig { }) {
         .Some(settings.enabled ?? true)
@@ -34,7 +34,7 @@ pub fn runtime_policy(config: SkillsConfig, no_telemetry: bool, audit: Option<bo
         audit_forced: audit == .Some(true),
         audit_exclude: settings.exclude.clone() ?? [],
         submodules: git.submodules ?? .SameHost,
-        git: git.clone(),
+        git: git,
         max_index_bytes: parse_well_known_max_index_bytes(config.max_index_size.clone() ?? .Null) ?? DEFAULT_MAX_INDEX_BYTES,
     }
 }

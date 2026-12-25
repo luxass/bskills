@@ -27,7 +27,7 @@ pub fn MigrateSkipReason.id(reason: MigrateSkipReason) -> str {
 }
 
 /// Which file a path led to. Another file under the same path has another identity.
-@derive(Eq, Show)
+@derive(Eq, Show, Copy)
 pub struct SourceIdentity {
     pub dev: u64,
     pub inode: u64,

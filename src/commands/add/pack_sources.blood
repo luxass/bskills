@@ -110,7 +110,7 @@ pub fn Context.install_pack_sources(mut ctx: Context, run: AddRun, skills: Vec<b
     let groups = group_pack_sources(skills)
     let requests: Vec<SourceRequest> = []
     for group in groups {
-        requests.push(SourceRequest { parsed: bskills.sources.parse_source(group.repo)?, skills: [pointer.skill.clone() for pointer in group.pointers], git: ctx.policy.git.clone() })
+        requests.push(SourceRequest { parsed: bskills.sources.parse_source(group.repo)?, skills: [pointer.skill.clone() for pointer in group.pointers], git: ctx.policy.git })
     }
     let sources = ctx.fetch_sources(requests)
     let done: Vec<u64> = []

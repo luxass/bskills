@@ -19,6 +19,7 @@ priv enum Inspection {
     Found { entry: InstallEntry },
 }
 
+@derive(Copy)
 priv enum PathState { Missing, Unknown, Present { stat: std.sys.Stat } }
 
 priv fn path_state(path: str) -> PathState needs { std.sys.Fs } {

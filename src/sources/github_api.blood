@@ -72,6 +72,7 @@ priv enum ApiAnswer {
 }
 
 /// The result of trying several endpoints.
+@derive(Copy)
 priv enum ApiLookup<T> {
     Found { value: T },
     /// GitHub hides the repository, and no login could open it, or the name is not valid.

@@ -21,7 +21,7 @@ priv struct PinClone {
 /// Clones the repository of `group`. A clone that fails gives nothing: this is only a repair.
 priv fn SourceFetcher.clone_for_pinning(mut f: SourceFetcher, group: PinGroup, git: bskills.config.GitConfig) -> PinClone needs { CommandServices } {
     let parsed = bskills.core.ParsedSource { kind: .Git, url: group.url.clone(), git_ref: group.git_ref.clone() }
-    let cloned: Option<str> = try f.clone_source(parsed, ResolveOptions { git: git.clone() })
+    let cloned: Option<str> = try f.clone_source(parsed, ResolveOptions { git: git })
     let .Some(dir) = cloned else { return PinClone { warnings: f.warnings.clone() } }
     let result = PinClone { dir: .Some(dir.clone()) }
     match (try f.checked_commit(dir, group.url, git)) {
@@ -115,7 +115,7 @@ pub fn Context.pin_project_skill_commits(mut ctx: Context, names: Vec<str>) -> u
     let installed = bskills.agents.list_installed_skills(ctx.host, bskills.agents.detect_installed_agents(ctx.host), bskills.agents.ListOptions { global: .Some(false) })
     let base = ctx.new_fetcher()
     base.in_background = true
-    let git = ctx.policy.git.clone()
+    let git = ctx.policy.git
     let env = environment_copy()
     let clones = bskills.utils.map_concurrent(groups, bskills.utils.fetch_concurrency(), { group: PinGroup => clone_for_pinning_with_env(env, base, group, git) })
 

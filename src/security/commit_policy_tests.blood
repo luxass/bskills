@@ -14,7 +14,7 @@ priv fn check(policy: bskills.config.GitConfig, time: Option<i64>, answer: Optio
     let head: Option<CommitHead> = if time is .Some(at) { .Some(CommitHead { sha: SHA, time_ms: at }) } else { .None }
     let result = check_commit_policy(head, policy, on_github, mut warnings) { sha =>
         asked = sha == SHA
-        answer.clone()
+        answer
     } catch { bskills.core.Diag { code, why, .. } => "${code}: ${why}" }
     Checked { result, warnings, asked }
 }

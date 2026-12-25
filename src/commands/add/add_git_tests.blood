@@ -78,7 +78,7 @@ test "deduplicates commit policy checks across shared clones and reuses the chec
         make_repo(root, "acme/both.git", [("skills/alpha/SKILL.md", skill_text("alpha")), ("skills/beta/SKILL.md", skill_text("beta"))])?
         let ctx = new_context([], "$root/project", "1.0.0")?
         let git = bskills.config.GitConfig { minimum_age: .Some(60), verified_only: .Some(false) }
-        let fetched = ctx.fetch_sources([SourceRequest { git: git.clone(), ..git_request("acme/both.git", ["alpha"]) }, SourceRequest { git, ..git_request("acme/both.git", ["beta"]) }])
+        let fetched = ctx.fetch_sources([SourceRequest { git: git, ..git_request("acme/both.git", ["alpha"]) }, SourceRequest { git, ..git_request("acme/both.git", ["beta"]) }])
         let .Some(first) = fetched[0].resolved else { fail std.NotFound {} }
         let .Some(second) = fetched[1].resolved else { fail std.NotFound {} }
         assert first.commit is .Some(_)

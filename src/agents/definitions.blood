@@ -71,7 +71,7 @@ pub struct AgentDir {
     pub dir: str,
 }
 
-pub fn is_valid_agent_id(id: str) -> bool { get_agent(id) is .Some(_) }
+priv fn is_valid_agent_id(id: str) -> bool { get_agent(id) is .Some(_) }
 
 /// The agent called `id`.
 pub fn get_agent(id: str) -> Option<AgentSpec> {

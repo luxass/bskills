@@ -185,7 +185,7 @@ priv fn Context.well_known_summary_items(ctx: Context, loaded: Vec<bskills.sourc
 /// Installs the skills of a pack from their own repositories where that gives the same files.
 /// Answers the places of the installed ones in `loaded`.
 priv fn Context.install_pack_skills(mut ctx: Context, run: AddRun, loaded: Vec<bskills.sources.WellKnownSkill>, names: Vec<str>, targets: AddTargets, plan: InstallPlan) -> Vec<u64>
-    needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    needs { CommandServices } fails { bskills.core.Diag } {
     // Like upstream, an installation from the source does not leave out category conflicts.
     let done = ctx.install_pack_sources(run, loaded, InstallPlacement { skip: [], ..targets.placement(run, plan) }, targets.final_targets.agents)?
     if done.len() == 0 || !run.updates_gitignore(ctx.config) || targets.final_targets.global { return done }
@@ -203,7 +203,7 @@ priv fn Context.install_pack_skills(mut ctx: Context, run: AddRun, loaded: Vec<b
 /// Reports the installation to telemetry, and writes the lock and `.gitignore`. Answers the exit
 /// status.
 priv fn Context.record_well_known(mut ctx: Context, run: AddRun, url: str, sources: Vec<SourceSkill>, targets: AddTargets, results: Vec<TargetInstallResult>) -> u8
-    needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    needs { CommandServices } fails { std.sys.IoError } {
     let global = targets.final_targets.global
     let fetched = FetchedSource { parsed: bskills.core.ParsedSource { kind: .WellKnown, url: url.clone() }, resolved: .Some(ResolvedSkills { skills: [] }) }
     ctx.track_source_install(fetched, sources, InstallReport { agents: targets.final_targets.agents.clone(), global, metadata: run.options.metadata.clone() })

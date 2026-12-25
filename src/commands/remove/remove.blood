@@ -19,11 +19,19 @@ priv struct RemoveRequest {
     fail_on_agent_error: bool = false,
 }
 
-/// Removes the skill `name` for `update`, with the settings of that run. When `strict`, a copy that
-/// cannot be removed keeps the shared copy and the lock entry, and gives status 1.
-pub fn Context.remove_for_update(mut ctx: Context, name: str, global: bool, strict: bool) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+/// What a copy that cannot be removed means for the rest of the skill.
+@derive(Eq, Copy)
+pub enum FailedCopyRule {
+    /// Remove the rest too.
+    RemoveRest,
+    /// Keep the shared copy and the lock entry, and give status 1.
+    KeepLocked,
+}
+
+/// Removes the skill `name` for `update`, with the settings of that run.
+pub fn Context.remove_for_update(mut ctx: Context, name: str, global: bool, failed_copy: FailedCopyRule) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
     let rows: Vec<std.json.Value> = []
-    let request = RemoveRequest { skills: [name.clone()], agents: [], global, all: false, yes: true, lockfile: ctx.config.lockfile ?? true, fail_on_agent_error: strict }
+    let request = RemoveRequest { skills: [name.clone()], agents: [], global, all: false, yes: true, lockfile: ctx.config.lockfile ?? true, fail_on_agent_error: failed_copy == .KeepLocked }
     ctx.remove_requested(request, mut rows)?
 }
 

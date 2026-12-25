@@ -55,7 +55,7 @@ pub fn Context.group_git_skills(ctx: Context, run: UpdateRun, items: Vec<LockedS
 /// Checks every repository of `items`. Project skills are installed at once; global updates are
 /// collected, because their sources are fetched again for each skill.
 pub fn Context.process_git_updates(mut ctx: Context, mut run: UpdateRun, items: Vec<LockedSkill>, lock: bskills.lock.LockDocument) -> GitUpdates
-    needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    needs { CommandServices } fails { bskills.core.Diag } {
     let updates = GitUpdates {}
     if items.len() == 0 { return updates }
     let state = UpdateState { lock: lock.clone(), on_disk: ctx.installed_skill_names(run.global), planner: PlacementPlanner { global: run.global } }
@@ -274,7 +274,7 @@ pub fn Context.apply_project_clone(mut ctx: Context, mut run: UpdateRun, mut sta
 
 /// Fetches and installs the global skills that changed, each from its own folder where possible.
 pub fn Context.apply_global_updates(mut ctx: Context, mut run: UpdateRun, lock: bskills.lock.LockDocument, updates: Vec<GlobalUpdate>)
-    needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    needs { CommandServices } fails { bskills.core.Diag } {
     ctx.say_text("Found ${updates.len()} global update(s)")
     ctx.console.print_line()
     let installable: Vec<GlobalUpdate> = []
@@ -290,7 +290,7 @@ pub fn Context.apply_global_updates(mut ctx: Context, mut run: UpdateRun, lock: 
         if source.locked_subpath() is .Some(subpath) { parsed.subpath = .Some(subpath) }
         requests.push(SourceRequest {
             parsed, skills: [update.skill.source_name()], full_depth: source.uses_full_depth(),
-            git: ctx.policy.git.clone(), max_index_bytes: ctx.policy.max_index_bytes,
+            git: ctx.policy.git, max_index_bytes: ctx.policy.max_index_bytes,
         })
         installable.push(update.clone())
     }

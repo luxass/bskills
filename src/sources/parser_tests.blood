@@ -49,6 +49,7 @@ test "GH_HOST accepts only a plain hostname" {
     }
 }
 
+@derive(Copy)
 priv struct CountedAnswers {
     priv calls: u64 = 0,
 }

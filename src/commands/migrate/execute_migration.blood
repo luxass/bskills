@@ -99,9 +99,8 @@ priv fn copy_new_directory(from: str, to: str) needs { std.sys.Fs } fails { Unsa
     }
 }
 
-priv fn discard_copy(dir: str) needs { std.sys.Fs } {
-    try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => {} }
-}
+/// Removes an unfinished copy. An error does not matter: the caller reports why the copy stopped.
+priv fn discard_copy(dir: str) needs { std.sys.Fs } { std.sys.Fs.remove_tree(dir) ?? () }
 
 /// The mode of a copied folder until everything is in it.
 priv const PRIVATE_DIR: u32 = 0o700

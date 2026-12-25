@@ -10,7 +10,7 @@ pub struct CommitHead {
 }
 
 /// What GitHub says about a commit's signature.
-@derive(Eq, Show)
+@derive(Eq, Show, Copy)
 pub struct CommitVerification {
     pub verified: bool,
     /// When GitHub verified it, in milliseconds since 1970.
@@ -19,7 +19,7 @@ pub struct CommitVerification {
 
 /// The rule in `git`, or `.None` when it asks for nothing.
 pub fn commit_policy(git: bskills.config.GitConfig) -> Option<bskills.config.GitConfig> {
-    if (git.minimum_age ?? 0) > 0 || (git.verified_only ?? false) { .Some(git.clone()) } else { .None }
+    if (git.minimum_age ?? 0) > 0 || (git.verified_only ?? false) { .Some(git) } else { .None }
 }
 
 /// Checks the checked-out commit `head` and answers the SHA that passed, for the caller to pin.

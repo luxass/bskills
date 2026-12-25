@@ -76,7 +76,7 @@ pub fn Context.restore_request(ctx: Context, group: RestoreGroup) -> SourceReque
         include_internal: .Some(true),
         full_depth: is_download && paths.len() == 0,
         skill_paths: paths,
-        git: ctx.policy.git.clone(),
+        git: ctx.policy.git,
         max_index_bytes: ctx.policy.max_index_bytes,
     }
 }

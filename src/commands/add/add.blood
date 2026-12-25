@@ -287,7 +287,7 @@ priv fn Context.fetch_and_select(mut ctx: Context, mut run: AddRun, asked: bskil
     let has_exclusions = options.exclude.len() > 0
     let resolved = ctx.resolve_skills(asked, ResolveOptions {
         include_internal, full_depth: options.full_depth ?? false, requested_skills: options.skills.clone(), are_patterns: true,
-        exclude: options.exclude.clone(), names_only: options.list && has_exclusions, git: ctx.policy.git.clone(),
+        exclude: options.exclude.clone(), names_only: options.list && has_exclusions, git: ctx.policy.git,
     })?
     if resolved.temp_dir is .Some(dir) { run.temp_dirs.push(dir.clone()) }
     if notion is .Some(prepared) { resolved.downloads = .Some(prepared.downloads.clone()) }
