@@ -316,7 +316,9 @@ priv fn SourceFetcher.fetch_blob_skills(mut f: SourceFetcher, owner_repo: str, p
 priv fn SourceFetcher.download_and_discover(mut f: SourceFetcher, mut spinner: bskills.ui.Spinner, parsed: bskills.core.ParsedSource, options: ResolveOptions) -> ResolvedSkills
     needs { CommandServices } fails { bskills.core.Diag } {
     spinner.start("Downloading source...")
-    let downloaded = bskills.sources.download_source(parsed.url, bskills.sources.DownloadSourceOptions { })?
+    // Locked Notion skills are downloads too, with a URL that only `ntn` can resolve.
+    let from_notion: Option<bskills.sources.DownloadedSource> = if parsed.kind == .Download { download_notion_url(parsed.url)? } else { .None }
+    let downloaded = if from_notion is .Some(notion) { notion } else { bskills.sources.download_source(parsed.url, bskills.sources.DownloadSourceOptions { })? }
     spinner.stop(if downloaded.kind == .SkillMd { "Downloaded SKILL.md file" } else { "Downloaded archive" })
     spinner.start("Discovering skills...")
     let root = downloaded.root_dir.clone()

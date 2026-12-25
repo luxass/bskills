@@ -85,6 +85,7 @@ priv layer FakeClone(files: Vec<(str, str)>): std.sys.Process needs { std.sys.Pr
         if cmd.args.contains("clone") {
             let url = cmd.args[cmd.args.len() - 2].replace(".git", "")
             let name = std.path.file_name(url) ?? ""
+            std.sys.Fs.write(CLONE_LOG, std.bytes.of_str("x".repeat(clone_count() + 1)))?
             for (path, text) in files {
                 if !path.starts_with("${name}/") { continue }
                 let file = "${cmd.args[cmd.args.len() - 1]}/${path[name.len + 1..path.len]}"
@@ -96,6 +97,15 @@ priv layer FakeClone(files: Vec<(str, str)>): std.sys.Process needs { std.sys.Pr
     }
 
     ..
+}
+
+/// Where [[FakeClone]] counts its clones.
+priv const CLONE_LOG: str = "/clones.log"
+
+/// How often [[FakeClone]] cloned a repository.
+priv fn clone_count() -> u64 needs { std.sys.Fs } {
+    let log: Option<str> = try std.sys.Fs.read_text(CLONE_LOG)
+    (log ?? "").len
 }
 
 priv const FAKE_COMMIT: str = "0123456789abcdef0123456789abcdef01234567"
@@ -543,6 +553,16 @@ test "should output an installed entry as a JSON array" {
         assert compact(r.out)? == "[{\"name\":\"json-add-skill\",\"status\":\"installed\",\"source\":\"/source\",\"ref\":null,\"hash\":\"${hash}\",\"path\":\"/project/.claude/skills/json-add-skill\",\"scope\":\"project\",\"agents\":[\"Claude Code\"],\"mode\":\"copy\",\"security\":null}]"
         assert !r.out.contains("\x1b[")
         assert !r.out.contains("Installation Summary")
+        assert r.err.contains("Installation Summary")
+    }
+}
+
+test "shows no clone progress in JSON mode" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone([("repo/skills/alpha/SKILL.md", skill_text("alpha"))]), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        for dir in ["/project", "/tmp"] { std.sys.Fs.make_dir_all(dir)? }
+        let r = run_cli(["add", "https://git.example.com/acme/repo.git", "-a", "universal", "-y", "--json"])?
+        assert r.status == 0
+        assert !r.err.contains("Repository cloned") && !r.err.contains("Installation complete")
         assert r.err.contains("Installation Summary")
     }
 }

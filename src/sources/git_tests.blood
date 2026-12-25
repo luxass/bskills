@@ -648,6 +648,8 @@ test "does not attempt the SHA fetch when the failure is not a missing ref" {
         GitTape.reply(TapeReply { needle: "git clone", code: 128, stderr: "fatal: Authentication failed" })
         let refusal = clone_refusal("https://gitlab.com/group/repo.git", CloneOptions { git_ref: .Some(FULL_SHA) })
         assert refusal.code == "SKILLS_GIT_AUTH_FAILED"
+        // The repository may be missing or private (#3036).
+        assert refusal.why.contains("Check the repository URL") && refusal.why.contains("private")
         assert GitTape.calls().len() == 1
         assert std.sys.Fs.list("/tmp")?.is_empty()
     }

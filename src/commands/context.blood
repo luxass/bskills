@@ -81,12 +81,3 @@ pub fn Context.print_logo(ctx: Context) needs { std.sys.Stdio } {
 pub fn print_error(palette: bskills.ui.Palette, d: bskills.core.Diag) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("Error: ${palette.format_diag(d)}")
 }
-
-/// The error of a command that has no port yet.
-priv fn not_ported(command: str) -> bskills.core.Diag {
-    bskills.core.Diag {
-        code: "BSKILLS_NOT_PORTED",
-        why: "`skills ${command}` is not available in this build yet",
-        fix: "Use the npm version: npx skills ${command}",
-    }
-}

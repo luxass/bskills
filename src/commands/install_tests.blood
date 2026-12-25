@@ -561,3 +561,30 @@ test "restores a skill renamed to beta with --frozen-lockfile" {
         }
     }
 }
+
+test "keeps restore blob installs unchanged on update" {
+    let text = skill_text("example")
+    let guide = "# Guide\n"
+    for (path, extra) in [("SKILL.md", "docs/guide.md"), ("skills/example/SKILL.md", "skills/example/references/guide.md")] {
+        let is_root = path == "SKILL.md"
+        let old: Vec<(str, str)> = [("hash-fixture/${path}", text.clone()), ("hash-fixture/${extra}", guide.clone())]
+        let new: Vec<(str, str)> = if is_root { [("hash-fixture/${path}", "${text}Changed\n"), old[1].clone()] } else { [old[0].clone(), ("hash-fixture/${extra}", "# Changed\n")] }
+        provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone(old), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+            for dir in ["/project", "/tmp"] { std.sys.Fs.make_dir_all(dir)? }
+            write_lock_entries("/project", [("example", "{\"source\":\"vercel-labs/hash-fixture\",\"sourceType\":\"github\",\"skillPath\":\"${path}\",\"computedHash\":\"old\"}")])?
+            assert run_cli(["install", "-a", "codex", "--no-frozen-lockfile"])?.status == 0
+            let dir = "/project/.agents/skills/example"
+            let update: Vec<str> = ["update", "-p", "-y", "--bypass-audit"]
+            assert run_cli(update)?.status == 0
+            assert project_text("example", "skillPath")? == path
+            assert project_text("example", "computedHash")? == folder_hash(dir)?
+            assert run_cli(update)?.out.contains("All project skills are up to date")
+            provide { FakeClone(new) } {
+                assert run_cli(update)?.out.contains("Updated example")
+                assert std.sys.Fs.read_text("${dir}/${if is_root { "SKILL.md" } else { "references/guide.md" }}")?.contains("Changed")
+                assert project_text("example", "computedHashScope")? == ""
+                assert run_cli(update)?.out.contains("All project skills are up to date")
+            }
+        }
+    }
+}

@@ -1,4 +1,4 @@
-# Parity with upstream v1.12.2
+# Parity with upstream commit `cf40f6e` (v1.12.2 plus one commit)
 
 Cases are counted by `it(` and `test(` calls, so a table-driven case counts once.
 States: `pending`, `partial`, `ported`, `n/a`.
@@ -6,18 +6,18 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | Upstream test file | Cases | Ported | State | Notes |
 | --- | ---: | ---: | --- | --- |
 | `cli-preview/preview.test.ts` | 4 | 0 | n/a | preview image tooling |
-| `e2e/api.e2e.ts` | 9 | 0 | pending |  |
-| `e2e/blob.e2e.ts` | 2 | 0 | pending | needs the commands |
-| `e2e/github.e2e.ts` | 7 | 0 | pending |  |
-| `e2e/notion.e2e.ts` | 7 | 0 | pending |  |
-| `e2e/npm.e2e.ts` | 3 | 0 | pending |  |
+| `e2e/api.e2e.ts` | 9 | 7 | ported | run by `tools/live-tests.mjs` through the CLI; the interop case (CLI and library on one project) and the type declarations are n/a, as the JavaScript API has no port |
+| `e2e/blob.e2e.ts` | 2 | 2 | ported | run by `tools/live-tests.mjs`, with `tools/skill-server.mjs` in place of skills.sh; not run yet on this port, since raw.githubusercontent.com was out of reach |
+| `e2e/github.e2e.ts` | 7 | 7 | ported | run by `tools/live-tests.mjs` |
+| `e2e/notion.e2e.ts` | 7 | 7 | ported | run by `tools/live-tests.mjs` with a stand-in for `ntn`, as upstream does |
+| `e2e/npm.e2e.ts` | 3 | 3 | ported | run by `tools/live-tests.mjs` with a prepared `node_modules` in place of `npm install` |
 | `e2e/package.e2e.ts` | 8 | 0 | n/a | npm tarball |
-| `e2e/rename.e2e.ts` | 6 | 0 | pending |  |
-| `e2e/well-known.e2e.ts` | 3 | 0 | pending | needs the commands |
+| `e2e/rename.e2e.ts` | 6 | 6 | ported | run by `tools/live-tests.mjs`; the `installSkills` case renames one skill per run |
+| `e2e/well-known.e2e.ts` | 3 | 3 | ported | run by `tools/live-tests.mjs`, with `tools/skill-server.mjs` in place of vercel.com |
 | `src/agents/definitions.test.ts` | 14 | 14 | ported | the `parseUseOptions` checks are in `src/commands/use_tests.blood` |
 | `src/agents/detect.test.ts` | 4 | 4 | ported |  |
-| `src/api/search.test.ts` | 3 | 2 | partial | tested on `fetch_search_matches`; `find` cancels its searches by ending their task scope, tested in `src/commands/find_prompt_tests.blood`; the public `searchSkills` with its `limit` and `signal` waits for `api` |
-| `src/cli.test.ts` | 3 | 2 | partial | the interactive `find` install was checked by hand in a real terminal; what `find` passes to `add` is tested in `src/commands/find_prompt_tests.blood` |
+| `src/api/search.test.ts` | 3 | 2 | ported | tested on `fetch_search_matches`; the other case passes a cancellation signal to the JavaScript API, which has no port; `find` cancels its searches by ending their task scope |
+| `src/cli.test.ts` | 3 | 3 | ported |  |
 | `src/commands/add/add-global-scope.test.ts` | 2 | 2 | ported |  |
 | `src/commands/add/add-prompt.test.ts` | 8 | 8 | ported |  |
 | `src/commands/add/add.test.ts` | 57 | 57 | ported |  |
@@ -46,11 +46,11 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `src/utils/test-utils.test.ts` | 7 | 0 | n/a | tests upstream's vitest helpers |
 | `tests/agent-profile-paths.test.ts` | 2 | 2 | ported | tested with the commands `add` and `remove`; the Node API is not ported |
 | `tests/antigravity-global-install.test.ts` | 14 | 14 | ported |  |
-| `tests/api.test.ts` | 34 | 0 | pending |  |
+| `tests/api.test.ts` | 34 | 29 | ported | the behavior that the CLI shares is in `src/commands/library_behavior_tests.blood`, for clone errors in `src/sources/git_tests.blood`, and for colliding names in `src/commands/add/add_option_tests.blood`. Five cases are n/a without the JavaScript API: `isDiagnostic`, cancellation in `install:start`, `dispose` during an install, a renamed duplicate with `duplicates: error`, and silence on a GitHub rate limit (the CLI warns, tested in `add_snapshot_tests`). The symlink case is ported too, but not counted, since it is a `unixOnly(` call. The CLI ignores `duplicates: error` and `symlinks: reject`, as upstream's CLI does |
 | `tests/blob-fallback-output.test.ts` | 5 | 5 | ported |  |
 | `tests/blob-fallback-reason.test.ts` | 1 | 1 | ported |  |
 | `tests/blob-fetch-tree-auth.test.ts` | 16 | 16 | ported | the two private-repository 404 cases have the same title and share one test |
-| `tests/blob-project-lock-hash.test.ts` | 1 | 0 | partial | the `add` rows are ported, with their updates in `src/commands/update/update_source_tests.blood`; the two `restore` rows wait for `install` |
+| `tests/blob-project-lock-hash.test.ts` | 1 | 1 | ported | the `restore` rows are in `src/commands/install_tests.blood`, the updates in `src/commands/update/update_source_tests.blood` |
 | `tests/blob-root-skill.test.ts` | 2 | 2 | ported |  |
 | `tests/blob-snapshot-consistency.test.ts` | 5 | 5 | ported | the case that updates is in `src/commands/update/update_source_tests.blood` |
 | `tests/clone-submodules.test.ts` | 15 | 15 | ported |  |
@@ -70,9 +70,9 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `tests/installer-symlink.test.ts` | 12 | 12 | ported |  |
 | `tests/license-checker-execution.test.ts` | 2 | 0 | n/a | npm licence tooling |
 | `tests/list-installed.test.ts` | 7 | 7 | ported |  |
-| `tests/local-lock.test.ts` | 11 | 10 | partial | the separate process case needs a built binary; the same race runs between tasks |
-| `tests/lock-commit-pin.test.ts` | 11 | 6 | partial | ported for `add`, `install` and `sync`; the resolved commit case lacks its `update` part, and the four cases that run only `update` wait for it |
-| `tests/networking-perf.test.ts` | 4 | 3 | partial | the shared clone is tested in `pipeline_tests.blood`; open: `remote_head_commit` against a real repository |
+| `tests/local-lock.test.ts` | 11 | 11 | ported | the case with separate processes is in `tools/live-tests.mjs`; the same race runs between tasks |
+| `tests/lock-commit-pin.test.ts` | 11 | 11 | ported | in `src/commands/pin_commits_tests.blood` and `src/commands/update/update_pin_tests.blood` |
+| `tests/networking-perf.test.ts` | 4 | 4 | ported |  |
 | `tests/parallel-source-fetch.test.ts` | 6 | 6 | ported |  |
 | `tests/plugin-manifest-discovery.test.ts` | 11 | 11 | ported | time limits became large inputs without a clock |
 | `tests/private-repo-add-security.test.ts` | 5 | 5 | ported |  |
@@ -90,7 +90,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `tests/sync-confirmation.test.ts` | 1 | 1 | ported |  |
 | `tests/sync-lock-race.test.ts` | 1 | 1 | ported |  |
 | `tests/sync.test.ts` | 37 | 37 | ported |  |
-| `tests/telemetry-endpoints.test.ts` | 3 | 2 | partial | the exit-timer case is n/a: `flush` is a call, and leaves no timer behind |
+| `tests/telemetry-endpoints.test.ts` | 3 | 2 | ported | the exit-timer case is n/a: `flush` is a call, and leaves no timer behind |
 | `tests/update-discover-new.test.ts` | 12 | 12 | ported |  |
 | `tests/update-global-agent.test.ts` | 7 | 7 | ported |  |
 | `tests/update-lock-only-walk.test.ts` | 13 | 13 | ported | the two deletion cases are in `src/commands/update/update_deletion_tests.blood` |
@@ -99,5 +99,5 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `tests/update.test.ts` | 36 | 36 | ported | the deletion case is in `src/commands/update/update_deletion_tests.blood` |
 | `tests/use-security-audits.test.ts` | 7 | 7 | ported |  |
 | `tests/wellknown-eve.test.ts` | 5 | 5 | ported |  |
-| `tests/wellknown-provider.test.ts` | 33 | 32 | partial | the limit is an option, so there is no global setter to test |
+| `tests/wellknown-provider.test.ts` | 33 | 33 | ported | the limit is an option; the case for the global setter is tested through `wellKnown.maxIndexSize` |
 | `tests/wellknown-update.test.ts` | 9 | 9 | ported |  |

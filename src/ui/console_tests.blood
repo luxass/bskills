@@ -96,7 +96,7 @@ test "JSON output keeps everything else off standard output" {
         spinner.stop("d")
         console.print_result("[]")?
         assert std.sys.Stdio.Capture.stdout_text()? == "[]\n"
-        assert std.sys.Stdio.Capture.stderr_text()? == "┌  a\n│\n◆  b\n│\n◇  d\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "┌  a\n│\n◆  b\n"
     }
 }
 
