@@ -1,11 +1,10 @@
 /// Installs the skills that the project's npm packages ship or ask for, and removes those that no
-/// package provides any more: `skills sync`. Mirrors upstream's `src/commands/sync.ts`.
+/// package provides any more: `bskills sync`. Mirrors upstream's `src/commands/sync.ts`.
 namespace bskills.commands
 
 pub fn run_sync(mut ctx: Context, args: Vec<str>) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
     let options = parse_sync_options(args)?
     ctx.load_config(args)?
-    ctx.print_logo()
     ctx.sync_skills(options)?
 }
 
@@ -128,7 +127,6 @@ pub fn Context.apply_sync(mut ctx: Context, plan: SyncPlan, options: SyncOptions
     ctx.sync_gitignore(plan.gitignore, plan.frozen, lock, GitignorePlan { active })
     ctx.report_sync(results, synced)
     ctx.telemetry.track(.ExperimentalSync { skill_count: skills.len() + cached.len(), success_count: synced.len(), agents: std.text.join(plan.agents, ",") })
-    console.print_line()
     ctx.print_done()
     if run.has_errors || (results.any({ r => !r.result.success })) { 1 } else { 0 }
 }

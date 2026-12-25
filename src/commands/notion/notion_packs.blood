@@ -40,8 +40,8 @@ priv fn fetch_notion_skill(page_id: str) -> (bskills.sources.DownloadedSource, O
 pub fn Context.prepare_notion_skill(ctx: Context, page_id: str) -> PreparedNotionSource needs { CommandServices } fails { bskills.core.Diag } {
     let spinner = ctx.console.spinner()
     spinner.start("Fetching Notion skill with ntn…")
-    let (downloaded, workspace) = fetch_notion_skill(page_id) catch { bskills.core.Diag { code, why, fix } => {
-        spinner.stop(ctx.console.palette.red("Failed to prepare Notion skill"))
+    let (downloaded, workspace) = try { spinner.while_busy() { fetch_notion_skill(page_id)? } } catch { bskills.core.Diag { code, why, fix } => {
+        spinner.fail_with("Failed to prepare Notion skill")
         fail bskills.core.Diag { code, why, fix }
     } }
     spinner.stop("Downloaded skill from Notion${workspace_suffix(ctx.console.palette, workspace)}")
@@ -164,8 +164,8 @@ pub fn Context.prepare_notion_packs(mut ctx: Context, request: NotionPackRequest
     let palette = ctx.console.palette
     let spinner = ctx.console.spinner()
     spinner.start("Fetching Notion packs with ntn…")
-    let packs = fetch_notion_packs() catch { bskills.core.Diag { code, why, fix } => {
-        spinner.stop(palette.red("Failed to load Notion packs"))
+    let packs = try { spinner.while_busy() { fetch_notion_packs()? } } catch { bskills.core.Diag { code, why, fix } => {
+        spinner.fail_with("Failed to load Notion packs")
         fail bskills.core.Diag { code, why, fix }
     } }
     spinner.stop("Found ${palette.green("${packs.len()}")} Notion ${bskills.ui.noun_for(packs.len(), "pack")}${workspace_suffix(palette, fetch_notion_workspace_name())}")
@@ -175,7 +175,7 @@ pub fn Context.prepare_notion_packs(mut ctx: Context, request: NotionPackRequest
     sorted.sort_by_key({ pack => "${std.text.lower(pack.name)}\n${pack.name}" })
     if request.list {
         ctx.console.print_line()
-        ctx.console.log_step(palette.bold("Available Notion packs"))
+        ctx.console.print_line("  ${palette.bold("Available Notion packs")}")
         for pack in sorted {
             ctx.console.log_message(palette.cyan(pack.name))
             if pack.description != "" { ctx.console.log_message("  ${palette.dim(pack.description)}") }
@@ -193,8 +193,8 @@ pub fn Context.prepare_notion_packs(mut ctx: Context, request: NotionPackRequest
 
     let staging = bskills.sources.make_temp_dir("skills-notion-")?
     spinner.start("Preparing selected Notion packs…")
-    let prepared = stage_notion_packs(chosen, staging) catch { bskills.core.Diag { code, why, fix } => {
-        spinner.stop(palette.red("Failed to prepare Notion packs"))
+    let prepared = try { spinner.while_busy() { stage_notion_packs(chosen, staging)? } } catch { bskills.core.Diag { code, why, fix } => {
+        spinner.fail_with("Failed to prepare Notion packs")
         remove_notion_dir(staging)
         fail bskills.core.Diag { code, why, fix }
     } }

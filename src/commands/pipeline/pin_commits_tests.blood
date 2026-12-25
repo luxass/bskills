@@ -24,7 +24,7 @@ priv fn set_commit_age(root: str, minutes: str) needs { std.sys.Env.TestControl,
     std.sys.Env.Test.set("SKILLS_CONFIG", "${root}/config.yaml")
 }
 
-/// Runs `skills add` in `cwd`.
+/// Runs `bskills add` in `cwd`.
 priv fn add_in(cwd: str, args: Vec<str>) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
     let ctx = new_context(args, cwd, "1.0.0")?
     run_add(mut ctx, args)?
@@ -333,7 +333,7 @@ test "skills install fetches sources in parallel: verifies a well-known skill ag
     }
 }
 
-/// Runs `skills add <source>` for Codex in `cwd`, as its own program would. Answers whether it worked.
+/// Runs `bskills add <source>` for Codex in `cwd`, as its own program would. Answers whether it worked.
 priv fn adds_in_own_context(home: str, cwd: str, source: str) -> bool
     needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
     let env = try { std.sys.EnvMap.from([("HOME", home.clone()), ("DISABLE_TELEMETRY", "1")])? } catch { std.Malformed { .. } => return false }

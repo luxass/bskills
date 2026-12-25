@@ -1,4 +1,4 @@
-/// Adds skills from a source: `skills add`. Mirrors upstream's `src/commands/add/add.ts`.
+/// Adds skills from a source: `bskills add`. Mirrors upstream's `src/commands/add/add.ts`.
 namespace bskills.commands
 
 /// One run of `add`.
@@ -31,7 +31,6 @@ pub fn run_add(mut ctx: Context, args: Vec<str>) -> u8 needs { CommandServices }
         if parsed.options.json { ctx.console.print_result("[]")? }
         return 1
     }
-    if !parsed.options.json && !parsed.options.quiet { ctx.print_logo() }
     ctx.load_config(args, parsed.options.audit)?
     ctx.add_skills(if parsed.sources.len() > 0 { .Some(parsed.sources[0].clone()) } else { .None }, parsed.options)?
 }
@@ -118,9 +117,8 @@ priv fn Context.prepare_add_options(ctx: Context, mut run: AddRun, source: str) 
     if options.json && options.list { fail run.end_with_text("The --json flag cannot be combined with --list.") }
 
     ctx.console.print_line()
-    if ctx.running_agent is .Some(name) { ctx.console.agent_detected_note(name, "installing") } else {
-        ctx.console.intro(ctx.console.palette.bg_cyan(ctx.console.palette.black(" skills ")))
-        if !std.sys.Stdio.is_tty(0) { ctx.show_non_interactive_tip(mut run) }
+    if ctx.running_agent is .Some(name) { ctx.console.agent_detected_note(name, "installing") } else if !std.sys.Stdio.is_tty(0) {
+        ctx.show_non_interactive_tip(mut run)
     }
     // A wrong agent name fails before anything is fetched or asked.
     if options.agents.len() > 0 && !options.agents.contains("*") {
@@ -268,10 +266,10 @@ priv fn Context.add_from_source(mut ctx: Context, mut run: AddRun, source: str) 
         let path = parsed.local_path.clone() ?? parsed.url.clone()
         spinner.start("Validating local path…")
         if !std.sys.Fs.exists(path)? {
-            spinner.stop(palette.red("Path not found"))
+            spinner.fail_with("Path not found")
             fail ctx.end_with_error(mut run, bskills.core.diag("SKILLS_LOCAL_PATH_NOT_FOUND", "Local path does not exist: ${path}"), true)
         }
-        spinner.stop("Local path validated")
+        spinner.clear()
     }
     let added = ctx.fetch_and_select(mut run, parsed, notion, is_download)?
     ctx.install_added(mut run, move added)?

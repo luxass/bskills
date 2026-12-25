@@ -136,7 +136,6 @@ pub fn Context.install_pack_sources(mut ctx: Context, run: AddRun, skills: Vec<b
         ctx.release_source(sources[g])
     }
     if lines.len() > 0 {
-        ctx.console.print_line()
         ctx.console.note(std.text.join(lines, "\n"), ctx.console.palette.green("Installed from source"))
     }
     done

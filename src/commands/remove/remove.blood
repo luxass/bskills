@@ -1,4 +1,4 @@
-/// Removes installed skills: `skills remove`. Mirrors upstream's `src/commands/remove.ts`.
+/// Removes installed skills: `bskills remove`. Mirrors upstream's `src/commands/remove.ts`.
 ///
 /// A skill has a shared copy and an entry in the folder of each agent that uses it: a symlink to
 /// the shared copy, or a copy. Entries are unlinked and never followed. The shared copy and the

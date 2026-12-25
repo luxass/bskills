@@ -95,9 +95,9 @@ priv fn Context.load_well_known(ctx: Context, mut run: AddRun, chosen: Vec<bskil
     spinner.start("Downloading skill files...")
     let loaded: Vec<bskills.sources.WellKnownSkill> = []
     for discovered in chosen {
-        loaded.push(bskills.sources.load_well_known_skill(discovered) catch { bskills.core.Diag { code, why, fix } => {
+        loaded.push(try { spinner.while_busy() { bskills.sources.load_well_known_skill(discovered)? } } catch { bskills.core.Diag { code, why, fix } => {
             let error = bskills.core.Diag { code, why, fix }
-            spinner.stop(ctx.console.palette.red("Failed to download skill files"))
+            spinner.fail_with("Failed to download skill files")
             if error.code == "SKILLS_WELLKNOWN_FILE_FETCH_FAILED" { fail ctx.end_with_error(mut run, error) }
             fail error
         } })
@@ -141,7 +141,6 @@ pub fn Context.add_well_known_skills(mut ctx: Context, mut run: AddRun, url: str
     spinner.start("Installing skills…")
     let results = ctx.install_to_targets(sources, targets.placement(run, plan))?
     spinner.stop("Installation complete")
-    ctx.console.print_line()
 
     let status = ctx.record_well_known(run, url, sources, targets, results)?
     .Some(AddOutcome { status: std.num.max(status, ctx.finish_add(results, targets, plan, names)), agents: .Some(agents) })
@@ -151,14 +150,16 @@ pub fn Context.add_well_known_skills(mut ctx: Context, mut run: AddRun, url: str
 priv fn Context.discover_well_known(ctx: Context, mut run: AddRun, url: str) -> Vec<bskills.sources.DiscoveredWellKnownSkill> needs { CommandServices } fails { AddEnded } {
     let spinner = ctx.console.spinner()
     spinner.start("Discovering skills from well-known endpoint...")
-    let found: Result<Vec<bskills.sources.DiscoveredWellKnownSkill>, bskills.core.Diag> = try bskills.sources.discover_well_known_skills(url, bskills.sources.WellKnownOptions {
-        include_internal: includes_named_internal_skills(run.options.skills), max_index_bytes: ctx.policy.max_index_bytes,
-    })
+    let found: Result<Vec<bskills.sources.DiscoveredWellKnownSkill>, bskills.core.Diag> = try { .Ok(spinner.while_busy() {
+        bskills.sources.discover_well_known_skills(url, bskills.sources.WellKnownOptions {
+            include_internal: includes_named_internal_skills(run.options.skills), max_index_bytes: ctx.policy.max_index_bytes,
+        })?
+    }) } catch { bskills.core.Diag { code, why, fix } => .Err(bskills.core.Diag { code, why, fix }) }
     let discovered: Vec<bskills.sources.DiscoveredWellKnownSkill> = match move found {
         .Ok(skills) => skills,
         .Err(error) => {
             if discovery_failure_label(error) is .Some(label) {
-                spinner.stop(ctx.console.palette.red(label))
+                spinner.fail_with(label)
                 fail ctx.end_with_error(mut run, error)
             }
             []

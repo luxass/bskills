@@ -330,7 +330,7 @@ test "refuses to remove a globally tracked skill and points to -g" {
         std.sys.Env.Test.set("XDG_STATE_HOME", "$root/state")
         let r = run_cli(["remove", "grilling", "-y"], root)?
         assert r.status == 1
-        assert r.out.contains("skills remove grilling -g")
+        assert r.out.contains("bskills remove grilling -g")
         assert has_file("$skill/SKILL.md")
         assert std.sys.Fs.read_text("$root/state/skills/.skill-lock.json")? == lock
     }

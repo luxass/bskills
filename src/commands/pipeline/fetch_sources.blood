@@ -71,7 +71,9 @@ pub fn Context.fetch_sources(mut ctx: Context, requests: Vec<SourceRequest>) -> 
     let base = ctx.new_fetcher()
     base.in_background = true
     let env = environment_copy()
-    let fetched_groups = bskills.utils.map_concurrent(groups, bskills.utils.fetch_concurrency(), { group: RequestGroup => fetch_group_with_env(env, base, group) })
+    let fetched_groups = spinner.while_busy() {
+        bskills.utils.map_concurrent(groups, bskills.utils.fetch_concurrency(), { group: RequestGroup => fetch_group_with_env(env, base, group) })
+    }
 
     let placed: Vec<(u64, FetchedSource)> = []
     let is_rate_limited = false

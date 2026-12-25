@@ -144,7 +144,9 @@ priv fn SourceFetcher.download_and_discover(mut f: SourceFetcher, mut spinner: b
     spinner.start("Downloading source...")
     // Locked Notion skills are downloads too, with a URL that only `ntn` can resolve.
     let from_notion: Option<bskills.sources.DownloadedSource> = if parsed.kind == .Download { download_notion_url(parsed.url)? } else { .None }
-    let downloaded = if from_notion is .Some(notion) { notion } else { bskills.sources.download_source(parsed.url, bskills.sources.DownloadSourceOptions { })? }
+    let downloaded = if from_notion is .Some(notion) { notion } else {
+        spinner.while_busy() { bskills.sources.download_source(parsed.url, bskills.sources.DownloadSourceOptions { })? }
+    }
     spinner.stop(if downloaded.kind == .SkillMd { "Downloaded SKILL.md file" } else { "Downloaded archive" })
     spinner.start("Discovering skills...")
     let root = downloaded.root_dir.clone()
@@ -190,7 +192,9 @@ priv fn SourceFetcher.resolve_skills(mut f: SourceFetcher, mut spinner: bskills.
             if has_snapshots(slug) {
                 is_started = true
                 spinner.start("Fetching skills…")
-                let attempt: Result<ResolvedSkills, bskills.sources.BlobUnavailable> = try f.fetch_blob_skills(owner_repo, parsed, options)
+                let attempt: Result<ResolvedSkills, bskills.sources.BlobUnavailable> = try {
+                    .Ok(spinner.while_busy() { f.fetch_blob_skills(owner_repo, parsed, options)? })
+                } catch { bskills.sources.BlobUnavailable { reason } => .Err(bskills.sources.BlobUnavailable { reason }) }
                 match move attempt {
                     .Ok(resolved) => {
                         if options.exclude.len() == 0 { spinner.stop("Found ${f.console.palette.green("${resolved.skills.len()}")} ${bskills.ui.noun_for(resolved.skills.len(), "skill")}") }

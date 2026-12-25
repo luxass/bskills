@@ -1,9 +1,9 @@
 namespace bskills.commands
 
-/// What one `skills sync` printed and answered.
+/// What one `bskills sync` printed and answered.
 priv struct SyncRun { status: u8, out: str, err: str }
 
-/// Runs `skills sync` in `cwd`.
+/// Runs `bskills sync` in `cwd`.
 priv fn sync_in(cwd: str, args: Vec<str>) -> SyncRun
     needs { CommandServices, std.sys.Stdio.CaptureControl } fails { bskills.core.Diag, std.sys.IoError, std.Malformed } {
     std.sys.Stdio.Capture.clear_stdout()
@@ -13,7 +13,7 @@ priv fn sync_in(cwd: str, args: Vec<str>) -> SyncRun
     SyncRun { status, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()? }
 }
 
-/// Runs `skills sync -y -a claude-code` with `more` options.
+/// Runs `bskills sync -y -a claude-code` with `more` options.
 priv fn sync_claude(cwd: str, more: Vec<str> = []) -> SyncRun
     needs { CommandServices, std.sys.Stdio.CaptureControl } fails { bskills.core.Diag, std.sys.IoError, std.Malformed } {
     let args: Vec<str> = ["-y", "-a", "claude-code"]
@@ -709,7 +709,7 @@ test "remote skills field entries: never shadows a skill installed with skills a
         add_test_skill("$project/.agents/skills", "remote-a")?
         write_file("$project/.agents/skills/remote-a/mine.md", "keep")?
         write_lock_entries(project, [("remote-a", r#"{"source":"owner/repo","sourceType":"github","computedHash":"x"}"#)])?
-        assert sync_claude(project)?.out.contains("installed with `skills add`")
+        assert sync_claude(project)?.out.contains("installed with `bskills add`")
         assert std.sys.Fs.exists("$project/.agents/skills/remote-a/mine.md")?
     }
 }
@@ -886,7 +886,7 @@ test "sync agent selection: preselects the last chosen agents and remembers the 
         let back = ""
         // Enter alone keeps what was preselected.
         std.sys.Stdio.Capture.feed_text("${bskills.ui.KEY_ENTER}n")
-        assert sync_in(project, [])?.out.contains("● Claude Code")
+        assert sync_in(project, [])?.out.contains("◉ Claude Code")
         let kept = bskills.lock.last_selected_agents()? ?? []
         assert kept.contains("claude-code") && !kept.contains("trae")
         assert !path_exists("$project/.agents")
@@ -965,7 +965,7 @@ test "advertises sync in banner" {
     provide { std.sys.Env.Fixed(list_env()?), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24) } {
         print_banner(bskills.ui.new_console([]))
         let banner = std.sys.Stdio.Capture.stdout_text()?
-        assert banner.contains("skills sync")
+        assert banner.contains("bskills sync")
         assert !banner.contains("experimental_")
     }
 }

@@ -22,7 +22,7 @@ priv fn distinct_items(items: Vec<SearchItem>) -> Vec<SearchItem> {
 
 /// `●` when all of `total` are selected, `◐` for some and `○` for none.
 priv fn radio(palette: Palette, selected: u64, total: u64) -> str {
-    if selected == 0 { palette.dim("○") } else if selected == total { palette.green("●") } else { palette.yellow("◐") }
+    if selected == 0 { palette.dim("○") } else if selected == total { palette.green("◉") } else { palette.yellow("◐") }
 }
 
 priv fn count_selected(prompt: SearchPrompt, indexes: Vec<u64>) -> u64 {
@@ -64,10 +64,9 @@ priv fn without_last_parentheses(title: str) -> str {
 
 /// The lines of the prompt in its present state.
 priv fn search_frame(prompt: SearchPrompt, palette: Palette, size: ScreenSize) -> Vec<str> {
-    let bar = palette.dim("│")
     match prompt.status {
-        .Submitted => ["${palette.green("◇")}  ${palette.bold(prompt.options.message)}", "${bar}  ${palette.dim(search_summary(prompt))}"],
-        .Cancelled => ["${palette.red("■")}  ${palette.bold(prompt.options.message)}", "${bar}  ${palette.strikethrough(palette.dim("Cancelled"))}"],
+        .Submitted => [finished_line(palette, true, prompt.options.message, search_summary(prompt))],
+        .Cancelled => [finished_line(palette, false, prompt.options.message, "cancelled")],
         .Active => active_search_frame(prompt, palette, size),
     }
 }
@@ -105,38 +104,29 @@ priv fn fitted_search_frame(prompt: SearchPrompt, palette: Palette, size: Screen
     head
 }
 
-/// The bar at the left, which turns yellow after a refused Enter.
-priv fn search_bar(prompt: SearchPrompt, palette: Palette) -> str {
-    if prompt.problem == "" { palette.cyan("│") } else { palette.yellow("│") }
-}
-
 priv fn search_head_lines(prompt: SearchPrompt, palette: Palette) -> Vec<str> {
-    let bar = search_bar(prompt, palette)
-    let icon = if prompt.problem == "" { palette.cyan("◆") } else { palette.yellow("▲") }
-    let lines: Vec<str> = ["${icon}  ${palette.bold(prompt.options.message)}"]
+    let lines: Vec<str> = ["  ${palette.cyan("?")} ${palette.bold(prompt.options.message)}"]
     if visible_locked_section(prompt) is .Some(locked) {
         let labels: Vec<str> = [item.label.clone() for item in locked.items]
         while labels.len() > 2 { let _ = labels.pop() ?? "" }
         let hidden = locked.items.len() + locked.hidden_count - labels.len()
         let list = if hidden > 0 { "${std.text.join(labels, ", ")} +${hidden} more" } else { std.text.join(labels, ", ") }
-        lines.push("${bar}  ${palette.green("●")} ${palette.dim(locked.title)} ${palette.dim("· ${list}")}")
+        lines.push("    ${palette.green("◉")} ${palette.dim(locked.title)} ${palette.dim("· ${list}")}")
     }
     if prompt.options.searchable {
         let input = if prompt.query == "" { "${palette.inverse("T")}${palette.dim("ype to filter…")}" } else { "${prompt.query}${palette.inverse(" ")}" }
-        lines.push("${bar}  ${palette.dim("Search:")} ${input}")
-        lines.push(bar.clone())
+        lines.push("    ${palette.dim("Search:")} ${input}")
     }
     if has_select_all(prompt) {
         let total = distinct_items(prompt.options.items).len()
         let chosen = selected_labels(prompt).len()
         let at_cursor = prompt.cursor == 0
-        lines.push("${bar} ${cursor_mark(palette, at_cursor)} ${radio(palette, chosen, total)} ${row_label(palette, palette.bold("Select All"), at_cursor)} ${palette.dim("(${chosen}/${total})")}")
-        lines.push("${bar}   ${repeated(palette.dim("─"), 36)}")
+        lines.push("  ${cursor_mark(palette, at_cursor)} ${radio(palette, chosen, total)} ${row_label(palette, palette.bold("Select All"), at_cursor)} ${palette.dim("(${chosen}/${total})")}")
     }
     lines
 }
 
-priv fn cursor_mark(palette: Palette, at_cursor: bool) -> str { if at_cursor { palette.cyan("❯") } else { " " } }
+priv fn cursor_mark(palette: Palette, at_cursor: bool) -> str { if at_cursor { palette.cyan("›") } else { " " } }
 
 priv fn row_label(palette: Palette, label: str, at_cursor: bool) -> str { if at_cursor { palette.underline(label) } else { label.clone() } }
 
@@ -153,43 +143,41 @@ priv fn search_detail(prompt: SearchPrompt) -> str {
 }
 
 priv fn search_foot_lines(prompt: SearchPrompt, palette: Palette, columns: u64, show_detail: bool, show_summary: bool) -> Vec<str> {
-    let bar = search_bar(prompt, palette)
     let lines: Vec<str> = []
     if show_detail {
-        lines.push(bar.clone())
+        lines.push("")
         for line in detail_lines(search_detail(prompt), if columns > 6 { columns - 5 } else { 1 }, prompt.options.detail_lines) {
-            lines.push("${bar}  ${palette.dim(line)}")
+            lines.push("    ${palette.dim(line)}")
         }
     }
     if show_summary {
         let labels = selected_labels(prompt)
         if visible_locked_section(prompt) is .Some(locked) {
             let total = locked.items.len() + locked.hidden_count
-            lines.push(bar.clone())
-            lines.push("${bar}  ${palette.dim(if labels.len() > 0 { "${total} universal + ${labels.len()} selected" } else { "${total} universal" })}")
+            lines.push("")
+            lines.push("    ${palette.dim(if labels.len() > 0 { "${total} universal + ${labels.len()} selected" } else { "${total} universal" })}")
         } else if labels.len() > 0 {
-            lines.push(bar.clone())
-            lines.push("${bar}  ${palette.green("Selected:")} ${format_list(labels, 3)}")
+            lines.push("")
+            lines.push("    ${palette.green("Selected:")} ${format_list(labels, 3)}")
         }
     }
     if prompt.problem != "" {
-        lines.push("${palette.yellow("└")}  ${palette.yellow(prompt.problem)}")
+        lines.push("  ${palette.yellow("!")} ${palette.yellow(prompt.problem)}")
     } else {
         let hint = if !prompt.options.searchable {
             "↑↓ move · ←→ collapse/expand · space toggle · enter confirm"
         } else if can_collapse(prompt) {
             "↑↓ move · ←→ collapse/expand · space toggle · ctrl+a all · enter confirm"
         } else { "↑↓ move · space toggle · ctrl+a all · enter confirm" }
-        lines.push("${palette.cyan("└")}  ${palette.dim(hint)}")
+        lines.push("    ${palette.dim(hint)}")
     }
     lines
 }
 
 /// The part of the list around the cursor, at most `limit` rows, and what is hidden.
 priv fn search_item_lines(prompt: SearchPrompt, palette: Palette, limit: u64) -> Vec<str> {
-    let bar = search_bar(prompt, palette)
     let shown = matching_items(prompt)
-    if shown.len() == 0 { return ["${bar}  ${palette.dim(no_match_text(prompt))}"] }
+    if shown.len() == 0 { return ["    ${palette.dim(no_match_text(prompt))}"] }
     let entries = search_entries(prompt)
     let offset: u64 = if has_select_all(prompt) { 1 } else { 0 }
     let start: u64 = 0
@@ -206,7 +194,7 @@ priv fn search_item_lines(prompt: SearchPrompt, palette: Palette, limit: u64) ->
         match entries[i] {
             .Group { name, items, collapsed } => {
                 let label = row_label(palette, palette.bold(name), at_cursor)
-                lines.push("${bar} ${mark} ${palette.dim(if collapsed { "▸" } else { "▾" })} ${radio(palette, count_selected(prompt, items), items.len())} ${label}")
+                lines.push("  ${mark} ${palette.dim(if collapsed { "▸" } else { "▾" })} ${radio(palette, count_selected(prompt, items), items.len())} ${label}")
             },
             .Item { index } => {
                 let item = prompt.options.items[index]
@@ -216,14 +204,14 @@ priv fn search_item_lines(prompt: SearchPrompt, palette: Palette, limit: u64) ->
                     "${repeated(" ", gap)}${palette.dim(item.hint)}"
                 }
                 let label = row_label(palette, item.label, at_cursor)
-                lines.push("${bar} ${mark} ${tree_mark(prompt, palette, shown, index)}${radio(palette, count_selected(prompt, [index]), 1)} ${label}${hint}")
+                lines.push("  ${mark} ${tree_mark(prompt, palette, shown, index)}${radio(palette, count_selected(prompt, [index]), 1)} ${label}${hint}")
             },
         }
     }
     let hidden: Vec<str> = []
     if start > 0 { hidden.push("↑ ${start} more") }
     if end < entries.len() { hidden.push("↓ ${entries.len() - end} more") }
-    if hidden.len() > 0 { lines.push("${bar}  ${palette.dim(std.text.join(hidden, "  "))}") }
+    if hidden.len() > 0 { lines.push("    ${palette.dim(std.text.join(hidden, "  "))}") }
     lines
 }
 

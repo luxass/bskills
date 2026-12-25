@@ -1,4 +1,4 @@
-/// The short lists: pick one, tick several, yes or no. Their state, keys and lines follow Clack,
+/// The short lists: pick one, tick several, yes or no. Their keys follow Clack,
 /// and nothing here touches a terminal.
 namespace bskills.ui
 
@@ -128,22 +128,17 @@ priv fn value_at_cursor(prompt: ListPrompt) -> str {
 
 /// The lines of the prompt in its present state.
 priv fn list_frame(prompt: ListPrompt, palette: Palette, size: ScreenSize) -> Vec<str> {
-    let gray_bar = palette.gray("│")
+    let answer = answer_labels(prompt)
     match prompt.status {
-        .Submitted => {
-            let answer = answer_labels(prompt)
-            let text = if answer.len() == 0 { palette.dim("none") } else { std.text.join([palette.dim(label) for label in answer], palette.dim(", ")) }
-            ["${palette.green("◇")}  ${prompt.message}", "${gray_bar}  ${text}"]
-        },
-        .Cancelled => {
-            let answer = answer_labels(prompt)
-            let head = "${palette.red("■")}  ${prompt.message}"
-            if answer.len() == 0 { return [head, gray_bar] }
-            let text = std.text.join([palette.strikethrough(palette.dim(label)) for label in answer], palette.dim(", "))
-            [head, "${gray_bar}  ${text}", gray_bar]
-        },
+        .Submitted => [finished_line(palette, true, prompt.message, if answer.len() == 0 { "none" } else { std.text.join(answer, ", ") })],
+        .Cancelled => [finished_line(palette, false, prompt.message, "cancelled")],
         .Active => active_list_frame(prompt, palette, size),
     }
+}
+
+/// What stays of a prompt: the question and its answer on one line.
+priv fn finished_line(palette: Palette, answered: bool, message: str, answer: str) -> str {
+    "  ${if answered { palette.green("✓") } else { palette.red("✗") }} ${message}  ${palette.dim(answer)}"
 }
 
 /// The labels of the answer.
@@ -153,39 +148,31 @@ priv fn answer_labels(prompt: ListPrompt) -> Vec<str> {
 }
 
 priv fn active_list_frame(prompt: ListPrompt, palette: Palette, size: ScreenSize) -> Vec<str> {
-    let bar = if prompt.problem { palette.yellow("│") } else { palette.cyan("│") }
-    let lines: Vec<str> = ["${if prompt.problem { palette.yellow("▲") } else { palette.cyan("◆") }}  ${prompt.message}"]
+    let head = "  ${palette.cyan("?")} ${palette.bold(prompt.message)}"
     if prompt.kind is .Confirm {
-        let yes = choice_row(prompt, palette, 0)
-        let no = choice_row(prompt, palette, 1)
-        lines.push("${bar}  ${yes} ${palette.dim("/")} ${no}")
-        lines.push(palette.cyan("└"))
-        return lines
+        return ["${head}  ${choice_label(prompt, palette, 0)} ${palette.dim("/")} ${choice_label(prompt, palette, 1)}"]
     }
-    // The bar above the prompt, its message and the lines below the list.
+    let lines: Vec<str> = [head]
+    // The rest of the frame, and the line above it, take the other rows.
     let window = list_window(prompt.cursor, prompt.choices.len(), (size.rows ?? 20) - std.num.min(size.rows ?? 20, 6))
-    if window.above { lines.push("${bar}  ${palette.dim("...")}") }
-    for i in window.start..window.end { lines.push("${bar}  ${choice_row(prompt, palette, i)}") }
-    if window.below { lines.push("${bar}  ${palette.dim("...")}") }
-    if prompt.problem {
-        lines.push("${palette.yellow("└")}  ${palette.yellow("Please select at least one option.")}")
-        lines.push("   ${palette.dim("Press space to select, enter to submit")}")
-        return lines
-    }
-    let ticks = if prompt.kind is .Multiselect { "${palette.dim("Space:")} select • " } else { "" }
-    lines.push("${bar}  ${palette.dim("↑/↓")} to navigate • ${ticks}${palette.dim("Enter:")} confirm")
-    lines.push(palette.cyan("└"))
+    if window.above { lines.push("    ${palette.dim("↑ ${window.start} more")}") }
+    for i in window.start..window.end { lines.push("  ${cursor_mark(palette, i == prompt.cursor)} ${choice_label(prompt, palette, i)}") }
+    if window.below { lines.push("    ${palette.dim("↓ ${prompt.choices.len() - window.end} more")}") }
+    let ticks = if prompt.kind is .Multiselect { "space select · a all · " } else { "" }
+    if prompt.problem { lines.push("  ${palette.yellow("!")} ${palette.yellow("Select at least one option.")}") }
+    lines.push("    ${palette.dim("↑↓ move · ${ticks}enter confirm")}")
     lines
 }
 
-priv fn choice_row(prompt: ListPrompt, palette: Palette, index: u64) -> str {
+/// The mark, name and hint of a choice.
+priv fn choice_label(prompt: ListPrompt, palette: Palette, index: u64) -> str {
     let choice = prompt.choices[index]
     let at_cursor = index == prompt.cursor
     let ticked = prompt.ticked.contains(choice.value)
     let label = if at_cursor { choice.label.clone() } else { palette.dim(choice.label) }
-    let hint = if choice.hint != "" && (at_cursor || ticked) { " ${palette.dim("(${choice.hint})")}" } else { "" }
+    let hint = if choice.hint != "" && (at_cursor || ticked) { "  ${palette.dim(choice.hint)}" } else { "" }
     let mark = if prompt.kind is .Multiselect {
-        if ticked { palette.green("◼") } else if at_cursor { palette.cyan("◻") } else { palette.dim("◻") }
+        if ticked { palette.green("◉") } else { palette.dim("○") }
     } else if at_cursor { palette.green("●") } else { palette.dim("○") }
     "${mark} ${label}${hint}"
 }

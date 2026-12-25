@@ -107,7 +107,7 @@ pub fn Context.print_new_skills_tip(ctx: Context, source: str, new_skills: Vec<s
     let label = if new_skills.len() == 1 { "1 new skill available" } else { "${new_skills.len()} new skills available" }
     if !global { ctx.console.print_line() }
     ctx.console.print_line("${indent}${palette.start_dim()}${label} from ${bskills.skills.sanitize_metadata(source)}${if listed == "" { "" } else { ":" }}${palette.reset()}${listed}")
-    ctx.console.print_line("${indent}  ${palette.start_dim()}Tip: To install new skills, run${palette.reset()} ${palette.start_text()}npx skills update ${if global { "-g" } else { "-p" }} --discover${palette.reset()}")
+    ctx.console.print_line("${indent}  ${palette.start_dim()}Tip: To install new skills, run${palette.reset()} ${palette.start_text()}bskills update ${if global { "-g" } else { "-p" }} --discover${palette.reset()}")
 }
 
 /// A clone that was compared with the lock.

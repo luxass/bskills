@@ -1,4 +1,4 @@
-/// Searches for skills: `skills find`. Mirrors upstream's `src/commands/find.ts`.
+/// Searches for skills: `bskills find`. Mirrors upstream's `src/commands/find.ts`.
 namespace bskills.commands
 
 @derive(Eq, Show)
@@ -49,14 +49,10 @@ priv fn find_skills(mut ctx: Context, args: Vec<str>) -> FindOutcome needs { Com
     let options = parse_find_options(args)
     if options.errors.len() > 0 {
         for error in options.errors { print_error(ctx.console.palette, error) }
-        std.sys.Stdio.eprintln("Usage: npx skills find <query> [--owner <owner>]")
+        std.sys.Stdio.eprintln("Usage: bskills find <query> [--owner <owner>]")
         return .Done { status: 1 }
     }
     ctx.load_config(args)?
-    if ctx.running_agent is .None {
-        ctx.print_logo()
-        ctx.console.print_result("")?
-    }
     if options.query != "" {
         ctx.print_matches(options)?
         return .Done { status: 0 }
@@ -67,10 +63,10 @@ priv fn find_skills(mut ctx: Context, args: Vec<str>) -> FindOutcome needs { Com
     if !std.sys.Stdio.is_tty(0) || ctx.running_agent is .Some(_) {
         ctx.console.print_result(std.text.join([
             "${dim}Tip: if running in a coding agent, follow these steps:${reset}",
-            "${dim}  1) npx skills find [query] [--owner <owner>]${reset}",
-            "${dim}  2) npx skills add <owner/repo@skill>${reset}",
+            "${dim}  1) bskills find [query] [--owner <owner>]${reset}",
+            "${dim}  2) bskills add <owner/repo@skill>${reset}",
             "",
-            "${dim}Usage: npx skills find <query> [--owner <owner>]${reset}",
+            "${dim}Usage: bskills find <query> [--owner <owner>]${reset}",
         ], "\n"))?
         return .Done { status: 0 }
     }
@@ -87,7 +83,11 @@ priv fn find_skills(mut ctx: Context, args: Vec<str>) -> FindOutcome needs { Com
 /// Prints how to install each skill that matches the query.
 priv fn Context.print_matches(mut ctx: Context, options: FindOptions) needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
     let query = options.query.clone()
-    let found = bskills.sources.search_ranked_skills(query, options.owner)?
+    let spinner = ctx.console.spinner()
+    spinner.start("Searching…")
+    defer { spinner.clear() }
+    let found = spinner.while_busy() { bskills.sources.search_ranked_skills(query, options.owner)? }
+    spinner.clear()
     ctx.telemetry.track(.Find { query: query.clone(), result_count: found.skills.len(), interactive: false })
     let palette = ctx.console.palette
     let reset = palette.reset()
@@ -98,7 +98,7 @@ priv fn Context.print_matches(mut ctx: Context, options: FindOptions) needs { Co
         return
     }
     let base = bskills.sources.search_api_base()
-    ctx.console.print_result("${dim}Install with${reset} npx skills add <source>\n")?
+    ctx.console.print_result("${dim}Install with${reset} bskills add <source>\n")?
     for i in 0..found.skills.len() {
         if i == found.exact_count {
             let heading = if i == 0 { "No skills matched every term in \"${query}\". Partial matches:" } else { "Partial matches (some terms of \"${query}\"):" }
@@ -111,10 +111,10 @@ priv fn Context.print_matches(mut ctx: Context, options: FindOptions) needs { Co
     }
 }
 
-/// What `skills add` takes to reach the skill, without its name.
+/// What `bskills add` takes to reach the skill, without its name.
 priv fn skill_package(skill: bskills.sources.SearchSkill) -> str { if skill.source == "" { skill.slug.clone() } else { skill.source.clone() } }
 
-/// The source for `skills add` that names the skill too.
+/// The source for `bskills add` that names the skill too.
 priv fn install_source(skill: bskills.sources.SearchSkill) -> str needs { std.sys.Env, std.sys.Fs } {
     let package = skill_package(skill)
     // A source that cannot be read must not hide the other results.
@@ -125,7 +125,7 @@ priv fn install_source(skill: bskills.sources.SearchSkill) -> str needs { std.sy
     if site is .Some(url) { "${url}#@${bskills.sources.encode_uri_component(skill.name)}" } else { "${package}@${skill.name}" }
 }
 
-/// The arguments of `skills add` for a skill from the prompt. The search server wrote its name and
+/// The arguments of `bskills add` for a skill from the prompt. The search server wrote its name and
 /// source, so neither may stand where an option could.
 priv fn picked_add_args(skill: bskills.sources.SearchSkill, args: Vec<str>) -> Vec<str> {
     let add_args: Vec<str> = ["--skill=${skill.name}"]

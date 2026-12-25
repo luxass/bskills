@@ -113,7 +113,7 @@ priv fn index_too_large(url: str, max_bytes: u64) -> bskills.core.Diag {
     bskills.core.Diag {
         code: "SKILLS_WELLKNOWN_INDEX_TOO_LARGE",
         why: "Well-known skills index at $url is larger than the ${format_byte_limit(max_bytes)} limit.",
-        fix: "Set wellKnown.maxIndexSize to a larger value (for example `skills config set wellKnown.maxIndexSize 8MiB`).",
+        fix: "Set wellKnown.maxIndexSize to a larger value (for example `bskills config set wellKnown.maxIndexSize 8MiB`).",
     }
 }
 

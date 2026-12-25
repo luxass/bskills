@@ -219,7 +219,7 @@ test "ignores the removed SKILLS_MAX_INDEX_SIZE environment variable" {
             assert problem == bskills.core.Diag {
                 code: "SKILLS_WELLKNOWN_INDEX_TOO_LARGE",
                 why: "Well-known skills index at $AGENT_INDEX is larger than the 1 MiB limit.",
-                fix: "Set wellKnown.maxIndexSize to a larger value (for example `skills config set wellKnown.maxIndexSize 8MiB`).",
+                fix: "Set wellKnown.maxIndexSize to a larger value (for example `bskills config set wellKnown.maxIndexSize 8MiB`).",
             }
         }
     }

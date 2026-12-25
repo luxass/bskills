@@ -55,7 +55,7 @@ priv fn Context.download_fields(ctx: Context, roots: Vec<DownloadRoot>, skills: 
         ctx.console.warn(bskills.core.Diag {
             code: "SKILLS_DOWNLOAD_NOT_LOCKED",
             why: "Not recording ${std.text.join(refused_skills[i], ", ")} in the lock file: ${without_secrets(refused_urls[i])} has a query string or credentials, which may be secret",
-            fix: "To let `skills update` fetch it again, serve it from a URL without them.",
+            fix: "To let `bskills update` fetch it again, serve it from a URL without them.",
         })
     }
     fields

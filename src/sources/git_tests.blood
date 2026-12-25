@@ -302,7 +302,7 @@ test "sanitizes terminal escape sequences in cross-host submodule warnings" {
         let warning = skipped_url_warning("https://attacker.example/\u{1b}[31mevil\u{1b}[0m\u{1b}]0;title\u{7}\u{1b}Pdata\u{1b}\\.git")?
         assert warning.code == "SKILLS_SUBMODULE_OTHER_HOST"
         assert warning.why.ends_with(": https://attacker.example/evil.git")
-        assert warning.fix == "Run `skills config set -g git.submodules all` if you trust this repository"
+        assert warning.fix == "Run `bskills config set -g git.submodules all` if you trust this repository"
     }
 }
 

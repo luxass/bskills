@@ -7,7 +7,7 @@ priv const MAX_CONFIG_BYTES: u64 = 262_144
 @derive(Eq, Show, Copy)
 pub enum ConfigSource { Default, Global, Local, File, Env }
 
-/// The name that `skills config` prints for `source`.
+/// The name that `bskills config` prints for `source`.
 pub fn ConfigSource.id(source: ConfigSource) -> str {
     match source {
         .Default => "default",

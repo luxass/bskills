@@ -1,7 +1,7 @@
-/// Changes config files for `skills config`.
+/// Changes config files for `bskills config`.
 namespace bskills.config
 
-/// Fails when `skills config` does not know `key`.
+/// Fails when `bskills config` does not know `key`.
 pub fn assert_config_key(key: str) fails { bskills.core.Diag } {
     if !config_key_paths().contains(key) { fail unknown_set_key(key) }
 }

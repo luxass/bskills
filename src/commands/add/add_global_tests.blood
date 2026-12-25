@@ -144,7 +144,7 @@ priv fn skipped(agents: Vec<str>, global: bool, named: Vec<str>) -> (Vec<str>, s
 }
 
 test "skips detected agents without a global skills dir on a global install, with one notice" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } { assert skipped(["claude-code", "promptscript"], true, [])? == (["claude-code"], "│\n●  Skipping PromptScript: no global skills directory\n") }
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } { assert skipped(["claude-code", "promptscript"], true, [])? == (["claude-code"], "  • Skipping PromptScript: no global skills directory\n") }
 }
 
 test "leaves project installs alone" {
@@ -152,7 +152,7 @@ test "leaves project installs alone" {
 }
 
 test "only skips the automatic unsupported agent in a mixed selection" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } { assert skipped(["claude-code", "promptscript", "eve"], true, ["promptscript"])? == (["claude-code", "promptscript"], "│\n●  Skipping Eve: no global skills directory\n") }
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } { assert skipped(["claude-code", "promptscript", "eve"], true, ["promptscript"])? == (["claude-code", "promptscript"], "  • Skipping Eve: no global skills directory\n") }
 }
 
 test "keeps the selection when no agent supports a global install" {

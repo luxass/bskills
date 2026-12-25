@@ -113,12 +113,12 @@ test "omits Windows reinstall commands when source, skill name, or rename is uns
     let bad: Vec<ReinstallSkill> = [ReinstallSkill { name: "evil$$x&calc" }, renamed("safe-local", "evil%COMSPEC%"), renamed("evil\" & calc", "upstream"), renamed("evil`id`", "upstream")]
     let skills: Vec<ReinstallSkill> = [alpha.clone()]
     for skill in bad { skills.push(skill.clone()) }
-    assert build_reinstall_commands("owner/repo", skills, true, .Windows) == ReinstallCommands { commands: ["npx skills add owner/repo --skill alpha -g -y"], omitted: bad }
+    assert build_reinstall_commands("owner/repo", skills, true, .Windows) == ReinstallCommands { commands: ["bskills add owner/repo --skill alpha -g -y"], omitted: bad }
 
     // On every system, no name may read as an option or as all skills.
     assert build_reinstall_commands("--no-config", [alpha.clone()], true, .Posix) == ReinstallCommands { omitted: [alpha.clone()] }
     let options: Vec<ReinstallSkill> = [ReinstallSkill { name: "--no-config" }, ReinstallSkill { name: "\u{1b}[31m--all" }, ReinstallSkill { name: "*" }, renamed("safe-local", "--all"), renamed("--no-config", "upstream")]
     let mixed: Vec<ReinstallSkill> = [alpha.clone()]
     for skill in options { mixed.push(skill.clone()) }
-    assert build_reinstall_commands("owner/repo", mixed, true, .Posix) == ReinstallCommands { commands: ["npx skills add owner/repo --skill alpha -g -y"], omitted: options }
+    assert build_reinstall_commands("owner/repo", mixed, true, .Posix) == ReinstallCommands { commands: ["bskills add owner/repo --skill alpha -g -y"], omitted: options }
 }

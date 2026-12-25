@@ -71,11 +71,6 @@ pub fn Context.load_config(mut ctx: Context, args: Vec<str>, audit: Option<bool>
     ctx.config = loaded.config.clone()
 }
 
-/// Prints the logo, unless an AI agent runs this process.
-pub fn Context.print_logo(ctx: Context) needs { std.sys.Stdio } {
-    if ctx.running_agent is .None { bskills.commands.print_logo(ctx.console) }
-}
-
 /// Prints `d` as the error that ends a command. The dispatch does this for a failure; a command
 /// calls it only when it has more to print or several errors, and then returns status 1.
 pub fn print_error(palette: bskills.ui.Palette, d: bskills.core.Diag) needs { std.sys.Stdio } {

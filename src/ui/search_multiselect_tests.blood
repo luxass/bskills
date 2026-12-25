@@ -161,7 +161,7 @@ test "searchMultiselect keyboard navigation: redraws in one write, reports locke
     assert search_answer(locked) == ["codex", "opencode"]
 
     let all = new_search_prompt(SearchOptions { message: "Select skills", items: [item("one", ""), item("two", "")], select_all: true, required: true })
-    assert frame_text(all).contains("Select All (0/2)\n│   ───")
+    assert frame_text(all).contains("Select All (0/2)\n")
     press_all(mut all, [.Space])
     assert frame_text(all).contains("Select All (2/2)")
     press_all(mut all, [.Down, .Space])
@@ -182,7 +182,7 @@ test "searchMultiselect keyboard navigation: redraws in one write, reports locke
     assert frame_text(shared).contains("Selected: shared, one")
     press_all(mut shared, [.Enter])
     assert search_answer(shared) == ["shared", "one"]
-    assert frame_text(shared).ends_with("│  shared, one")
+    assert frame_text(shared).ends_with("  shared, one")
 }
 
 test "searchMultiselect keyboard navigation: keeps the full prompt inside a short terminal viewport" {

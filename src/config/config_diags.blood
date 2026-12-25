@@ -5,7 +5,7 @@ priv fn invalid_yaml(path: str, detail: str, position: str = "") -> bskills.core
     bskills.core.Diag {
         code: "SKILLS_CONFIG_PARSE_ERROR",
         why: "Invalid YAML in ${path}${position}: ${detail}",
-        fix: "Fix the YAML syntax error or run `skills config validate` to inspect the file.",
+        fix: "Fix the YAML syntax error or run `bskills config validate` to inspect the file.",
     }
 }
 
@@ -21,7 +21,7 @@ priv fn local_key_ignored(path: str, key: str) -> bskills.core.Diag {
     bskills.core.Diag {
         code: "SKILLS_CONFIG_LOCAL_KEY_IGNORED",
         why: "Config key \"${key}\" in ${path} is global-only and was ignored",
-        fix: "Set it in your global config instead: skills config set -g ${key} <value>",
+        fix: "Set it in your global config instead: bskills config set -g ${key} <value>",
     }
 }
 
@@ -63,7 +63,7 @@ priv fn key_is_global_only(key: str) -> bskills.core.Diag {
     bskills.core.Diag {
         code: "SKILLS_CONFIG_KEY_GLOBAL_ONLY",
         why: "\"${key}\" can only be set in global config",
-        fix: "Run with --global (-g): skills config set -g ${key} <value>",
+        fix: "Run with --global (-g): bskills config set -g ${key} <value>",
     }
 }
 
@@ -80,7 +80,7 @@ priv fn config_file_exists(path: str) -> bskills.core.Diag {
     bskills.core.Diag {
         code: "SKILLS_CONFIG_FILE_EXISTS",
         why: "Config file already exists: ${path}",
-        fix: "Edit it with `skills config edit` or pass `--force` to overwrite.",
+        fix: "Edit it with `bskills config edit` or pass `--force` to overwrite.",
     }
 }
 

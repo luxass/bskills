@@ -1,4 +1,4 @@
-/// `skills update` and `skills check`: what they report, ask and install.
+/// `bskills update` and `bskills check`: what they report, ask and install.
 namespace bskills.commands
 
 /// GitHub's tree of `owner/repo` with `files`, and their text. The hash of a folder is that of its
@@ -54,7 +54,7 @@ test "prints a refresh command for only the project skill that cannot be updated
     provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
         have_project([("alpha", project_entry("", "")), ("local", project_entry("", "", "\"skillName\":\"upstream\",\"installMode\":\"copy\","))])?
         let r = run_cli(["update", "-p", "-y"])?
-        assert lines_after(r.out, "To refresh: ") == ["npx skills add owner/repo --skill alpha -y", "npx skills add owner/repo --skill upstream --rename local --copy -y"]
+        assert lines_after(r.out, "To refresh: ") == ["bskills add owner/repo --skill alpha -y", "bskills add owner/repo --skill upstream --rename local --copy -y"]
     }
 }
 
@@ -69,7 +69,7 @@ test "omits unsafe Windows refresh commands when legacy lock names or sources co
         let hints = lines_after(std.sys.Stdio.Capture.stdout_text()?, "To refresh: ")
         assert hints.len() == 3
         for hint in hints {
-            assert !hint.contains("npx skills add")
+            assert !hint.contains("bskills add")
             assert hint.contains("reinstall manually")
         }
     }
@@ -350,10 +350,10 @@ test "prints reinstall commands that keep the skill selection, name, and copy mo
         have_global([("alpha", copied.clone()), ("Beta Two", copied.clone()), ("gamma", local.clone()), ("local", copied.replace("\"sourceType\"", "\"skillName\":\"upstream\",\"sourceType\"")), ("other", global_entry("", "", "", "other/repo"))])?
         let quoted = r#"'/tmp/my team'\''s skills'"#
         assert lines_after(run_cli(["update", "-g", "-y"])?.out, "To update: ") == [
-            "npx skills add ${quoted} --skill alpha 'Beta Two' --copy -g -y",
-            "npx skills add ${quoted} --skill gamma -g -y",
-            "npx skills add ${quoted} --skill upstream --rename local --copy -g -y",
-            "npx skills add https://github.com/other/repo.git --skill other -g -y",
+            "bskills add ${quoted} --skill alpha 'Beta Two' --copy -g -y",
+            "bskills add ${quoted} --skill gamma -g -y",
+            "bskills add ${quoted} --skill upstream --rename local --copy -g -y",
+            "bskills add https://github.com/other/repo.git --skill other -g -y",
         ]
     }
 }
@@ -365,7 +365,7 @@ test "omits unsafe Windows update hints and falls back to a manual reinstall mes
         let ctx = new_context([], "/project", "1.0.0")?
         ctx.print_uncheckable_skills([UncheckableSkill { skill: skill.clone(), reason: uncheckable_reason(skill) } for skill in locked_skills_of(bskills.lock.read_global_lock()?, true)], .Windows)
         assert lines_after(std.sys.Stdio.Capture.stdout_text()?, "To update: ") == [
-            "npx skills add https://github.com/other/repo.git --skill alpha -g -y",
+            "bskills add https://github.com/other/repo.git --skill alpha -g -y",
             "reinstall evil$$x&calc, --no-config manually; the source or skill name cannot be safely represented as a command.",
             "reinstall manually; the source or skill name cannot be safely represented as a command.",
         ]
@@ -495,7 +495,7 @@ test "prints a --prune tip when interactive deletion is declined for project ski
         type_keys("${DOWN}\r")
         let r = run_cli(["update", "-p"])?
         assert r.out.contains("Would you like to remove the local copies of these deleted skills?")
-        assert r.out.contains("npx skills update -p --prune")
+        assert r.out.contains("bskills update -p --prune")
         assert has_file(ALPHA)
         assert locked_names()? == ["alpha"]
     }
@@ -537,7 +537,7 @@ test "truncates long lists of new skills in the --discover tip" {
         have_global([("skill-a", same_entry("skill-a"))])?
         let r = run_cli(["update", "-g", "-y"])?
         assert r.out.contains("7 new skills available from owner/repo: s1, s2, s3, s4, s5, and 2 more")
-        assert r.out.contains("npx skills update -g --discover")
+        assert r.out.contains("bskills update -g --discover")
     }
 }
 
@@ -589,7 +589,7 @@ test "prints a --discover tip when a project Git repo contains new skills" {
         write_lock_entries("/project", [("alpha", project_entry("skills/alpha/SKILL.md", folder_hash("/project/.agents/skills/alpha")?))])?
         let r = run_cli(["update", "-p", "-y"])?
         assert r.out.contains("1 new skill available from owner/repo: skill-b")
-        assert r.out.contains("npx skills update -p --discover")
+        assert r.out.contains("bskills update -p --discover")
         assert !has_file("/project/.agents/skills/skill-b/SKILL.md")
     }
 }

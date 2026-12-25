@@ -79,9 +79,9 @@ pub fn Context.report_missing_source(ctx: Context, mut run: AddRun) -> AddEnded 
     for line in [
         "", "${banner} ${palette.red("Missing required argument: source")}", "",
         palette.dim("  Usage:"),
-        "    ${palette.cyan("npx skills add")} ${palette.yellow("<source>")} ${palette.dim("[options]")}", "",
+        "    ${palette.cyan("bskills add")} ${palette.yellow("<source>")} ${palette.dim("[options]")}", "",
         palette.dim("  Example:"),
-        "    ${palette.cyan("npx skills add")} ${palette.yellow("vercel-labs/agent-skills")}", "",
+        "    ${palette.cyan("bskills add")} ${palette.yellow("vercel-labs/agent-skills")}", "",
     ] { ctx.console.print_line(line) }
     run.end_with_text("Missing required argument: source")
 }

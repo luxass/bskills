@@ -1,6 +1,6 @@
 namespace bskills.commands
 
-/// Runs `skills install` in `cwd`.
+/// Runs `bskills install` in `cwd`.
 priv fn install_in(cwd: str, args: Vec<str>) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
     let ctx = new_context(args, cwd, "1.0.0")?
     run_install(mut ctx, args, false)?

@@ -435,7 +435,7 @@ test "summarizes agent detection for $directories" {
         std.sys.Fs.make_dir_all("/home/u/.claude")?
         let r = run_cli(["add", "/source", "-y", "--copy"])?
         assert r.status == 0
-        for text in [" agents\n", "supported agents", "Loading agents", "◇\n", "◇  \n"] { assert !r.out.contains(text) }
+        for text in [" agents\n", "supported agents", "Loading agents", "✓\n", "✓ \n"] { assert !r.out.contains(text) }
         assert has_file("/project/.agents/skills/sample/SKILL.md")
     }
 }

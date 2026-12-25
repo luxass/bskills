@@ -91,7 +91,7 @@ pub fn locked_in_folder(lock: bskills.lock.LockDocument, folder: str) -> Vec<bsk
     found
 }
 
-/// The entry for the folder `folder`. One that `skills add` made comes first, so that it is protected.
+/// The entry for the folder `folder`. One that `bskills add` made comes first, so that it is protected.
 pub fn locked_entry_of_folder(lock: bskills.lock.LockDocument, folder: str) -> Option<bskills.lock.LocalLockEntry> {
     let all = locked_in_folder(lock, folder)
     for item in all { if !is_owned_by_sync(item.entry) { return .Some(item.entry.clone()) } }

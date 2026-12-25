@@ -103,7 +103,7 @@ pub fn Context.print_new_well_known_skills(ctx: Context, base_url: str, new_skil
     let palette = ctx.console.palette
     let names: Vec<str> = [bskills.skills.sanitize_metadata(name) for name in new_skills]
     ctx.console.print_line("  ${palette.start_dim()}${names.len()} new skill(s) available from this source:${palette.reset()} ${std.text.join(names, ", ")}")
-    ctx.console.print_line("    ${palette.start_dim()}To install: ${palette.start_text()}npx skills add ${base_url} --skill ${std.text.join(names, " ")}${if global { " -g" } else { "" }}${palette.reset()}")
+    ctx.console.print_line("    ${palette.start_dim()}To install: ${palette.start_text()}bskills add ${base_url} --skill ${std.text.join(names, " ")}${if global { " -g" } else { "" }}${palette.reset()}")
 }
 
 /// The changed skills of one site.
