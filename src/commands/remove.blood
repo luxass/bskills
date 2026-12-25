@@ -1,6 +1,603 @@
-/// Removes installed skills: `skills remove`.
+/// Removes installed skills: `skills remove`. Mirrors upstream's `src/commands/remove.ts`.
+///
+/// A skill has a shared copy and an entry in the folder of each agent that uses it: a symlink to
+/// the shared copy, or a copy. Entries are unlinked and never followed. The shared copy and the
+/// lock entry go last, and only when no other agent uses them, so a removal that fails halfway
+/// stays in the lock and can be repeated.
 namespace bskills.commands
 
-pub fn run_remove(mut _ctx: Context, _args: Vec<str>) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
-    fail not_ported("remove")
+@derive(Eq, Show)
+pub struct RemoveSkillResult {
+    pub skill: str,
+    /// Where the lock says the skill came from.
+    pub source: str = "",
+    pub source_type: str = "",
+    /// The source's name for the skill when it was installed with `--rename`.
+    pub skill_name: Option<str> = .None,
+    /// The names of the agents that still use the shared copy.
+    pub kept_by_agents: Vec<str> = [],
+    /// Why the removal failed.
+    pub error: Option<str> = .None,
+}
+
+@derive(Eq, Show)
+pub struct RemoveSkillsOptions {
+    pub global: bool,
+    pub target_agents: Vec<str>,
+    /// Whether to remove the lock entry too.
+    pub lockfile: bool = true,
+    /// A folder that cannot be removed fails the skill instead of giving a warning.
+    pub fail_on_agent_error: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct RemoveSkillsOutcome {
+    pub results: Vec<RemoveSkillResult> = [],
+    pub warnings: Vec<bskills.core.Diag> = [],
+    /// Agent folders that could not be cleaned, as messages.
+    pub agent_errors: Vec<str> = [],
+}
+
+/// The names to remove for what the user typed: a lock key, a source of locked skills, or a folder.
+/// Lock keys win over folder names, so that `ce:review` is cleaned from the disk and the lock.
+pub fn resolve_skills_to_remove(requested: Vec<str>, folders: Vec<str>, lock: bskills.lock.LockDocument) -> Vec<str> {
+    let keys = lock.skill_names()
+    let matched: Vec<str> = []
+    for name in requested {
+        if keys.contains(name) {
+            add_once(mut matched, name)
+            continue
+        }
+        // An exact source comes before a similar folder name: `acme/tools` is not `acme-tools`.
+        if !folders.contains(name) && name != "" {
+            let of_source: Vec<str> = [key.clone() for key in keys if lock_text(lock, key, "source") == name]
+            if of_source.len() > 0 {
+                for key in of_source { add_once(mut matched, key) }
+                continue
+            }
+        }
+        let folder = bskills.skills.sanitize_name(name)
+        let hit: Option<str> = .None
+        for known in folders { if bskills.skills.sanitize_name(known) == folder { hit = .Some(known.clone()) } }
+        for key in keys { if bskills.skills.sanitize_name(key) == folder { hit = .Some(key.clone()) } }
+        if hit is .Some(found) { add_once(mut matched, found) }
+    }
+    matched
+}
+
+priv fn add_once(mut items: Vec<str>, item: str) {
+    if !items.contains(item) { items.push(item.clone()) }
+}
+
+/// The text `field` of the lock entry `name`, or "".
+priv fn lock_text(lock: bskills.lock.LockDocument, name: str, field: str) -> str {
+    if lock.raw_entry(name) is .Some(entry) { bskills.lock.text_member(entry, field) ?? "" } else { "" }
+}
+
+/// The skill folders that no lock key names. `remove --all` leaves them alone.
+pub fn find_untracked_skills(folders: Vec<str>, keys: Vec<str>) -> Vec<str> {
+    let tracked: Vec<str> = [bskills.skills.sanitize_name(key) for key in keys]
+    [folder.clone() for folder in folders if !tracked.contains(bskills.skills.sanitize_name(folder))]
+}
+
+/// The folder names of the installed skills of one scope, sorted. A folder that cannot be read
+/// adds a message to `problems`.
+pub fn scan_installed_skill_names(global: bool, host: bskills.agents.Host, mut problems: Vec<str>) -> Vec<str>
+    needs { std.sys.Env, std.sys.Fs } {
+    let dirs: Vec<str> = [bskills.agents.get_canonical_skills_dir(global, host)]
+    for entry in bskills.agents.agent_skills_dirs(global, host) { add_once(mut dirs, entry.dir) }
+    if !global {
+        for entry in bskills.agents.get_all_subagent_skills_dirs(host.cwd) { add_once(mut dirs, entry.dir) }
+    }
+    let names: Vec<str> = []
+    for dir in dirs {
+        let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch {
+            std.sys.IoError { kind, path } => {
+                if kind != .NotFound { problems.push("Could not scan directory ${dir}: ${io_problem(std.sys.IoError { kind, path })}") }
+                continue
+            },
+        }
+        for entry in entries {
+            // Folders such as Codex's `.system` belong to the agent.
+            if entry.name.starts_with(".") { continue }
+            let path = bskills.agents.join_path(dir, entry.name)
+            if leads_to_dir(path) && bskills.skills.find_skill_md_file(path) is .Some(_) { add_once(mut names, entry.name) }
+        }
+    }
+    names.sort()
+    names
+}
+
+/// Whether `path` is a folder or a symlink to one.
+priv fn leads_to_dir(path: str) -> bool needs { std.sys.Fs } {
+    let .Some(real) = real_path_or_none(path) else { return false }
+    if lstat_or_none(real) is .Some(stat) { stat.kind == .Dir } else { false }
+}
+
+priv fn is_same_path(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let real = real_path_or_none(a)
+    real is .Some(_) && real == real_path_or_none(b)
+}
+
+/// Whether project and global installs share folders, as they do in the home folder.
+priv fn shares_global_dirs(host: bskills.agents.Host) -> bool needs { std.sys.Fs } {
+    is_same_path(host.cwd, host.home)
+        || is_same_path(bskills.agents.get_canonical_skills_dir(false, host), bskills.agents.get_canonical_skills_dir(true, host))
+}
+
+/// Refuses a locked skill whose folder also belongs to another skill in the lock of the other scope.
+pub fn check_other_scope_names(selected: Vec<str>, global: bool, host: bskills.agents.Host)
+    needs { std.sys.Fs, std.sys.Env } fails { bskills.core.Diag, std.sys.IoError } {
+    if !global && !shares_global_dirs(host) { return }
+    let project_names = bskills.lock.read_local_lock(if global { host.home } else { host.cwd })?.skill_names()
+    let global_names = bskills.lock.read_global_lock()?.skill_names()
+    let own = if global { global_names.clone() } else { project_names.clone() }
+    bskills.agents.check_install_names([name.clone() for name in selected if own.contains(name)], if global { project_names } else { global_names })?
+}
+
+/// The `selected` skills that only the global lock knows although the project shares its folders.
+/// Removing them as project skills would leave the global lock wrong.
+pub fn find_globally_tracked_skills(selected: Vec<str>, host: bskills.agents.Host) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Env } fails { bskills.core.Diag, std.sys.IoError } {
+    if !shares_global_dirs(host) { return [] }
+    let local = bskills.lock.read_local_lock(host.cwd)?.skill_names()
+    let tracked: Vec<str> = [bskills.skills.sanitize_name(name) for name in bskills.lock.read_global_lock()?.skill_names()]
+    [name.clone() for name in selected if !local.contains(name) && tracked.contains(bskills.skills.sanitize_name(name))]
+}
+
+/// Whether the project folder `path` may be the user's own work. Agents with plain folders, such as
+/// `skills` or `data/skills`, share them with sources. Only an unchanged copy from a locked source
+/// elsewhere is ours.
+priv fn is_unmanaged_project_dir(path: str, host: bskills.agents.Host, entry: Option<bskills.lock.LocalLockEntry>) -> bool needs { std.sys.Fs } {
+    if std.path.relative(host.cwd, path).starts_with(".") { return false }
+    let .Some(locked) = entry else { return true }
+    if locked.source_type == "local" && host.paths_overlap(locked.source, path) { return true }
+    let hash = bskills.skills.compute_skill_folder_hash(path, bskills.sources.CloneRoots.new()) catch { std.sys.IoError { .. } => return true }
+    hash != locked.computed_hash
+}
+
+/// Removes the entry `path` of one agent. Leaves it when it is the shared copy itself, reached
+/// through a linked folder, or when it may be the user's own work.
+priv fn clean_agent_path(path: str, canonical: str, host: bskills.agents.Host, project_lock: Option<bskills.lock.LockDocument>, skill: str, mut warnings: Vec<bskills.core.Diag>)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(stat) = lstat_or_none(path) else { return }
+    if stat.kind == .Symlink {
+        if bskills.agents.resolve_parent_symlinks(path) == bskills.agents.resolve_parent_symlinks(canonical) { return }
+    } else {
+        if is_same_path(path, canonical) { return }
+        if project_lock is .Some(lock) && is_unmanaged_project_dir(path, host, lock.local_entry(skill)) {
+            warnings.push(remove_unmanaged_dir_kept(path))
+            return
+        }
+    }
+    remove_whole(path)?
+}
+
+/// Removes `path` with its contents. Unlinks a symlink and never follows one. When the parent folder
+/// cannot be written to, fails before anything inside is lost.
+priv fn remove_whole(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { std.sys.Fs.remove(path)? } catch {
+        std.sys.IoError { kind, path: at } => match kind {
+            .NotFound => {},
+            .NotEmpty => std.sys.Fs.remove_tree(path)?,
+            _ => fail std.sys.IoError { kind, path: at },
+        },
+    }
+}
+
+/// Whether the agent's `path` leads to a folder through the shared entry `canonical`. Two links to
+/// one other folder do not count.
+priv fn uses_canonical_entry(path: str, canonical: str) -> bool needs { std.sys.Fs } {
+    if !leads_to_dir(path) { return false }
+    let wanted = bskills.agents.resolve_parent_symlinks(canonical)
+    let current = bskills.agents.resolve_parent_symlinks(path)
+    let seen: Vec<str> = []
+    while current != wanted {
+        if seen.contains(current) { return false }
+        seen.push(current.clone())
+        let target = try { std.sys.Fs.read_link(current)? } catch { std.sys.IoError { .. } => return false }
+        // The text is not normalized: the system follows a symlink before it applies `..`.
+        let next = if std.path.is_abs(target) { target } else { "${std.path.parent(current) ?? "/"}/${target}" }
+        let cut = std.text.rfind(next, "/") ?? 0
+        let .Some(parent) = real_path_or_none(if cut == 0 { "/" } else { next[0..cut].clone() }) else { return false }
+        current = bskills.agents.join_path(parent, next[cut + 1..next.len()].clone())
+    }
+    true
+}
+
+/// Removes `skills` from the target agents. The shared copy and the lock entry go too when no other
+/// agent uses them. A skill that fails does not stop the others.
+pub fn remove_installed_skills(skills: Vec<str>, host: bskills.agents.Host, options: RemoveSkillsOptions) -> RemoveSkillsOutcome
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bskills.core.Diag, std.sys.IoError } {
+    let targets: Vec<bskills.agents.AgentSpec> = []
+    let others: Vec<bskills.agents.AgentSpec> = []
+    for id in bskills.agents.get_agent_ids() {
+        let .Some(spec) = bskills.agents.get_agent(id) else { continue }
+        if options.global && !spec.supports_global_install() { continue }
+        if options.target_agents.contains(id) { targets.push(spec) } else { others.push(spec) }
+    }
+    if targets.len() == 0 { fail remove_no_target_agents() }
+    let project_lock: Option<bskills.lock.LockDocument> = if options.global { .None } else { .Some(bskills.lock.read_local_lock(host.cwd)?) }
+
+    let outcome = RemoveSkillsOutcome {}
+    for skill in skills {
+        let result = try { remove_one_skill(skill, host, targets, others, project_lock, options, mut outcome)? } catch {
+            bskills.core.Diag { why, .. } => RemoveSkillResult { skill: skill.clone(), error: .Some(why) },
+            std.sys.IoError { kind, path } => RemoveSkillResult { skill: skill.clone(), error: .Some(io_problem(std.sys.IoError { kind, path })) },
+        }
+        outcome.results.push(result)
+    }
+    outcome
+}
+
+priv fn remove_one_skill(
+    skill: str,
+    host: bskills.agents.Host,
+    targets: Vec<bskills.agents.AgentSpec>,
+    others: Vec<bskills.agents.AgentSpec>,
+    project_lock: Option<bskills.lock.LockDocument>,
+    options: RemoveSkillsOptions,
+    mut outcome: RemoveSkillsOutcome,
+) -> RemoveSkillResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bskills.core.Diag, std.sys.IoError } {
+    let global = options.global
+    let canonical = bskills.agents.get_canonical_path(skill, global, host)?
+    let folder = bskills.skills.sanitize_name(skill)
+    let targets_canonical = false
+    for spec in targets {
+        let install_path = bskills.agents.get_install_path(skill, spec, global, host)?
+        if install_path == canonical { targets_canonical = true }
+        // Agents that read the shared folder may still have an entry in their own one.
+        let paths: Vec<str> = [install_path]
+        let own_dir: Option<str> = if global { spec.global_dir(host) } else { .Some(bskills.agents.join_path(host.cwd, spec.skills_dir)) }
+        if own_dir is .Some(dir) { add_once(mut paths, bskills.agents.join_path(dir, folder)) }
+        if !global && spec.has_subagents {
+            for subagent in bskills.agents.get_eve_subagents(host.cwd) {
+                add_once(mut paths, bskills.agents.join_path(bskills.agents.get_eve_subagent_skills_dir(subagent, host.cwd), folder))
+            }
+        }
+        for path in paths {
+            // The shared copy waits until the other agents are checked.
+            if path == canonical { continue }
+            try { clean_agent_path(path, canonical, host, project_lock, skill, mut outcome.warnings)? } catch {
+                std.sys.IoError { kind, path: at } => {
+                    let e = std.sys.IoError { kind, path: at }
+                    if options.fail_on_agent_error { fail e }
+                    outcome.agent_errors.push("Could not remove skill from ${spec.display_name}: ${io_problem(e)}")
+                },
+            }
+        }
+    }
+
+    let detected = bskills.agents.detect_installed_agents(host)
+    let kept_by: Vec<str> = []
+    for spec in others {
+        let path = bskills.agents.get_install_path(skill, spec, global, host)?
+        let is_detected = detected.contains(spec.id)
+        // Agents that share the folder do not keep it once one of them is a target.
+        if path == canonical && (targets_canonical || !is_detected) { continue }
+        let uses = if is_detected { lstat_or_none(path) is .Some(_) } else { uses_canonical_entry(path, canonical) }
+        if uses { kept_by.push(spec.display_name.clone()) }
+    }
+
+    let lock = if global { bskills.lock.read_global_lock()? } else { bskills.lock.read_local_lock(host.cwd)? }
+    if kept_by.len() == 0 {
+        if targets_canonical {
+            let _ = cleanup_legacy_skill_dirs(host, [skill.clone()], global)?
+        }
+        remove_whole(canonical)?
+        // Last: when a removal above fails, the skill stays locked.
+        if options.lockfile {
+            let _ = if global { bskills.lock.remove_from_global_lock(skill)? } else { bskills.lock.remove_from_local_lock(host.cwd, skill)? }
+        }
+    }
+    let source = lock_text(lock, skill, "source")
+    let source_type = lock_text(lock, skill, "sourceType")
+    let skill_name = lock_text(lock, skill, "skillName")
+    RemoveSkillResult {
+        skill: skill.clone(),
+        source: if source == "" { "local" } else { source },
+        source_type: if source_type == "" { "local" } else { source_type },
+        skill_name: if skill_name == "" { .None } else { .Some(skill_name) },
+        kept_by_agents: kept_by,
+    }
+}
+
+/// The skills removed from one source.
+priv struct RemovedFromSource {
+    source: str,
+    source_type: str,
+    skills: Vec<str>,
+}
+
+/// Records what was removed, for each source that is known to be public.
+priv fn Context.track_removals(mut ctx: Context, results: Vec<RemoveSkillResult>, target_agents: Vec<str>, global: bool)
+    needs { http.Client, std.sys.Env, std.sys.Process } {
+    if !ctx.telemetry.is_enabled() { return }
+    let groups: Vec<RemovedFromSource> = []
+    for result in results {
+        if result.error is .Some(_) { continue }
+        // A local path or a download address never leaves the machine, only the type does.
+        let is_generic = result.source_type == "local" || result.source_type == "download"
+        let source = if is_generic { result.source_type.clone() } else { result.source.clone() }
+        // The source's name, not the user's own from `--rename`.
+        let name = result.skill_name.clone() ?? result.skill.clone()
+        if groups.find_index({ group => group.source == source }) is .Some(at) {
+            groups[at].skills.push(name)
+            groups[at].source_type = result.source_type.clone()
+        } else {
+            groups.push(RemovedFromSource { source, source_type: result.source_type.clone(), skills: [name] })
+        }
+    }
+    let cache = bskills.sources.GitHubRepoInfoCache.new()
+    for group in groups {
+        let is_generic = group.source_type == "local" || group.source_type == "download"
+        if !is_generic && !ctx.is_reportable_source(group.source, group.source_type, mut cache) { continue }
+        ctx.telemetry.track(.Remove {
+            source: .Some(group.source.clone()),
+            skills: std.text.join(group.skills, ","),
+            agents: std.text.join(target_agents, ","),
+            global,
+            source_type: .Some(group.source_type.clone()),
+        })
+    }
+}
+
+/// Whether telemetry may name `source`: a GitHub.com repository that GitHub says is public, or a
+/// public well-known site.
+priv fn Context.is_reportable_source(mut ctx: Context, source: str, source_type: str, mut cache: bskills.sources.GitHubRepoInfoCache) -> bool
+    needs { http.Client, std.sys.Env, std.sys.Process } {
+    let parsed = bskills.core.ParsedSource { kind: .Git, url: source.clone() }
+    if source_type == "github" || is_github_com_source(parsed) {
+        let slug = if source_type == "github" { source.clone() } else { bskills.sources.owner_repo_of(parsed) ?? "" }
+        let .Some(repo) = bskills.sources.parse_owner_repo(slug) else { return false }
+        return cache.is_private(repo.owner, repo.repo, { name => ctx.github.fetch_repo_info(name) }) == .Some(false)
+    }
+    source_type == "well-known" && sanitize_telemetry_url("https://${source}") is .Some(_)
+}
+
+/// What the command line asks for.
+priv struct RemoveRequest {
+    skills: Vec<str>,
+    /// Empty when no agent was named.
+    agents: Vec<str>,
+    global: bool,
+    all: bool,
+    yes: bool,
+    lockfile: bool,
+}
+
+pub fn run_remove(mut ctx: Context, args: Vec<str>) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    let options = verify_args(args, [
+        switch_option("global", "g"),
+        switch_option("project", "p"),
+        switch_option("yes", "y"),
+        switch_option("all"),
+        switch_option("quiet", "q"),
+        switch_option("json"),
+        switch_option("no-lockfile"),
+        switch_option("no-telemetry"),
+        switch_option("no-config"),
+        list_option("skill", "s", "a skill name"),
+        list_option("agent", "a", "an agent name"),
+    ])?
+    ctx.load_config(args)?
+    let named = options.all("skill")
+    for name in options.positionals { named.push(name.clone()) }
+    let request = RemoveRequest {
+        skills: [name.clone() for name in named if name != "*"],
+        agents: options.all("agent"),
+        global: options.has("global") || (!options.has("project") && ctx.config.scope == .Some(.Global)),
+        all: options.has("all") || named.contains("*"),
+        yes: options.has("yes") || options.has("all"),
+        lockfile: !options.has("no-lockfile") && (ctx.config.lockfile ?? true),
+    }
+    ctx.console.rail_warnings = true
+    ctx.console.quiet = options.has("quiet")
+    ctx.console.json = options.has("json")
+    let rows: Vec<std.json.Value> = []
+    if !ctx.console.json { return ctx.remove_requested(request, mut rows)? }
+
+    // Scripts read standard output, so the JSON is printed on failures too.
+    let status = try { ctx.remove_requested(request, mut rows)? } catch {
+        bskills.core.Diag { code, why, fix } => {
+            ctx.print_rows(rows)?
+            fail bskills.core.Diag { code, why, fix }
+        },
+        std.sys.IoError { kind, path } => {
+            ctx.print_rows(rows)?
+            fail std.sys.IoError { kind, path }
+        },
+    }
+    ctx.print_rows(rows)?
+    let has_problem = rows.any({ row =>
+        let state = bskills.lock.text_member(row, "status") ?? ""
+        state == "failed" || state == "not_found"
+    })
+    if has_problem { 1 } else { status }
+}
+
+priv fn Context.print_rows(ctx: Context, rows: Vec<std.json.Value>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let items: buf<std.json.Value> = std.buf.new()
+    for row in rows { items.push(row.clone()) }
+    let all: std.json.Value = .List { items: move items }
+    ctx.console.print_result(std.json.encode_pretty(all))?
+}
+
+/// A `--json` element with the texts `fields`.
+priv fn text_row(fields: Vec<(str, str)>) -> std.json.Value {
+    let row = bskills.lock.empty_object()
+    for (name, value) in fields { bskills.lock.set_member(mut row, name, bskills.lock.json_text(value)) }
+    row
+}
+
+/// Prints the error `d` and answers the exit status 1.
+priv fn Context.refuse(ctx: Context, d: bskills.core.Diag, mut rows: Vec<std.json.Value>) -> u8 needs { std.sys.Stdio } {
+    ctx.console.log_error(ctx.console.palette.format_diag(d))
+    rows.push(text_row([("status", "failed"), ("error", d.why.clone()), ("code", d.code.clone())]))
+    1
+}
+
+/// Prints an error that has no code, as upstream does for `--json` without what it needs.
+priv fn Context.refuse_plain(ctx: Context, message: str, mut rows: Vec<std.json.Value>) -> u8 needs { std.sys.Stdio } {
+    ctx.console.log_error(message)
+    rows.push(text_row([("status", "failed"), ("error", message.clone())]))
+    1
+}
+
+priv fn is_agent_allowed(agent: str, config: Option<bskills.config.AgentsConfig>) -> bool {
+    let .Some(rules) = config else { return true }
+    if rules.include is .Some(include) && !include.contains(agent) { return false }
+    if rules.exclude is .Some(exclude) { !exclude.contains(agent) } else { true }
+}
+
+/// Removes what `request` names, and adds the `--json` elements to `rows`.
+priv fn Context.remove_requested(mut ctx: Context, request: RemoveRequest, mut rows: Vec<std.json.Value>) -> u8
+    needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    let json = ctx.console.json
+    let palette = ctx.console.palette
+    let yes = request.yes
+    if ctx.running_agent is .Some(agent) {
+        yes = true
+        ctx.console.agent_detected_note(agent, "removing")
+    }
+    if request.all && request.skills.len() > 0 { return ctx.refuse(remove_all_with_names(request.skills[0]), mut rows) }
+    if json && ctx.console.quiet { return ctx.refuse(bskills.config.invalid_option("--quiet", "used without --json"), mut rows) }
+    if json && !yes { return ctx.refuse_plain("The --json flag requires --yes (or --all) to run non-interactively.", mut rows) }
+    if json && !request.all && request.skills.len() == 0 { return ctx.refuse_plain("The --json flag requires skill names or --all.", mut rows) }
+
+    let global = request.global
+    let problems: Vec<str> = []
+    let spinner = ctx.console.spinner()
+    if !json { spinner.start("Scanning for installed skills…") }
+    let installed = scan_installed_skill_names(global, ctx.host, mut problems)
+    if !json { spinner.stop("Found ${bskills.ui.pluralize(installed.len(), "installed skill")}") }
+    for problem in problems { ctx.console.log_warn(problem) }
+
+    let lock = if global { bskills.lock.read_global_lock()? } else { bskills.lock.read_local_lock(ctx.host.cwd)? }
+    let keys = lock.skill_names()
+    let selected = resolve_skills_to_remove(if request.all { keys } else { request.skills }, installed, lock)
+    if json && !request.all {
+        for name in request.skills {
+            if resolve_skills_to_remove([name.clone()], installed, lock).len() > 0 { continue }
+            let d = remove_no_matching_skills([name.clone()])
+            rows.push(text_row([("name", name.clone()), ("status", "not_found"), ("error", d.why.clone()), ("code", d.code.clone())]))
+        }
+    }
+    if installed.len() == 0 && selected.len() == 0 && !(ctx.console.quiet && request.skills.len() > 0) {
+        ctx.console.outro(palette.yellow("No skills found to remove."))
+        return 0
+    }
+
+    let known = bskills.agents.get_agent_ids()
+    let allowed: Vec<str> = [id.clone() for id in known if is_agent_allowed(id, ctx.config.agents)]
+    let targets = if request.agents.contains("*") || request.agents.len() == 0 { allowed } else { request.agents.clone() }
+    let invalid: Vec<str> = [id.clone() for id in targets if !known.contains(id)]
+    if invalid.len() > 0 { return ctx.refuse(bskills.config.invalid_agents(invalid, known), mut rows) }
+    let disallowed: Vec<str> = [id.clone() for id in targets if !is_agent_allowed(id, ctx.config.agents)]
+    if disallowed.len() > 0 { return ctx.refuse(remove_agents_not_allowed(disallowed), mut rows) }
+
+    if request.all {
+        let untracked = find_untracked_skills(installed, keys)
+        if untracked.len() > 0 {
+            let warning = remove_untracked_skipped(untracked)
+            ctx.console.log_warn(palette.format_diag(warning))
+            for name in untracked {
+                rows.push(text_row([("name", name.clone()), ("status", "skipped"), ("reason", "Not recorded in the lock file"), ("code", warning.code.clone())]))
+            }
+        }
+    } else if request.skills.len() > 0 {
+        if selected.len() == 0 {
+            // Upstream ends with status 0 here, unless `--json` is set.
+            ctx.console.log_error(palette.format_diag(remove_no_matching_skills(request.skills)))
+            return 0
+        }
+    } else {
+        let choices: Vec<bskills.ui.Choice> = [bskills.ui.Choice { value: name.clone(), label: name.clone() } for name in installed]
+        let .Some(answer) = ctx.console.multiselect("Select skills to remove ${palette.dim("(space to toggle)")}", choices) else {
+            ctx.console.cancel("Removal cancelled")
+            return 0
+        }
+        selected = resolve_skills_to_remove(answer, installed, lock)
+    }
+
+    bskills.agents.check_install_names(selected, keys)?
+    check_other_scope_names(selected, global, ctx.host)?
+    if !global {
+        let tracked = find_globally_tracked_skills(selected, ctx.host)?
+        if tracked.len() > 0 { return ctx.refuse(remove_globally_tracked(tracked), mut rows) }
+    }
+    if selected.len() == 0 {
+        let kind = if !request.all { "" } else if global { "globally managed " } else { "lock-tracked " }
+        ctx.console.outro(palette.yellow("No ${kind}skills found to remove."))
+        return 0
+    }
+    if targets.len() == 0 { return ctx.refuse(remove_no_target_agents(), mut rows) }
+
+    if !yes {
+        ctx.console.print_line()
+        ctx.console.confirmation_lines("Skills to remove:", ["  ${palette.red("•")} ${name}" for name in selected])
+        ctx.console.print_line()
+        if ctx.console.confirm("Remove ${bskills.ui.pluralize(selected.len(), "skill")}?") != .Some(true) {
+            ctx.console.cancel("Removal cancelled")
+            return 0
+        }
+    }
+
+    // Read before the removal, for the paths and agents in the JSON.
+    let before: Vec<bskills.agents.InstalledSkill> = if json {
+        bskills.agents.list_installed_skills(ctx.host, bskills.agents.detect_installed_agents(ctx.host), bskills.agents.ListOptions { global: .Some(global) }).skills
+    } else { [] }
+
+    if !json { spinner.start("Removing skills…") }
+    let outcome = remove_installed_skills(selected, ctx.host, RemoveSkillsOptions { global, target_agents: targets.clone(), lockfile: request.lockfile })?
+    if !json { spinner.stop("Removal process complete") }
+    for warning in outcome.warnings { ctx.console.warn(warning) }
+    for message in outcome.agent_errors { ctx.console.log_warn(message) }
+    ctx.track_removals(outcome.results, targets, global)
+
+    if json {
+        for result in outcome.results { rows.push(removal_row(result, before, targets, global)) }
+        return 0
+    }
+    ctx.print_removals(outcome.results, targets)
+    0
+}
+
+/// The `--json` element of one removal.
+priv fn removal_row(result: RemoveSkillResult, before: Vec<bskills.agents.InstalledSkill>, targets: Vec<str>, global: bool) -> std.json.Value {
+    if result.error is .Some(error) {
+        let d = remove_failed(result.skill, error)
+        return text_row([("name", result.skill.clone()), ("status", "failed"), ("error", d.why.clone()), ("code", d.code.clone())])
+    }
+    let path: Option<str> = .None
+    let agents: Vec<str> = []
+    let folder = bskills.skills.sanitize_name(result.skill)
+    for skill in before {
+        if bskills.skills.sanitize_name(std.path.file_name(skill.path) ?? "") != folder { continue }
+        path = .Some(skill.path.clone())
+        agents = [id.clone() for id in skill.agents if targets.contains(id)]
+    }
+    let row = text_row([("name", result.skill.clone()), ("status", "removed"), ("source", result.source.clone()), ("sourceType", result.source_type.clone())])
+    bskills.lock.set_member(mut row, "path", json_text_or_null(path))
+    bskills.lock.set_member(mut row, "scope", bskills.lock.json_text(if global { "global" } else { "project" }))
+    bskills.lock.set_member(mut row, "agents", json_texts(agent_names(agents)))
+    bskills.lock.set_member(mut row, "keptByAgents", json_texts(result.kept_by_agents))
+    row
+}
+
+priv fn Context.print_removals(ctx: Context, results: Vec<RemoveSkillResult>, targets: Vec<str>) needs { std.sys.Stdio } {
+    let palette = ctx.console.palette
+    let failed: Vec<RemoveSkillResult> = [result.clone() for result in results if result.error is .Some(_)]
+    let kept: Vec<RemoveSkillResult> = [result.clone() for result in results if result.kept_by_agents.len() > 0]
+    let removed = results.len() - failed.len() - kept.len()
+    if removed > 0 { ctx.console.log_success(palette.green("Removed ${bskills.ui.pluralize(removed, "skill")}")) }
+    for result in kept {
+        ctx.console.log_info("Removed ${bskills.skills.sanitize_metadata(result.skill)} from ${bskills.ui.format_list(agent_names(targets))}; kept canonical copy (still used by ${bskills.ui.format_list(result.kept_by_agents)})")
+    }
+    if failed.len() > 0 {
+        ctx.console.log_error(palette.red("Failed to remove ${bskills.ui.pluralize(failed.len(), "skill")}"))
+        for result in failed { ctx.console.diagnostic_detail("  ${palette.red("✗")} ${result.skill}: ${result.error.clone() ?? ""}") }
+    }
+    ctx.console.print_line()
+    ctx.console.outro(palette.green("Done!"))
 }
