@@ -26,7 +26,7 @@ priv const LOCAL_CONFIG: str = "/work/skills.config.yaml"
 priv const GLOBAL_CONFIG: str = "/home/u/.config/skills/config.yaml"
 
 test "supports init, set, get, list, unset, path, and validate (local default, -g global)" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
         std.sys.Fs.make_dir_all("/work")?
         assert run_program(["config", "init"])?.code == 0
         assert bskills.agents.path_exists(LOCAL_CONFIG)
@@ -71,7 +71,7 @@ test "supports init, set, get, list, unset, path, and validate (local default, -
 
 test "initializes an existing %s .yml only with --force" {
     for global in [false, true] {
-        provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
             std.sys.Fs.make_dir_all("/work")?
             let yaml = if global { GLOBAL_CONFIG } else { LOCAL_CONFIG }
             let path = "${yaml[0..yaml.len() - 5]}.yml"
@@ -92,7 +92,7 @@ test "initializes an existing %s .yml only with --force" {
 }
 
 test "fails `skills config validate` on warnings (unknown keys or global-only keys in local)" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
         write_file(LOCAL_CONFIG, "scope: global\ngit:\n  submodules: all\nunknownOption: true\n")?
         let checked = run_program(["config", "validate", "--local"])?
         assert checked.code == 1
@@ -107,7 +107,7 @@ test "fails `skills config validate` on warnings (unknown keys or global-only ke
 
 test "skips explicit SKILLS_CONFIG with --no-config while honoring curated env overrides" {
     let vars = std.sys.EnvMap.from([("HOME", "/home/u"), ("SKILLS_CONFIG", "/custom.yaml")])?
-    provide { std.sys.MemFs, std.sys.Env.Fixed(vars), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(vars), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
         write_file("/custom.yaml", "mode: [\n")?
         let malformed = run_program(["list", "--json"])?
         assert malformed.code == 1
@@ -120,7 +120,7 @@ test "skips explicit SKILLS_CONFIG with --no-config while honoring curated env o
 }
 
 test "strips terminal escape sequences from non-JSON `config get` and `config list` while keeping `--json` lossless" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
         write_file(LOCAL_CONFIG, r#"exclude:
   - "\x1b[31mdanger-*\x1b[0m"
   - "\x1b]52;c;cHduZWQ=\x07draft-skill"
@@ -141,7 +141,7 @@ test "strips terminal escape sequences from non-JSON `config get` and `config li
 }
 
 test "supports set/get/unset for wellKnown.maxIndexSize in both local and global config and enforces 64MiB cap" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
         std.sys.Fs.make_dir_all("/work")?
         let key = "wellKnown.maxIndexSize"
         assert run_program(["config", "get", key.clone()])?.out == "1MiB\n"
@@ -159,7 +159,7 @@ test "supports set/get/unset for wellKnown.maxIndexSize in both local and global
 }
 
 test "reads one file with --local, and has no value for a key that it does not set" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
         let missing = run_program(["config", "get", "mode", "-l"])?
         assert missing.code == 1
         assert missing.out == ""
@@ -173,7 +173,7 @@ test "reads one file with --local, and has no value for a key that it does not s
 }
 
 test "says when a minimum commit age works without verification" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
         assert run_program(["config", "set", "-g", "git.minimumAge", "60"])?.out.contains("GitHub verification is required")
         assert run_program(["config", "set", "-g", "git.verifiedOnly", "false"])?.err.contains("SKILLS_UNVERIFIED_COMMIT_AGE")
     }
