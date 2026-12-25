@@ -14,7 +14,7 @@ To try an install without a live service, run `node tools/skill-server.mjs` and 
 
 Blood and its TLS are pre-alpha and unaudited. GitHub tokens pass through that TLS code.
 
-You need Blood 0.0.19, Clang 16 or later, and git:
+You need Blood 0.0.23, Clang 16 or later, and git:
 
 ```sh
 blood check
