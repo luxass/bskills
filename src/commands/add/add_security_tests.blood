@@ -118,6 +118,12 @@ test "sends the source name on add and remove" {
         let sent = urls_from(TELEMETRY)
         assert sent.len() == 1
         for part in ["event=install", "&skills=alpha&", "skillFiles=%7B%22alpha%22%3A%22skills%2Falpha%2FSKILL.md%22%7D"] { assert sent[0].contains(part) }
+
+        assert run_cli(["remove", "secret-alias", "-y"])?.status == 0
+        assert locked_names()?.len() == 0
+        let reported = urls_from(TELEMETRY)
+        assert reported.len() == 2
+        for part in ["event=remove", "source=owner%2Frepo", "skills=alpha&"] { assert reported[1].contains(part) }
         for url in urls_from("") { assert !url.contains("secret-alias") }
     }
 }

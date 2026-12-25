@@ -1,0 +1,559 @@
+/// `remove`, run as a user runs it on real folders. Mirrors upstream's `src/commands/remove.test.ts`.
+namespace bskills.commands
+
+/// Writes a skill to the folder `dir` and answers the skill's folder.
+priv fn put_removable(dir: str, name: str, description: str = "A test skill") -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_file("$dir/$name/SKILL.md", "---\nname: $name\ndescription: $description\n---\n\n# $name\n")?
+    "$dir/$name"
+}
+
+/// Writes a project lock with an entry for each of `names`.
+priv fn lock_removable(cwd: str, names: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries: Vec<str> = ["\"${name}\":{\"source\":\"example/${name}\",\"sourceType\":\"github\",\"computedHash\":\"somehash\"}" for name in names]
+    write_file("$cwd/skills-lock.json", "{\"version\":2,\"skills\":{${std.text.join(entries, ",")}}}")?
+}
+
+/// Resolves `requested` for a project lock with `entries`, each a name and its source.
+priv fn resolve_from(requested: Vec<str>, folders: Vec<str>, entries: Vec<(str, str)>) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, bskills.core.Diag } {
+    let members: Vec<str> = ["\"${name}\":{\"source\":\"${source}\",\"sourceType\":\"github\",\"computedHash\":\"h\"}" for (name, source) in entries]
+    write_file("/p/skills-lock.json", "{\"version\":2,\"skills\":{${std.text.join(members, ",")}}}")?
+    resolve_skills_to_remove(requested, folders, bskills.lock.read_local_lock("/p")?)
+}
+
+/// Makes the symlink `path` with the text `target`, and the folders above it.
+priv fn put_link(target: str, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.symlink(target, path)?
+}
+
+/// Whether nothing is at `path`, not even a symlink that leads nowhere.
+priv fn is_gone(path: str) -> bool needs { std.sys.Fs } { lstat_or_none(path) is .None }
+
+priv fn is_symlink_at(path: str) -> bool needs { std.sys.Fs } { if lstat_or_none(path) is .Some(stat) { stat.kind == .Symlink } else { false } }
+
+/// Three skills in `project`, linked from the folders of two agents.
+priv fn put_three_skills(project: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for name in ["skill-one", "skill-two", "skill-three"] { let _ = put_removable("$project/.agents/skills", name)? }
+    for (agent, name) in [(".claude", "skill-one"), (".claude", "skill-two"), (".cline", "skill-one"), (".cline", "skill-three")] {
+        put_link("../../.agents/skills/$name", "$project/$agent/skills/$name")?
+    }
+}
+
+/// A global lock with the skill `name`.
+priv fn global_lock_of(name: str) -> str {
+    "{\"version\":3,\"skills\":{\"${name}\":{\"source\":\"owner/repo\",\"sourceType\":\"github\",\"sourceUrl\":\"https://github.com/owner/repo\",\"skillFolderHash\":\"somehash\",\"installedAt\":\"2026-07-01T00:00:00.000Z\",\"updatedAt\":\"2026-07-01T00:00:00.000Z\"}}}"
+}
+
+/// A home folder where Antigravity's skills folder is a link to the shared one, and the shared copy
+/// of `mirrored-skill` is itself a link to `dotfiles`. Claude Code has a copy.
+priv fn put_mirrored_home(root: str) -> (str, str) needs { std.sys.Fs, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    let home = "$root/home"
+    std.sys.Env.Test.set("HOME", home)
+    std.sys.Fs.make_dir_all("$home/.gemini/antigravity")?
+    let source = put_removable("$root/dotfiles", "mirrored-skill")?
+    let shared = "$home/.agents/skills/mirrored-skill"
+    put_link(source, shared)?
+    put_link("$home/.agents/skills", "$home/.gemini/config/skills")?
+    let _ = put_removable("$home/.claude/skills", "mirrored-skill")?
+    write_file("$home/.agents/.skill-lock.json", global_lock_of("mirrored-skill"))?
+    (shared, "$source/SKILL.md")
+}
+
+test "keeps the selected skill visible before an interactive quiet confirmation" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-remove-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let skill = put_removable("$root/project/.agents/skills", "managed")?
+        lock_removable("$root/project", ["managed"])?
+        type_keys("n")
+        let r = cli(root, ["remove", "managed", "--quiet"])?
+        assert r.status == 0
+        assert r.out.contains("Remove 1 skill?")
+        assert r.err.contains("managed")
+        assert has_file("$skill/SKILL.md")
+    }
+}
+
+test "keeps the folder and lock intact when two locked names share a folder" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-remove-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        let file = "${put_removable("$project/.agents/skills", "code-review")?}/SKILL.md"
+        let other = put_removable("$project/.agents/skills", "other")?
+        lock_removable(project, ["Code Review", "code-review", "other"])?
+        let lock = std.sys.Fs.read_text("$project/skills-lock.json")?
+        let installed = std.sys.Fs.read_text(file)?
+        let runs: Vec<Vec<str>> = [["other", "Code Review"], ["example/code-review"], ["--all"]]
+        for names in runs {
+            let args: Vec<str> = ["remove", "-y"]
+            for name in names { args.push(name.clone()) }
+            let r = cli(root, args)?
+            assert r.status == 1
+            assert "${r.out}${r.err}".contains("SKILLS_INSTALL_NAME_COLLISION")
+            assert std.sys.Fs.read_text("$project/skills-lock.json")? == lock
+            assert std.sys.Fs.read_text(file)? == installed
+            assert has_file("$other/SKILL.md")
+        }
+        assert cli(root, ["remove", "other", "-y"])?.status == 0
+        assert locked_names(project)? == ["Code Review", "code-review"]
+    }
+}
+
+test "should refuse --all combined with a named skill (mass-delete footgun)" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-remove-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        put_three_skills("$root/project")?
+        let r = cli(root, ["remove", "--skill", "skill-one", "--all", "-y"])?
+        assert "${r.out}${r.err}".contains("Cannot combine --all with specific skill names")
+        assert r.status == 1
+        for name in ["skill-one", "skill-two", "skill-three"] { assert has_file("$root/project/.agents/skills/$name/SKILL.md") }
+    }
+}
+
+test "should list skills to remove before confirmation" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-remove-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        put_three_skills("$root/project")?
+        type_keys("n")
+        let r = cli(root, ["remove", "skill-one", "skill-two"])?
+        for text in ["Skills to remove", "skill-one", "skill-two", "Remove 2 skills?"] { assert r.out.contains(text) }
+        for name in ["skill-one", "skill-two"] { assert has_file("$root/project/.agents/skills/$name/SKILL.md") }
+    }
+}
+
+test "prints one JSON array of removed, missing, and skipped skills with --json" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-remove-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        put_three_skills(project)?
+        lock_removable(project, ["skill-one"])?
+        let r = cli(root, ["remove", "skill-one", "no-such-skill", "--json", "-y"])?
+        assert r.status == 1
+        let rows = compact(r.out)?
+        assert rows.starts_with(r#"[{"name":"no-such-skill","status":"not_found","error":"No matching skills found for: no-such-skill","code":"SKILLS_NO_MATCHING_SKILLS"},{"name":"skill-one","status":"removed","source":"example/skill-one","sourceType":"github","path":""#)
+        assert rows.contains(r#"skill-one","scope":"project","agents":["#)
+        assert rows.contains("\"Claude Code\"")
+        assert rows.ends_with("],\"keptByAgents\":[]}]")
+        assert is_gone("$project/.agents/skills/skill-one")
+        assert locked_names(project)?.len() == 0
+
+        let all = cli(root, ["remove", "--all", "--json"])?
+        assert all.status == 0
+        assert compact(all.out)? == r#"[{"name":"skill-three","status":"skipped","reason":"Not recorded in the lock file","code":"SKILLS_REMOVE_UNTRACKED_SKIPPED"},{"name":"skill-two","status":"skipped","reason":"Not recorded in the lock file","code":"SKILLS_REMOVE_UNTRACKED_SKIPPED"}]"#
+        for name in ["skill-two", "skill-three"] { assert has_file("$project/.agents/skills/$name/SKILL.md") }
+    }
+}
+
+test "fails in JSON for missing -y, missing skill names, or --quiet with --json" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-remove-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        put_three_skills("$root/project")?
+        let runs: Vec<(Vec<str>, str, str)> = [
+            (["skill-one"], r#"[{"status":"failed","error":"The --json flag requires --yes (or --all) to run non-interactively."}]"#, ""),
+            (["-y"], r#"[{"status":"failed","error":"The --json flag requires skill names or --all."}]"#, ""),
+            (["skill-one", "-q"], r#"[{"status":"failed","error":"--quiet must be used without --json","code":"SKILLS_INVALID_OPTION_VALUE"}]"#, "SKILLS_INVALID_OPTION_VALUE"),
+        ]
+        for (extra, rows, code) in runs {
+            let args: Vec<str> = ["remove", "--json"]
+            for arg in extra { args.push(arg.clone()) }
+            let r = cli(root, args)?
+            assert r.status == 1
+            assert compact(r.out)? == rows
+            assert r.err.contains(code)
+        }
+        assert has_file("$root/project/.agents/skills/skill-one/SKILL.md")
+    }
+}
+
+test "keeps the Claude link readable (detected: %s)" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    for detected in [false, true] {
+        provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+            let td = std.r#test.TempDir.with_prefix("bskills-remove-")?
+            defer { std.r#test.TempDir.close_quiet(move td) }
+            let root = td.path().clone()
+            use_temp_home(root, path)?
+            let project = "$root/project"
+            let source = put_removable(root, "alpha")?
+            if detected { std.sys.Fs.make_dir_all("$root/.claude")? }
+            assert cli(root, ["add", source.clone(), "-a", "codex", "claude-code", "-y"])?.status == 0
+            let content = std.sys.Fs.read_text("$source/SKILL.md")?
+            let lock = std.sys.Fs.read_text("$project/skills-lock.json")?
+            assert locked_names(project)? == ["alpha"]
+            for step in ["installed", "removed from codex"] {
+                if step != "installed" { assert cli(root, ["remove", "alpha", "-a", "codex", "-y"])?.status == 0 }
+                assert std.sys.Fs.read_link("$project/.claude/skills/alpha")? == "../../.agents/skills/alpha"
+                assert std.sys.Fs.read_text("$project/.claude/skills/alpha/SKILL.md")? == content
+                assert std.sys.Fs.read_text("$project/.agents/skills/alpha/SKILL.md")? == content
+            }
+            assert std.sys.Fs.read_text("$project/skills-lock.json")? == lock
+        }
+    }
+}
+
+test "keeps skills reached through an undetected agent’s linked skills directory" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-remove-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        let source = put_removable(root, "alpha")?
+        let shared = "$project/.agents/skills"
+        std.sys.Fs.make_dir_all(shared)?
+        put_link(shared, "$project/.claude/skills")?
+        // The home folder must not have `.claude`, or Claude Code counts as detected.
+        std.sys.Fs.make_dir_all("$root/home")?
+        std.sys.Env.Test.set("HOME", "$root/home")
+        assert cli(root, ["add", source.clone(), "-a", "codex", "claude-code", "-y"])?.status == 0
+        put_link(source, "$shared/linked")?
+        lock_removable(project, ["alpha", "linked"])?
+        let lock = std.sys.Fs.read_text("$project/skills-lock.json")?
+        let content = std.sys.Fs.read_text("$source/SKILL.md")?
+        assert is_gone("$root/home/.claude")
+        assert cli(root, ["remove", "alpha", "linked", "-a", "codex", "-y"])?.status == 0
+        for name in ["alpha", "linked"] { assert std.sys.Fs.read_text("$project/.claude/skills/$name/SKILL.md")? == content }
+        assert std.sys.Fs.read_text("$project/skills-lock.json")? == lock
+    }
+}
+
+test "keeps the shared entry only when used (used: %s)" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    for used in [true, false] {
+        provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+            let td = std.r#test.TempDir.with_prefix("bskills-remove-")?
+            defer { std.r#test.TempDir.close_quiet(move td) }
+            let root = td.path().clone()
+            use_temp_home(root, path)?
+            let (project, other) = ("$root/project", "$root/other")
+            let shared = put_removable("$project/.agents/skills", "alpha", "Shared")?
+            let _ = put_removable("$other/.agents/skills", "alpha", "Independent")?
+            lock_removable(project, ["alpha"])?
+            // The system follows `vendor` before it applies "..", and so crosses between the projects.
+            let child = if used { "$project/child" } else { "$other/child" }
+            std.sys.Fs.make_dir_all(child)?
+            put_link(child, if used { "$other/vendor" } else { "$project/vendor" })?
+            let base = if used { "../../../other" } else { "../.." }
+            put_link("$base/vendor/../.agents/skills/alpha", "$project/.claude/skills/alpha")?
+            let file = "$project/.claude/skills/alpha/SKILL.md"
+            let before = std.sys.Fs.read_text(file)?
+            assert before.contains(if used { "Shared" } else { "Independent" })
+            assert cli(root, ["remove", "alpha", "-a", "codex", "-y"])?.status == 0
+            assert is_gone(shared) == !used
+            assert locked_names(project)?.contains("alpha") == used
+            assert std.sys.Fs.read_text(file)? == before
+        }
+    }
+}
+
+test "cleans up the last use with Claude entry %s" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    for kind in ["directory", "unrelated link", "same external target"] {
+        provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+            let td = std.r#test.TempDir.with_prefix("bskills-remove-")?
+            defer { std.r#test.TempDir.close_quiet(move td) }
+            let root = td.path().clone()
+            use_temp_home(root, path)?
+            let project = "$root/project"
+            let source = put_removable(root, "alpha")?
+            assert cli(root, ["add", source.clone(), "-a", "codex", "-y"])?.status == 0
+            let shared = "$project/.agents/skills/alpha"
+            assert !is_symlink_at(shared) && has_file("$shared/SKILL.md")
+            assert locked_names(project)? == ["alpha"]
+            let entry = "$project/.claude/skills/alpha"
+            if kind == "directory" { let _ = put_removable("$project/.claude/skills", "alpha", "Independent")? } else {
+                if kind == "same external target" {
+                    std.sys.Fs.rename(shared, "$project/backup")?
+                    put_link(source, shared)?
+                }
+                put_link(source, entry)?
+            }
+            let before = std.sys.Fs.read_text("$entry/SKILL.md")?
+            assert cli(root, ["remove", "alpha", "-a", "codex", "-y"])?.status == 0
+            assert is_gone(shared)
+            assert locked_names(project)?.len() == 0
+            assert is_symlink_at(entry) == (kind != "directory")
+            assert std.sys.Fs.read_text("$entry/SKILL.md")? == before
+        }
+    }
+}
+
+test "should show error for invalid agent name" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-remove-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let _ = put_removable("$root/project/.agents/skills", "test-skill")?
+        let r = cli(root, ["remove", "test-skill", "--agent", "invalid-agent", "-y"])?
+        for text in ["Invalid agents", "invalid-agent", "Valid agents"] { assert r.out.contains(text) }
+        assert r.status == 1
+        assert has_file("$root/project/.agents/skills/test-skill/SKILL.md")
+    }
+}
+
+test "refuses to remove a globally tracked skill and points to -g" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-remove-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let skill = put_removable("$root/.agents/skills", "grilling")?
+        let lock = global_lock_of("grilling")
+        write_file("$root/state/skills/.skill-lock.json", lock)?
+        std.sys.Env.Test.set("XDG_STATE_HOME", "$root/state")
+        let r = run_cli(["remove", "grilling", "-y"], root)?
+        assert r.status == 1
+        assert r.out.contains("skills remove grilling -g")
+        assert has_file("$skill/SKILL.md")
+        assert std.sys.Fs.read_text("$root/state/skills/.skill-lock.json")? == lock
+    }
+}
+
+test "keeps a %s skill whose folder the other lock shares, run from %s" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    for (at_home, name, scope) in [(true, "Code Review", "-p"), (true, "code-review", "-g"), (false, "code-review", "-g")] {
+        provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+            let td = std.r#test.TempDir.with_prefix("bskills-remove-")?
+            defer { std.r#test.TempDir.close_quiet(move td) }
+            let root = td.path().clone()
+            use_temp_home(root, path)?
+            let home = "$root/home"
+            std.sys.Env.Test.set("HOME", home)
+            for (name, scope) in [("Code Review", "-p"), ("code-review", "-g")] {
+                let source = put_removable("$home/sources", name)?
+                assert run_cli(["add", source, "-a", "claude-code", "--copy", "-y", scope.clone()], home)?.status == 0
+            }
+            let files = ["$home/.claude/skills/code-review/SKILL.md", "$home/skills-lock.json", "$home/.agents/.skill-lock.json"]
+            let before: Vec<str> = [std.sys.Fs.read_text(file)? for file in files]
+            let r = run_cli(["remove", name.clone(), scope.clone(), "-y"], if at_home { home } else { root })?
+            assert r.status == 1
+            assert "${r.out}${r.err}".contains("SKILLS_INSTALL_NAME_COLLISION")
+            let after: Vec<str> = [std.sys.Fs.read_text(file)? for file in files]
+            assert after == before
+        }
+    }
+}
+
+test "removes tracked and lock-only entries, skips untracked dirs" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-remove-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        let tracked = put_removable("$project/.agents/skills", "tracked-skill")?
+        put_link(tracked, "$project/.claude/skills/tracked-skill")?
+        let mine = put_removable("$project/.agents/skills", "mine")?
+        let other = put_removable("$project/.claude/skills", "other-mine")?
+        lock_removable(project, ["tracked-skill", "stale-skill"])?
+        let r = cli(root, ["remove", "--all", "-y"])?
+        assert r.status == 0
+        assert r.out.contains("Removed 2 skills")
+        assert "${r.out}${r.err}".contains("Skipped 2 untracked skill(s) not recorded in the lock file: mine, other-mine")
+        assert is_gone(tracked)
+        assert is_gone("$project/.claude/skills/tracked-skill")
+        assert has_file("$mine/SKILL.md")
+        assert has_file("$other/SKILL.md")
+        assert locked_names(project)?.len() == 0
+    }
+}
+
+test "removes an unmodified AstrBot copy install" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-remove-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        let source = put_removable("$project/vendor", "copied-skill", "from elsewhere")?
+        assert cli(root, ["add", "$project/vendor", "-a", "astrbot", "--copy", "-y"])?.status == 0
+        let copy = "$project/data/skills/copied-skill"
+        assert has_file("$copy/SKILL.md") && !is_symlink_at(copy)
+        let r = cli(root, ["remove", "copied-skill", "-y"])?
+        assert r.status == 0
+        assert !"${r.out}${r.err}".contains("Kept")
+        assert is_gone(copy)
+        assert has_file("$source/SKILL.md")
+    }
+}
+
+test "should show help with --help" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-remove-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let r = cli(root, ["remove", "--help"])?
+        for text in ["Usage", "remove", "--global", "--agent", "--yes"] { assert r.out.contains(text) }
+        assert r.status == 0
+    }
+}
+
+test "does not unlink a canonical skill that is itself a symlink" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-remove-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let (shared, source) = put_mirrored_home(root)?
+        assert run_cli(["remove", "mirrored-skill", "--global", "-a", "antigravity", "-y"], "$root/home")?.status == 0
+        assert is_symlink_at(shared)
+        assert has_file(source)
+    }
+}
+
+test "removes a symlinked canonical skill without touching its target once no agent uses it" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-remove-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let (shared, source) = put_mirrored_home(root)?
+        assert run_cli(["remove", "mirrored-skill", "--global", "-y"], "$root/home")?.status == 0
+        assert is_gone(shared)
+        assert has_file(source)
+    }
+}
+
+test "remove --all --global removes nothing when no global skills are tracked (#604)" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-remove-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let manual = put_removable("$root/.agents/skills", "manual-skill")?
+        let r = cli(root, ["remove", "--all", "--global", "-y"])?
+        assert r.status == 0
+        assert r.out.contains("No globally managed skills found to remove")
+        assert "${r.out}${r.err}".contains("Skipped 1 untracked skill(s)")
+        assert has_file("$manual/SKILL.md")
+    }
+}
+
+test "prefers exact lock keys over sanitized collisions and exact source names over unrelated skills" {
+    provide { std.sys.MemFs } {
+        assert resolve_from(["ce:review"], ["ce-review"], [("ce:review", "a/a"), ("ce-review", "b/b")])? == ["ce:review"]
+        assert resolve_from(["ce-review"], ["ce-review"], [("ce:review", "a/a")])? == ["ce:review"]
+        assert resolve_from(["acme/tools"], ["acme-tools", "lint", "fmt"], [("acme-tools", "other/repo"), ("lint", "acme/tools"), ("fmt", "acme/tools")])? == ["lint", "fmt"]
+    }
+}
+
+test "unlinks entries that lead out of the skill folders and keeps what they lead to" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-remove-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        let kept = put_removable("$root/outside", "a")?
+        let shared = "$project/.agents/skills"
+        // `a` is a link in both places. `b` holds links, and so does the copy of it.
+        put_link(kept, "$shared/a")?
+        put_link(kept, "$project/.claude/skills/a")?
+        for dir in [shared.clone(), "$project/.claude/skills"] {
+            let skill = put_removable(dir, "b")?
+            put_link("$root/outside", "$skill/folder")?
+            put_link("$kept/SKILL.md", "$skill/file")?
+        }
+        lock_removable(project, ["a", "b"])?
+        assert cli(root, ["remove", "a", "b", "-y"])?.status == 0
+        for name in ["a", "b"] { assert is_gone("$shared/$name") && is_gone("$project/.claude/skills/$name") }
+        assert has_file("$kept/SKILL.md")
+        assert locked_names(project)?.len() == 0
+    }
+}
+
+test "removes only the named skill when the agent's skills folder is a link to another folder" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-remove-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        let named = put_removable("$root/outside", "a")?
+        let neighbor = put_removable("$root/outside", "b")?
+        let _ = put_removable("$project/.agents/skills", "a")?
+        put_link("$root/outside", "$project/.claude/skills")?
+        lock_removable(project, ["a"])?
+        // Without Claude Code as a target, its folder is not touched.
+        assert cli(root, ["remove", "a", "-a", "codex", "-y"])?.status == 0
+        assert has_file("$named/SKILL.md")
+        // The user linked this folder in as Claude Code's own, so upstream removes the skill in it.
+        assert cli(root, ["remove", "a", "-a", "claude-code", "-y"])?.status == 0
+        assert is_gone(named)
+        assert has_file("$neighbor/SKILL.md")
+        assert is_symlink_at("$project/.claude/skills")
+    }
+}
+
+test "keeps a plain agent folder that is a link to the user's own skills" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-remove-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        let own = put_removable("$root/outside", "a")?
+        let _ = put_removable("$project/.agents/skills", "a")?
+        put_link("$root/outside", "$project/data/skills")?
+        lock_removable(project, ["a"])?
+        let r = cli(root, ["remove", "a", "-y"])?
+        assert "${r.out}${r.err}".contains("SKILLS_REMOVE_UNMANAGED_DIR_KEPT")
+        assert has_file("$own/SKILL.md")
+    }
+}
+
+test "does not leave the skill folders for a locked name with dots" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-remove-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        let own = put_removable(project, "a")?
+        let _ = put_removable("$project/.agents/skills", "a")?
+        write_file("$root/precious.txt", "keep")?
+        lock_removable(project, ["../../a", "..", "../../../precious.txt"])?
+        for name in ["../../a", "..", "../../../precious.txt"] { let _ = cli(root, ["remove", name.clone(), "-y"])? }
+        assert has_file("$own/SKILL.md")
+        assert has_file("$root/precious.txt")
+        assert !is_gone("$project/.agents/skills")
+    }
+}
