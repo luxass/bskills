@@ -1,4 +1,5 @@
-/// Runs `skills config` and changes config files: `config set` and `config unset`. Mirrors upstream's `src/commands/config.ts`.
+/// Runs `skills config` and changes config files: `config set` and `config unset`. Mirrors
+/// upstream's `src/commands/config.ts`.
 namespace bskills.commands
 
 /// The config file that `--local` or `--global` names. Without either, writes go to the local file

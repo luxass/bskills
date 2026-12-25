@@ -14,7 +14,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `e2e/package.e2e.ts` | 8 | 0 | n/a | npm tarball |
 | `e2e/rename.e2e.ts` | 6 | 6 | ported | run by `tools/live-tests.mjs`; the `installSkills` case renames one skill per run |
 | `e2e/well-known.e2e.ts` | 3 | 3 | ported | run by `tools/live-tests.mjs`, with `tools/skill-server.mjs` in place of vercel.com |
-| `src/agents/definitions.test.ts` | 14 | 14 | ported | the `parseUseOptions` checks are in `src/commands/use_tests.blood` |
+| `src/agents/definitions.test.ts` | 14 | 14 | ported | the `parseUseOptions` checks are in `src/commands/use/use_tests.blood` |
 | `src/agents/detect.test.ts` | 4 | 4 | ported |  |
 | `src/api/search.test.ts` | 3 | 2 | ported | tested on `fetch_search_matches`; the other case passes a cancellation signal to the JavaScript API, which has no port; `find` cancels its searches by ending their task scope |
 | `src/cli.test.ts` | 3 | 3 | ported |  |
@@ -50,7 +50,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `tests/blob-fallback-output.test.ts` | 5 | 5 | ported |  |
 | `tests/blob-fallback-reason.test.ts` | 1 | 1 | ported |  |
 | `tests/blob-fetch-tree-auth.test.ts` | 16 | 16 | ported | the two private-repository 404 cases have the same title and share one test |
-| `tests/blob-project-lock-hash.test.ts` | 1 | 1 | ported | the `restore` rows are in `src/commands/install_tests.blood`, the updates in `src/commands/update/update_source_tests.blood` |
+| `tests/blob-project-lock-hash.test.ts` | 1 | 1 | ported | the `restore` rows are in `src/commands/install/install_tests.blood`, the updates in `src/commands/update/update_source_tests.blood` |
 | `tests/blob-root-skill.test.ts` | 2 | 2 | ported |  |
 | `tests/blob-snapshot-consistency.test.ts` | 5 | 5 | ported | the case that updates is in `src/commands/update/update_source_tests.blood` |
 | `tests/clone-submodules.test.ts` | 15 | 15 | ported |  |
@@ -71,13 +71,13 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `tests/license-checker-execution.test.ts` | 2 | 0 | n/a | npm licence tooling |
 | `tests/list-installed.test.ts` | 7 | 7 | ported |  |
 | `tests/local-lock.test.ts` | 11 | 11 | ported | the case with separate processes is in `tools/live-tests.mjs`; the same race runs between tasks |
-| `tests/lock-commit-pin.test.ts` | 11 | 11 | ported | in `src/commands/pin_commits_tests.blood` and `src/commands/update/update_pin_tests.blood` |
+| `tests/lock-commit-pin.test.ts` | 11 | 11 | ported | in `src/commands/pipeline/pin_commits_tests.blood` and `src/commands/update/update_pin_tests.blood` |
 | `tests/networking-perf.test.ts` | 4 | 4 | ported |  |
 | `tests/parallel-source-fetch.test.ts` | 6 | 6 | ported |  |
 | `tests/plugin-manifest-discovery.test.ts` | 11 | 11 | ported | time limits became large inputs without a clock |
 | `tests/private-repo-add-security.test.ts` | 5 | 5 | ported |  |
 | `tests/reasonix-agent.test.ts` | 4 | 4 | ported |  |
-| `tests/remove-telemetry-source.test.ts` | 4 | 4 | ported | in `src/commands/remove_telemetry_tests.blood` |
+| `tests/remove-telemetry-source.test.ts` | 4 | 4 | ported | in `src/commands/remove/remove_telemetry_tests.blood` |
 | `tests/rename-telemetry.test.ts` | 9 | 9 | ported |  |
 | `tests/rename.test.ts` | 3 | 3 | ported |  |
 | `tests/sanitize-terminal.test.ts` | 9 | 9 | ported | the archive path case is in `src/sources/archive_tests.blood`, without its time limit |
