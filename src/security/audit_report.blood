@@ -223,7 +223,7 @@ priv fn compact_finding(palette: bskills.ui.Palette, finding: AuditFinding) -> V
 
 /// The warning about a flagged skill, with a short form of each finding.
 pub fn flagged_audit_report(palette: bskills.ui.Palette, flagged: FlaggedSkillAudit) -> str {
-    let lines: Vec<str> = [flagged.diagnostic.format()]
+    let lines: Vec<str> = [palette.format_diag(flagged.diagnostic)]
     for finding in flagged.findings {
         for line in compact_finding(palette, finding) { lines.push(line.clone()) }
     }
@@ -248,16 +248,18 @@ pub fn confirm_flagged_skill(palette: bskills.ui.Palette, flagged: FlaggedSkillA
     match decision {
         .Ask => confirm(name),
         .Unattended { explicit_yes } => {
-            if !explicit_yes && has_critical_findings(flagged.findings) { fail audit_blocked(name, flagged.url) }
+            if !explicit_yes && has_critical_findings(flagged.findings) { fail audits_blocked([name.clone()], flagged.url) }
             true
         },
     }
 }
 
-priv fn audit_blocked(skill: str, url: str) -> bskills.core.Diag {
+/// `skills` have critical findings that nobody accepted; `url` shows them.
+pub fn audits_blocked(skills: Vec<str>, url: str) -> bskills.core.Diag {
+    let names: Vec<str> = [bskills.skills.sanitize_metadata(name) for name in skills]
     bskills.core.Diag {
         code: "SKILLS_AUDIT_BLOCKED",
-        why: "Blocked due to critical security audit findings on skills.sh: $skill",
+        why: "Blocked due to critical security audit findings on skills.sh: ${std.text.join(names, ", ")}",
         fix: "Review the findings at $url. Re-run with --bypass-audit (or --yes on add/update) to proceed anyway.",
     }
 }

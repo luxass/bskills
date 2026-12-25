@@ -51,7 +51,7 @@ priv fn non_empty(text: str) -> Option<str> {
 }
 
 /// `text` with its percent escapes decoded, or unchanged when they are not valid.
-priv fn decode_percent_encoded(text: str) -> str {
+pub fn decode_percent_encoded(text: str) -> str {
     let decoded: str = ""
     match (try std.url.decode_segment(text, mut decoded)) {
         .Ok(_) => decoded,
@@ -60,7 +60,7 @@ priv fn decode_percent_encoded(text: str) -> str {
 }
 
 /// JavaScript's `encodeURIComponent`, which leaves `!'()*` alone.
-priv fn encode_uri_component(text: str) -> str {
+pub fn encode_uri_component(text: str) -> str {
     let encoded: str = ""
     std.url.encode_component(mut encoded, text)
     for (escape, plain) in [("%21", "!"), ("%27", "'"), ("%28", "("), ("%29", ")"), ("%2A", "*")] {

@@ -95,7 +95,9 @@ priv fn run_command(mut ctx: bskills.commands.Context, name: str, args: Vec<str>
 pub fn main() -> u8 {
     // Private addresses are allowed as in upstream: GitHub Enterprise and well-known hosts are
     // often internal.
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_private_ips: true, ..http.ClientFetchConfig.default() }) } {
+    // Plain http is allowed too, for a source or SKILLS_API_URL that names it. The GitHub token goes
+    // only to https addresses, and a redirect from https to http fails.
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true, ..http.ClientFetchConfig.default() }) } {
         let cwd = bskills.utils.real_path(".") catch {
             std.sys.IoError { .. } => {
                 std.sys.Stdio.eprintln("Error: the current folder does not exist or cannot be read")

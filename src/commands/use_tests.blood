@@ -1,0 +1,412 @@
+namespace bskills.commands
+
+priv fn use_env() -> std.sys.EnvMap fails { std.Malformed } { std.sys.EnvMap.from([("HOME", "/home/u"), ("TMPDIR", "/tmp")])? }
+
+priv fn use_skill_md(name: str, body: str) -> str { "---\nname: ${name}\ndescription: ${name} description\n---\n\n# ${name}\n\n${body}\n" }
+
+priv fn write_use_skill(dir: str, name: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write(std.path.join(dir, "SKILL.md"), std.bytes.of_str(use_skill_md(name, body)))?
+}
+
+/// The outcome of a run: the exit status, and the command lines of the agents it started.
+priv struct UseRun {
+    status: u8,
+    launched: Vec<Vec<str>> = [],
+}
+
+/// Runs `skills use` in `/work`. An agent that it starts ends at once with `agent_status`. An error
+/// is printed as the dispatch does it.
+priv fn use_here(args: Vec<str>, agent_status: u8 = 0) -> UseRun needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/work")?
+    std.sys.Fs.make_dir_all("/tmp")?
+    let ctx = new_context(args, "/work", "1.0.0")?
+    let launched: Vec<Vec<str>> = []
+    let status = try {
+        use_with_spawner(mut ctx, args, { argv =>
+            launched.push(argv.clone())
+            .Ok(.Code { code: agent_status })
+        })?
+    } catch {
+        bskills.core.Diag { code, why, fix } => {
+            print_error(ctx.console.palette, bskills.core.Diag { code, why, fix })
+            1
+        },
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+    }
+    UseRun { status, launched }
+}
+
+/// The folder that the prompt `out` names for the supporting files.
+priv fn support_dir_of(out: str) -> str {
+    let parts = out.split("Supporting files for this skill were downloaded to:\n")
+    if parts.len() < 2 { "" } else { parts[1].split("\n")[0].clone() }
+}
+
+/// The names in the temp folder.
+priv fn temp_names() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } { [entry.name.clone() for entry in std.sys.Fs.list("/tmp")?] }
+
+priv fn error_lines(args: Vec<str>) -> Vec<str> { [error.why.clone() for error in parse_use_options(args).errors] }
+
+test "rejects wildcard, missing, invalid, and multiple agents" {
+    assert error_lines(["source", "--agent", "*"]) == ["skills use --agent does not support '*'; specify exactly one agent."]
+    assert error_lines(["source", "--agent", "--skill", "web-design-guidelines"]) == ["--agent requires an agent name"]
+    assert error_lines(["source", "--agent", "not-an-agent"]) == ["Invalid agents: not-an-agent"]
+    assert error_lines(["source", "--agent", "claude-code", "codex"]) == ["skills use --agent accepts exactly one agent."]
+}
+
+test "use accepts agents that read .agents/skills" {
+    for agent in ["pi", "sarvam-code"] { assert error_lines(["vercel-labs/agent-skills", "--agent", agent.clone()]) == [] }
+}
+
+test "parses --bypass-audit for use" {
+    let options = parse_use_options(["acme/skills@beta", "--bypass-audit"])
+    assert options.bypass_audit
+    assert options.audit == .Some(false)
+    assert options.errors == []
+}
+
+/// Copies `skill` to a temp folder.
+priv fn materialize_here(skill: UseSkill) -> MaterializedUseSkill needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { bskills.core.Diag, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/tmp")?
+    let warnings: Vec<bskills.core.Diag> = []
+    materialize_use_skill(skill, bskills.agents.Host.from_env("/work")?, bskills.sources.CloneRoots.new(), mut warnings)?
+}
+
+test "writes blob-shaped files to a skills-use temp directory" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(use_env()?), std.sys.Random.Fixed } {
+        let materialized = materialize_here(UseSkill { name: "Blob Skill", raw_content: .Some("# Blob Skill"), files: .Files([
+            bskills.agents.SkillFile { path: "SKILL.md", contents: std.bytes.of_str("# Blob Skill") },
+            bskills.agents.SkillFile { path: "scripts/run.sh", contents: std.bytes.of_str("echo hi") },
+            bskills.agents.SkillFile { path: "../escape.sh", contents: std.bytes.of_str("no") },
+        ]) })?
+        assert materialized.skill_dir.starts_with("/tmp/skills-use-")
+        assert materialized.skill_dir.ends_with("/blob-skill")
+        assert std.sys.Fs.read_text("${materialized.skill_dir}/scripts/run.sh")? == "echo hi"
+        assert materialized.has_supporting_files
+        assert !std.sys.Fs.exists("${materialized.skill_dir}/../escape.sh")?
+    }
+}
+
+test "writes well-known-shaped files to a skills-use temp directory" {
+    // Only a real disk keeps permission bits.
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Fixed } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        std.sys.Env.Test.set("TMPDIR", temp.path())
+        std.sys.Env.Test.set("HOME", temp.path())
+        let warnings: Vec<bskills.core.Diag> = []
+        let materialized = materialize_use_skill(UseSkill { name: "well-known-skill", raw_content: .Some("# Well Known Skill"), files: .Files([
+            bskills.agents.SkillFile { path: "SKILL.md", contents: std.bytes.of_str("# Well Known Skill") },
+            bskills.agents.SkillFile { path: "reference.md", contents: std.bytes.of_str("Reference") },
+            bskills.agents.SkillFile { path: "scripts/run.sh", contents: std.bytes.of_str("#!/bin/sh"), executable: true },
+        ]) }, bskills.agents.Host.from_env("/work")?, bskills.sources.CloneRoots.new(), mut warnings)?
+        assert std.sys.Fs.read_text("${materialized.skill_dir}/reference.md")? == "Reference"
+        assert (std.sys.Fs.lstat("${materialized.skill_dir}/scripts/run.sh")?.mode & 0o100) != 0
+        assert (std.sys.Fs.lstat("${materialized.skill_dir}/reference.md")?.mode & 0o111) == 0
+        assert materialized.has_supporting_files
+        // The skill can be private, so other users may not look inside.
+        assert (std.sys.Fs.lstat(std.path.parent(materialized.skill_dir) ?? "")?.mode & 0o777) == 0o700
+    }
+}
+
+test "reports missing agent executables" {
+    let spec = bskills.agents.get_agent("claude-code") ?? fail std.NotFound {}
+    let outcome = try {
+        let _ = launch_agent(spec, "prompt body", { _ => .Err(std.sys.io(.NotFound, "claude")) })?
+        "launched"
+    } catch {
+        bskills.core.Diag { code, why, .. } => "${code} ${why}",
+        std.sys.IoError { kind, .. } => "$kind",
+    }
+    assert outcome == "SKILLS_USE_AGENT_COMMAND_NOT_FOUND Could not launch Claude Code: command not found: claude"
+}
+
+test "the agent gets the prompt as one argument, and its exit status is the result" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(use_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        write_use_skill("/src/demo", "demo", "Run `rm -rf $$HOME`; \"quoted\" $$(id)")?
+        let ran = use_here(["/src/demo", "--agent", "claude-code"], 7)?
+        assert ran.status == 7
+        assert ran.launched.len() == 1
+        assert ran.launched[0].len() == 2
+        assert ran.launched[0][0] == "claude"
+        assert ran.launched[0][1].contains("Run `rm -rf $$HOME`; \"quoted\" $$(id)")
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
+
+priv const USE_SITE: str = "https://example.com/.well-known/agent-skills"
+
+priv fn text_route(url: str, status: u16, body: str) -> http.StubRoute { http.StubRoute.text(.Get, .Url { url: url.clone() }, status, body) }
+
+/// A site with the skill `healthy`, and `broken`, whose supporting file cannot be downloaded.
+priv fn well_known_routes() -> http.ClientStubConfig {
+    let config = http.ClientStubConfig.empty()
+    config = config.with_route(text_route("${USE_SITE}/index.json", 200, r#"{"skills":[{"name":"healthy","description":"healthy skill.","files":["SKILL.md","reference.txt"]},{"name":"broken","description":"broken skill.","files":["SKILL.md","reference.txt"]}]}"#))
+    for name in ["healthy", "broken"] { config = config.with_route(text_route("${USE_SITE}/${name}/SKILL.md", 200, use_skill_md(name, ""))) }
+    config = config.with_route(text_route("${USE_SITE}/healthy/reference.txt", 200, "Healthy reference"))
+    config.with_route(text_route("${USE_SITE}/broken/reference.txt", 429, "rate limited"))
+}
+
+test "only downloads supporting files for the selected well-known skill" {
+    let runs: Vec<Vec<str>> = [["https://example.com", "--skill", "healthy"], ["https://example.com", "--skill", "broken"], ["https://example.com#@he%61lthy"]]
+    for args in runs {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(use_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(well_known_routes()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+            let ran = use_here(args)?
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            let sent = [request.url.clone() for request in http.ClientStubCtrl.requests()]
+            assert !sent.contains("https://example.com")
+            if args.contains("broken") {
+                assert ran.status == 1
+                assert std.sys.Stdio.Capture.stderr_text()?.contains("reference.txt\" for skill \"broken\" (HTTP 429)")
+                assert out == ""
+                assert !sent.contains("${USE_SITE}/healthy/reference.txt")
+            } else {
+                assert ran.status == 0
+                assert out.contains("# healthy")
+                assert std.sys.Fs.read_text("${support_dir_of(out)}/reference.txt")? == "Healthy reference"
+                assert !sent.contains("${USE_SITE}/broken/reference.txt")
+            }
+        }
+    }
+}
+
+test "uses a direct archive when well-known discovery misses" {
+    let url = "https://downloads.example.com/direct-skill?signature=secret"
+    let writer = tar.Writer.with_options(tar.Options.raw())
+    let archive: Vec<u8> = []
+    for (path, text) in [("SKILL.md", use_skill_md("direct-skill", "Direct archive body.")), ("reference.md", "Reference")] {
+        writer.write_entry(tar.Header.file(path, text.len), std.bytes.of_str(text).view_of(), mut archive)?
+    }
+    tar.Writer.finish(move writer, mut archive)?
+    let body = std.compress.gzip.compress(archive.view_of())
+    let headers = http.ClientHeaders.new()
+    headers.set("content-length", "${body.len()}")?
+    let config = http.ClientStubConfig.empty().with_route(http.StubRoute.ok(.Get, .Url { url: url.clone() }, 200, headers, body)).with_route(http.StubRoute.text(.Get, .Any, 404, "not found"))
+    provide { std.sys.MemFs, std.sys.Env.Fixed(use_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(move config), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        assert use_here([url])?.status == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("Direct archive body.")
+        assert std.sys.Fs.read_text("${support_dir_of(out)}/reference.md")? == "Reference"
+        // The download is gone; the copy that the prompt names stays.
+        let names = temp_names()?
+        assert names.len() == 1
+        assert names[0].starts_with("skills-use-")
+    }
+}
+
+test "omits the temp directory section for a skill with only SKILL.md" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(use_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        write_use_skill("/src/single", "single-skill", "Only instructions.")?
+        assert use_here(["/src"])?.status == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("Only instructions.")
+        assert !out.contains("Supporting files for this skill were downloaded to:")
+    }
+}
+
+test "uses --full-depth to discover nested skills skipped by normal discovery" {
+    provide { std.sys.Process.Test, std.tasks.PoolTasks } {
+        for full_depth in [false, true] {
+            provide { std.sys.MemFs, std.sys.Env.Fixed(use_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+                write_use_skill("/src", "root-skill", "Root.")?
+                write_use_skill("/src/nested/target", "target", "Nested target.")?
+                let args: Vec<str> = ["/src", "--skill", "target"]
+                if full_depth { args.push("--full-depth") }
+                let ran = use_here(args)?
+                if full_depth {
+                    assert ran.status == 0
+                    assert std.sys.Stdio.Capture.stdout_text()?.contains("Nested target.")
+                } else {
+                    assert ran.status == 1
+                    assert std.sys.Stdio.Capture.stderr_text()?.contains("No matching skill found")
+                }
+            }
+        }
+    }
+}
+
+/// A git whose `clone` makes a repository with the skills `alpha` and `beta`.
+priv layer CloningGit: std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program == "git" && cmd.args.contains("clone") {
+            for name in ["alpha", "beta"] { write_use_skill("${cmd.args[cmd.args.len() - 1]}/skills/${name}", name, "${name} body")? }
+        }
+        std.sys.Output { status: .Code { code: 0 }, stdout: "", stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(.NotFound, "") }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() { () }
+    fn exit(_code: u8) { () }
+}
+
+test "uses a local dotted git repository without ./ instead of fetching a remote domain" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(use_env()?), std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        // Git clones the folder. A remote domain would be asked over HTTP for its skills instead.
+        provide { CloningGit } {
+            // The source is relative to the folder of the process, which `/work` is not here.
+            std.sys.Fs.make_dir_all(std.path.join(std.sys.Fs.resolve(".")?, "example.com"))?
+            assert use_here(["example.com", "--skill", "alpha"])?.status == 0
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("alpha body")
+            assert http.ClientStubCtrl.requests().len() == 0
+        }
+    }
+}
+
+/// A terminal on which the user types `keys`, or input from a pipe when it is `.None`.
+priv layer TypingUser(keys: Option<str>): std.sys.Stdio needs { std.sys.Stdio } {
+    let is_read: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let was_read = is_read.with { mut done => let before = done; done = true; before }
+        let text = keys ?? ""
+        if was_read { return 0 }
+        into.push_str(text)
+        text.len
+    }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } { std.sys.Stdio.write_out(bytes)? }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } { std.sys.Stdio.write_err_bytes(bytes)? }
+    fn eprintln(s: str) { std.sys.Stdio.eprintln(s) }
+    fn is_tty(fd: i32) -> bool { keys is .Some(_) && fd >= 0 }
+}
+
+/// GitHub says that `acme/skills` is public, and the audit of `beta` finds a risk of `severity`.
+priv fn audit_routes(severity: str) -> http.ClientStubConfig {
+    let config = http.ClientStubConfig.empty().with_route(text_route("https://api.github.com/repos/acme/skills", 200, r#"{"private":false,"full_name":"acme/skills"}"#))
+    config = config.with_route(text_route("https://www.skills.sh/tele/audit?source=acme%2Fskills&skills=beta", 200, "{\"beta\":{\"snyk\":{\"risk\":\"${severity}\"}}}"))
+    config.with_route(text_route("https://skills.sh/api/v1/skills/audit/acme%2Fskills/beta", 200, "{\"audits\":[{\"provider\":\"Snyk\",\"slug\":\"snyk\",\"status\":\"fail\",\"summary\":\"Runs arbitrary commands without confirmation.\",\"riskLevel\":\"${std.text.upper(severity)}\",\"categories\":[\"COMMAND_EXECUTION\"]}]}"))
+}
+
+test "prompts before launching --agent in a TTY and aborts when declined" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(use_env()?), std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(audit_routes("high")), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        provide { CloningGit, TypingUser(.Some("\r")) } {
+            let ran = use_here(["acme/skills@beta", "--agent", "claude-code"])?
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            let err = std.sys.Stdio.Capture.stderr_text()?
+            assert out.contains("Use beta with Claude Code anyway?")
+            assert ran.launched.len() == 0
+            assert ran.status == 0
+            assert err.contains("SKILLS_AUDIT_FLAGGED")
+            assert err.contains("Runs arbitrary commands without confirmation.")
+            assert err.contains("Skipped beta")
+            assert temp_names()? == []
+        }
+    }
+}
+
+test "keeps stdout clean for piping SKILL.md without --agent when audits flag a skill" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(use_env()?), std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(audit_routes("high")), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        provide { CloningGit, TypingUser(.None) } {
+            let ran = use_here(["acme/skills@beta"])?
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert ran.status == 0
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("SKILLS_AUDIT_FLAGGED")
+            assert out.contains("beta body")
+            assert !out.contains("SKILLS_AUDIT_FLAGGED")
+            assert !out.contains("│")
+        }
+    }
+}
+
+test "warns without prompting on --agent when stdin is not a TTY" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(use_env()?), std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(audit_routes("high")), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        provide { CloningGit, TypingUser(.None) } {
+            let ran = use_here(["acme/skills@beta", "--agent", "claude-code"])?
+            assert !std.sys.Stdio.Capture.stdout_text()?.contains("anyway?")
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("SKILLS_AUDIT_FLAGGED")
+            assert ran.launched.len() == 1
+        }
+    }
+}
+
+test "prompts on critical findings in interactive TTY --agent mode and launches when confirmed" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(use_env()?), std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(audit_routes("critical")), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        provide { CloningGit, TypingUser(.Some("y")) } {
+            let ran = use_here(["acme/skills@beta", "--agent", "claude-code"])?
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("Use beta with Claude Code anyway?")
+            assert ran.launched.len() == 1
+            // Only the copy for the agent stays: the clone is gone.
+            let names = temp_names()?
+            assert names.len() == 1
+            assert names[0].starts_with("skills-use-")
+        }
+    }
+}
+
+test "blocks critical findings in non-TTY or host-agent --agent mode unless --bypass-audit is set" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(use_env()?), std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(audit_routes("critical")), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        provide { CloningGit, TypingUser(.None) } {
+            let ran = use_here(["acme/skills@beta", "--agent", "claude-code"])?
+            assert ran.status == 1
+            assert !std.sys.Stdio.Capture.stdout_text()?.contains("anyway?")
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("SKILLS_AUDIT_BLOCKED")
+            assert ran.launched.len() == 0
+            assert temp_names()? == []
+        }
+    }
+
+    // An AI agent runs this process, on a terminal.
+    let hosted = std.sys.EnvMap.from([("HOME", "/home/u"), ("TMPDIR", "/tmp"), ("CLAUDECODE", "1")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move hosted), std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(audit_routes("critical")), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        provide { CloningGit, TypingUser(.Some("y")) } {
+            let ran = use_here(["acme/skills@beta", "--agent", "claude-code"])?
+            assert ran.status == 1
+            assert !std.sys.Stdio.Capture.stdout_text()?.contains("anyway?")
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("SKILLS_AUDIT_BLOCKED")
+            assert ran.launched.len() == 0
+            assert temp_names()? == []
+        }
+    }
+
+    provide { std.sys.MemFs, std.sys.Env.Fixed(use_env()?), std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(audit_routes("critical")), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        provide { CloningGit, TypingUser(.None) } {
+            let ran = use_here(["acme/skills@beta", "--agent", "claude-code", "--bypass-audit"])?
+            assert ran.status == 0
+            assert ran.launched.len() == 1
+        }
+    }
+}
+
+test "warns on high risk in plain stdout mode but blocks critical findings without writing stdout" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(use_env()?), std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(audit_routes("high")), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        provide { CloningGit, TypingUser(.None) } {
+            let ran = use_here(["acme/skills@beta"])?
+            assert ran.status == 0
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("SKILLS_AUDIT_FLAGGED")
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("beta body")
+        }
+    }
+
+    provide { std.sys.MemFs, std.sys.Env.Fixed(use_env()?), std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(audit_routes("critical")), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        provide { CloningGit, TypingUser(.None) } {
+            let ran = use_here(["acme/skills@beta"])?
+            assert ran.status == 1
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("SKILLS_AUDIT_BLOCKED")
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+        }
+    }
+
+    provide { std.sys.MemFs, std.sys.Env.Fixed(use_env()?), std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(audit_routes("critical")), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        provide { CloningGit, TypingUser(.None) } {
+            let ran = use_here(["acme/skills@beta", "--bypass-audit"])?
+            assert ran.status == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("beta body")
+        }
+    }
+}
+
+test "a commit policy that the clone breaks stops use and removes the clone" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(use_env()?), std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(audit_routes("low")), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        provide { CloningGit } {
+            std.sys.Fs.make_dir_all("/home/u/.config/skills")?
+            std.sys.Fs.write("/home/u/.config/skills/config.yaml", std.bytes.of_str("git:\n  minimumAge: 60\n"))?
+            // This git says nothing about the commit, so its age is unknown.
+            let ran = use_here(["acme/skills@beta", "--agent", "claude-code"])?
+            assert ran.status == 1
+            assert ran.launched.len() == 0
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("SKILLS_COMMIT_METADATA_UNAVAILABLE")
+            assert temp_names()? == []
+        }
+    }
+}

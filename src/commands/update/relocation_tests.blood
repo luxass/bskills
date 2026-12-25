@@ -1,0 +1,33 @@
+/// Ports upstream's `src/commands/update/relocation.test.ts`.
+namespace bskills.commands
+
+test "matches normalized skill names" {
+    let result = resolve_skill_locations(
+        [LockedLocation { name: "SwiftUI Expert Skill", skill_path: .Some("old/location/SKILL.md") }],
+        [DiscoveredLocation { name: "swiftui_expert_skill", skill_path: "new/location/SKILL.md" }],
+    )
+    assert result.path_of("SwiftUI Expert Skill") == .Some("new/location/SKILL.md")
+}
+
+test "fails closed when multiple current paths have the same name" {
+    let result = resolve_skill_locations(
+        [LockedLocation { name: "swiftui-expert-skill", skill_path: .Some("old/swiftui-expert-skill/SKILL.md") }],
+        [
+            DiscoveredLocation { name: "swiftui-expert-skill", skill_path: "skills/swiftui-expert-skill/SKILL.md" },
+            DiscoveredLocation { name: "swiftui-expert-skill", skill_path: "plugins/swiftui-expert-skill/SKILL.md" },
+        ],
+    )
+    assert result.ambiguous == ["swiftui-expert-skill"]
+    assert result.deleted == []
+    assert result.resolved == []
+}
+
+test "a locked path in another letter case is the same skill, unless two paths fit" {
+    let locked: Vec<LockedLocation> = [LockedLocation { name: "a", skill_path: .Some("skills\\\\A\\skill.md") }]
+    let one: Vec<DiscoveredLocation> = [DiscoveredLocation { name: "other", skill_path: "skills/a/SKILL.md" }]
+    assert resolve_skill_locations(locked, one).path_of("a") == .Some("skills/a/SKILL.md")
+    let two: Vec<DiscoveredLocation> = [DiscoveredLocation { name: "a", skill_path: "skills/a/SKILL.md" }, DiscoveredLocation { name: "a", skill_path: "Skills/a/SKILL.md" }]
+    assert resolve_skill_locations(locked, two).ambiguous == ["a"]
+    assert resolve_tree_skill_path(["skills/a/SKILL.md"], "skills/A/skill.md") == .Some("skills/a/SKILL.md")
+    assert resolve_tree_skill_path(["skills/a/SKILL.md", "Skills/a/SKILL.md"], "skills/A/skill.md") == .None
+}

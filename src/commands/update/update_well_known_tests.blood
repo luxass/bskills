@@ -1,0 +1,226 @@
+/// `update` and `check` for skills from a well-known site.
+namespace bskills.commands
+
+priv const PACK_URL: str = "https://skills.example.com/p/testpack"
+priv const PACK_INDEX: str = "https://skills.example.com/p/testpack/.well-known/skills/index.json"
+priv const V2_SCHEMA: str = "https://schemas.agentskills.io/discovery/0.2.0/schema.json"
+
+/// A digest of 64 times the digit `c`.
+priv fn fake_digest(c: str) -> str { "sha256:${c.repeat(64)}" }
+
+/// An index of version 0.2.0 with the skills and digests `entries`.
+priv fn v2_index(entries: Vec<(str, str)>, padding: str = "") -> str {
+    let skills: Vec<str> = [v2_entry(name, "${PACK_URL}/.well-known/skills/${name}/SKILL.md", digest) for (name, digest) in entries]
+    v2_index_of(skills, padding)
+}
+
+priv fn v2_index_of(entries: Vec<str>, padding: str = "") -> str {
+    "{\"$$schema\":\"${V2_SCHEMA}\",\"padding\":\"${padding}\",\"skills\":[${std.text.join(entries, ",")}]}"
+}
+
+priv fn v2_entry(name: str, url: str, digest: str) -> str {
+    "{\"name\":\"${name}\",\"type\":\"skill-md\",\"description\":\"x\",\"url\":\"${url}\",\"digest\":\"${digest}\"}"
+}
+
+priv fn text_digest(text: str) -> str {
+    let hasher = std.crypto.Sha256.new()
+    hasher.update(std.bytes.of_str(text).view_of())
+    "sha256:${std.text.to_hex(hasher.finish().to_vec())}"
+}
+
+/// Compares `items` with the index of the test site.
+priv fn check_pack(items: Vec<(str, str)>, max_index_bytes: u64 = bskills.config.DEFAULT_MAX_INDEX_BYTES) -> WellKnownCheck
+    needs { CommandServices } fails { bskills.core.Diag } {
+    let palette = new_context([], "/project", "1.0.0")?.console.palette
+    let wanted: Vec<WellKnownUpdateItem> = [WellKnownUpdateItem { name: name.clone(), digest: digest.clone() } for (name, digest) in items]
+    let names: Vec<str> = [name.clone() for (name, _) in items]
+    check_well_known_for_updates(PACK_URL, wanted, names, [], bskills.sources.WellKnownOptions { max_index_bytes, is_update_check: true }, palette)
+}
+
+/// An index above the default limit.
+priv fn oversized_index() -> str { v2_index([("alpha-skill", fake_digest("a"))], "x".repeat(1024 * 1024)) }
+
+test "surfaces oversized index diagnostics on update checks and ignores SKILLS_MAX_INDEX_SIZE" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([("SKILLS_MAX_INDEX_SIZE", "8MiB")])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([(PACK_INDEX, oversized_index())])?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let failure = match check_pack([("alpha-skill", "sha256:whatever")])? { .Failed { error: .Some(text) } => text.clone(), _ => "" }
+        assert failure.contains("SKILLS_WELLKNOWN_INDEX_TOO_LARGE")
+        assert failure.contains("wellKnown.maxIndexSize")
+    }
+}
+
+test "honors configured runtime wellKnown.maxIndexSize on update checks" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([(PACK_INDEX, oversized_index())])?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        assert check_pack([("alpha-skill", fake_digest("a"))], 2 * 1024 * 1024)? == .Current { new_skills: [] }
+
+        // `check` takes the limit from the config.
+        have_global([("alpha-skill", pack_entry("alpha-skill", fake_digest("a")))])?
+        write_file("/project/skills.config.yaml", "wellKnown:\n  maxIndexSize: 2MiB\n")?
+        assert run_cli(["check", "-g"])?.status == 0
+    }
+}
+
+/// A global lock entry of `name` from the test site.
+priv fn pack_entry(name: str, digest: str, more: str = "") -> str {
+    "{\"source\":\"skills.example.com\",\"sourceType\":\"well-known\",${more}\"sourceBaseUrl\":\"${PACK_URL}\",\"sourceUrl\":\"${PACK_URL}/.well-known/skills/${name}/SKILL.md\",\"skillFolderHash\":\"\",\"wellKnownDigest\":\"${digest}\",\"installedAt\":\"\",\"updatedAt\":\"\"}"
+}
+
+test "sends the update-check header on index fetches" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([(PACK_INDEX, v2_index([("alpha-skill", fake_digest("a"))]))])?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        have_global([("alpha-skill", pack_entry("alpha-skill", fake_digest("a")))])?
+        assert run_cli(["check", "-g"])?.status == 0
+        let sent: Vec<Option<str>> = [request.headers.get("X-Skills-Update-Check").clone() for request in http.ClientStubCtrl.requests() if request.url == PACK_INDEX]
+        assert sent == [.Some("1")]
+    }
+}
+
+test "does not report a skill as changed when its files cannot be downloaded" {
+    let beta = "${skill_text("beta-skill")}v1\n"
+    let site = "${PACK_URL}/.well-known/skills"
+    let index = r#"{"skills":[{"name":"alpha-skill","description":"x","files":["SKILL.md","references/README.md"]},{"name":"beta-skill","description":"x","files":["SKILL.md"]}]}"#
+    // The site serves only SKILL.md, so the other file of alpha is missing.
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([(PACK_INDEX, index), ("${site}/alpha-skill/SKILL.md", skill_text("alpha-skill")), ("${site}/beta-skill/SKILL.md", beta)])?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let found = bskills.sources.fetch_well_known_index(PACK_URL, bskills.sources.WellKnownOptions { })? ?? fail std.NotFound {}
+        let skill = bskills.sources.fetch_well_known_entry(found.entries[1])? ?? fail std.NotFound {}
+        let digest = bskills.sources.compute_well_known_skill_digest(skill)
+        assert check_pack([("alpha-skill", fake_digest("0")), ("beta-skill", digest)])? == .Current { new_skills: [] }
+        assert check_pack([("alpha-skill", fake_digest("0"))])? == .Failed { error: .None }
+    }
+}
+
+test "does not recommend the same installed artifact from another collection entry point" {
+    let root = "https://skills.example.com"
+    let routes: Vec<(str, str)> = []
+    let entries: Vec<str> = []
+    for (name, path) in [("alpha", "/alpha/SKILL.md"), ("beta", "/beta/SKILL.md"), ("gamma", "/gamma/SKILL.md"), ("delta", "/delta/SKILL.md"), ("delta", "/other/delta/SKILL.md")] {
+        let text = "${skill_text(name)}${path}\n"
+        entries.push(v2_entry(name, "${root}${path}", text_digest(text)))
+        routes.push(("${root}${path}", text))
+    }
+    routes.push(("${root}/.well-known/agent-skills/index.json", v2_index_of([entry.clone() for entry in entries[0..4]])))
+    routes.push(("${root}/docs/.well-known/skills/index.json", v2_index_of([entries[1].clone()])))
+    routes.push(("${root}/other/.well-known/agent-skills/index.json", v2_index_of([entries[4].clone()])))
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(routes)?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/project")?
+        let installs: Vec<Vec<str>> = [
+            [root.clone(), "--skill", "alpha"], ["${root}/docs", "--skill", "beta", "--rename", "my-beta"], ["${root}/other", "--skill", "delta", "--rename", "other-delta"],
+        ]
+        for install in installs {
+            let args: Vec<str> = ["add"]
+            for arg in install { args.push(arg.clone()) }
+            for arg in ["-g", "-y", "-a", "universal"] { args.push(arg.clone()) }
+            assert run_cli(args)?.status == 0
+        }
+        let filters: Vec<Vec<str>> = [["alpha"], ["--source", "${root}/alpha/SKILL.md"]]
+        for filter in filters {
+            let args: Vec<str> = ["check", "-g"]
+            for arg in filter { args.push(arg.clone()) }
+            let out = run_cli(args)?.out
+            assert out.contains("2 new skill(s) available from this source:")
+            assert out.contains("gamma, delta")
+            assert !out.contains("beta")
+        }
+    }
+}
+
+test "reports only genuinely new names when checking one locked skill URL" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([(PACK_INDEX, v2_index([("alpha-skill", fake_digest("a")), ("beta-skill", fake_digest("b")), ("gamma-skill", fake_digest("a"))]))])?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        have_global([
+            ("alpha-skill", pack_entry("alpha-skill", fake_digest("0"))),
+            ("my-beta", pack_entry("beta-skill", fake_digest("0"), "\"skillName\":\"beta-skill\",").replace("\"sourceBaseUrl\":\"${PACK_URL}\"", "\"sourceBaseUrl\":\"${PACK_URL}/\"").replace("/.well-known/skills/", "/previous-artifacts/")),
+        ])?
+        let args: Vec<str> = ["check", "-g", "--source", "${PACK_URL}/.well-known/skills/alpha-skill/SKILL.md"]
+        let out = run_cli(args)?.out
+        assert out.contains("1 new skill(s) available from this source:")
+        assert out.contains("gamma-skill")
+        assert !out.contains("beta-skill")
+        args.push("--json")
+        let r = run_cli(args)?
+        assert r.status == 1
+        let rows = compact(r.out)?
+        assert rows.starts_with("[{\"name\":\"alpha-skill\"")
+        assert rows.contains("\"status\":\"outdated\"")
+        assert !rows.contains("},{")
+    }
+}
+
+test "counts a global well-known source that cannot be fetched as failed" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        have_global([("alpha-skill", pack_entry("alpha-skill", fake_digest("a")))])?
+        let r = run_cli(["update", "-g", "-y"])?
+        assert r.status == 1
+        assert r.out.contains("Failed to check skills from ${PACK_URL}")
+        assert r.out.contains("Failed to update 1 skill(s)")
+        assert !r.out.contains("All global skills are up to date")
+        // A source that cannot be read is no reason to remove its skills.
+        assert has_file("/home/u/.agents/skills/alpha-skill/SKILL.md")
+        assert bskills.lock.read_global_lock()?.skill_names() == ["alpha-skill"]
+    }
+}
+
+/// A project lock entry from the test site.
+priv fn project_pack_entry(digest: str) -> str {
+    "{\"source\":\"skills.example.com\",\"sourceType\":\"well-known\",\"sourceUrl\":\"${PACK_URL}\",\"computedHash\":\"h\",\"wellKnownDigest\":\"${digest}\"}"
+}
+
+test "reports deleted skills from a filtered well-known group" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([(PACK_INDEX, v2_index([("beta-skill", fake_digest("b"))]))])?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        have_project([("alpha-skill", project_pack_entry(fake_digest("a"))), ("beta-skill", project_pack_entry(fake_digest("b")))])?
+        let out = run_cli(["check", "-p", "--source", PACK_URL])?.out
+        assert out.contains("appear to have been deleted upstream")
+        assert out.contains("alpha-skill")
+        assert !out.contains("beta-skill has an update")
+        assert !out.contains("• beta-skill")
+    }
+}
+
+test "prints diagnostic details when a well-known index exceeds the size limit" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([(PACK_INDEX, oversized_index())])?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        have_global([("alpha-skill", pack_entry("alpha-skill", fake_digest("a")))])?
+        let r = run_cli(["check", "-g"])?
+        assert r.status == 1
+        for text in ["Failed to check skills from ${PACK_URL}", "SKILLS_WELLKNOWN_INDEX_TOO_LARGE", "wellKnown.maxIndexSize", "Failed to check 1 skill(s)"] { assert r.out.contains(text) }
+    }
+}
+
+/// The site of the skill `remote-eve` with `body`.
+priv fn eve_version(body: str) -> http.ClientStubConfig fails { http.InvalidHeader, std.Malformed } { web(versioned_site("remote-eve", body))? }
+
+priv fn eve_text(body: str) -> str { "${skill_text("remote-eve")}${body}\n" }
+
+/// Where Eve's subagent `name` has the skill.
+priv fn eve_copy(name: str) -> str { "/project/agent/subagents/${name}/skills/remote-eve/SKILL.md" }
+
+/// The subagents in the project lock, as JSON.
+priv fn eve_subagents() -> str needs { std.sys.Fs } fails { bskills.core.Diag, std.sys.IoError, std.NotFound } {
+    let entry = std.json.encode(bskills.lock.read_local_lock("/project")?.raw_entry("remote-eve") ?? fail std.NotFound {})
+    std.text.split(std.text.split(entry, "\"subagents\":")[1], "]")[0].clone()
+}
+
+test "keeps locked subagents across a restricted restore and the next update" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(eve_version("v1")?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/project/agent/subagents/research")?
+        assert run_cli(["add", "https://skills.example.com", "-a", "eve", "--subagent", "research", "--copy", "-y"])?.status == 0
+        assert has_file(eve_copy("research"))
+        std.sys.Fs.remove_tree("/project/agent/subagents/research/skills/remote-eve")?
+        write_file("/project/skills.config.yaml", "agents:\n  include: [codex]\n")?
+        for version in ["v2", "v3"] {
+            provide { http.Client.Stub(eve_version(version)?) } { assert run_cli(["update", "-p", "-y"])?.status == 0 }
+            assert std.sys.Fs.read_text("/project/.agents/skills/remote-eve/SKILL.md")? == eve_text(version)
+            assert !has_file(eve_copy("research"))
+            assert eve_subagents()? == "[\"research\""
+        }
+    }
+}
+
+test "refreshes only existing subagents alongside a shared install when Eve is excluded" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(eve_version("v1")?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/project/agent/subagents/research")?
+        assert run_cli(["add", "https://skills.example.com", "-a", "codex", "eve", "--subagent", "research", "writing", "-y"])?.status == 0
+        std.sys.Fs.remove_tree("/project/agent/subagents/writing/skills/remote-eve")?
+        write_file("/project/skills.config.yaml", "agents:\n  exclude: [eve]\n")?
+        provide { http.Client.Stub(eve_version("v2")?) } { assert run_cli(["update", "-p", "-y"])?.status == 0 }
+        assert std.sys.Fs.read_text(eve_copy("research"))? == eve_text("v2")
+        assert !has_file(eve_copy("writing"))
+        assert eve_subagents()? == "[\"research\",\"writing\""
+    }
+}

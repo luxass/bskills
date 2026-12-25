@@ -9,7 +9,7 @@ namespace bskills.commands
 /// one more does not change the dispatch.
 pub bundle CommandServices = {
     std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Tty,
-    http.Client, std.tasks.Tasks,
+    std.sys.Random, http.Client, std.tasks.Tasks,
 }
 
 /// The state of one run. Commands change `console` (`quiet`, `json`, `rail_warnings`) and pass
@@ -24,6 +24,8 @@ pub struct Context {
     pub policy: bskills.config.RuntimePolicy = bskills.config.RuntimePolicy { },
     /// The folders this run cloned.
     pub clones: bskills.sources.CloneRoots,
+    /// How many fetched sources still use a temporary folder that they share.
+    pub temp_dir_uses: Map<str, u64>,
     /// The AI agent that runs this process, or `.None` for a person.
     pub running_agent: Option<str> = .None,
     /// The version of this program.
@@ -43,6 +45,7 @@ pub fn new_context(args: Vec<str>, cwd: str, version: str) -> Context
         console: bskills.ui.new_console(args),
         host: bskills.agents.Host.from_env(cwd)?,
         clones: bskills.sources.CloneRoots.new(),
+        temp_dir_uses: Map.new(),
         telemetry: bskills.utils.Telemetry.new(version, bskills.utils.is_ci(), running_agent, .None),
         github: bskills.sources.GitHubApi.new(bskills.lock.github_token()),
         running_agent,

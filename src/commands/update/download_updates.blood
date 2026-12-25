@@ -1,0 +1,85 @@
+/// Updates skills that came from a direct download. Mirrors `processDownloadUpdates` of upstream's
+/// `src/commands/update/update.ts`.
+namespace bskills.commands
+
+/// Downloads each URL once and installs what changed. Answers how many skills were up to date.
+pub fn Context.process_download_updates(mut ctx: Context, mut run: UpdateRun, items: Vec<LockedSkill>, lock: bskills.lock.LockDocument) -> u64
+    needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    if items.len() == 0 { return 0 }
+    let groups: Vec<Vec<LockedSkill>> = []
+    for item in items {
+        if groups.find_index({ group => group[0].source.source_url == item.source.source_url }) is .Some(at) { groups[at].push(item.clone()) } else { groups.push([item.clone()]) }
+    }
+    let requests: Vec<SourceRequest> = []
+    for group in groups {
+        requests.push(SourceRequest {
+            parsed: bskills.core.ParsedSource { kind: .Download, url: group[0].source.source_url.clone() },
+            skills: [item.source_name() for item in group], full_depth: true, git: ctx.policy.git.clone(), max_index_bytes: ctx.policy.max_index_bytes,
+        })
+    }
+    let fetched = ctx.fetch_sources(requests)
+    let state = UpdateState { lock: lock.clone(), on_disk: ctx.installed_skill_names(run.global), planner: PlacementPlanner { global: run.global } }
+    let up_to_date: u64 = 0
+    for at in 0..groups.len() {
+        let url = groups[at][0].source.source_url.clone()
+        ctx.print_checking_source(url)
+        let source = fetched[at].clone()
+        let .Some(resolved) = source.resolved else {
+            let error = ctx.failure_text(source.error.clone() ?? bskills.core.diag("", "Could not fetch the source"))
+            let detail = run.source_failure_detail(url, error)
+            for item in groups[at] { run.record_failed(item.name, detail) }
+            ctx.say_failure("Failed to check skills from ${url}: ${error}")
+            continue
+        }
+        let done: Result<u64, bskills.core.Diag> = try { .Ok(ctx.update_from_download(mut run, mut state, groups[at], resolved)?) } catch {
+            bskills.core.Diag { code, why, fix } => .Err(bskills.core.Diag { code, why, fix }),
+            std.sys.IoError { kind, path } => .Err(io_diag(std.sys.IoError { kind, path })),
+        }
+        ctx.release_source(source)
+        match move done {
+            .Ok(count) => up_to_date += count,
+            .Err(error) => {
+                for later in at + 1..groups.len() { ctx.release_source(fetched[later]) }
+                fail error
+            },
+        }
+    }
+    up_to_date
+}
+
+/// Compares the locked skills of one download with `resolved` and installs what changed.
+pub fn Context.update_from_download(mut ctx: Context, mut run: UpdateRun, mut state: UpdateState, items: Vec<LockedSkill>, resolved: ResolvedSkills) -> u64
+    needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    let up_to_date: u64 = 0
+    for item in items {
+        let named: Vec<SourceSkill> = [skill.clone() for skill in resolved.skills if skill.skill.name == item.source_name()]
+        if named.len() == 0 {
+            run.record_failed(item.name, "No longer in this download")
+            ctx.say_failure("${bskills.skills.sanitize_metadata(item.name)} is no longer in this download")
+            continue
+        }
+        let chosen = named[0].clone()
+        for skill in named {
+            if resolved.source_path(skill) == .Some(item.source.skill_path.clone()) { chosen = skill.clone(); break }
+        }
+        let locked = item.named(chosen)
+        let hash = ctx.source_skill_hash(locked)?
+        let changed = hash != item.hash
+        if !changed && state.on_disk.contains(item.name) { up_to_date += 1; continue }
+        if run.check_only {
+            ctx.report_outdated(mut run, SkillReport {
+                name: item.name.clone(), status: if changed { .Outdated } else { .Missing }, latest_hash: if changed { .Some(hash) } else { .None },
+            })
+            continue
+        }
+        ctx.say_text("Updating ${bskills.skills.sanitize_metadata(item.name)}…")
+        let placement = ctx.plan_placement(mut state.planner, .Some(item.name.clone()), item.subagents, item.copied)?
+        let outcome = target_outcome(ctx.install_to_targets([locked], placement)?)
+        if outcome.ok {
+            let skill_path = resolved.source_path(chosen) ?? item.source.skill_path.clone()
+            ctx.update_lock_entry(state.lock, item.name, run.global, LockChange { skill_path, hash: .Some(hash) })?
+        }
+        ctx.report_install(mut run, item.name, outcome)
+    }
+    up_to_date
+}

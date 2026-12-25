@@ -1,0 +1,139 @@
+namespace bskills.commands
+
+priv struct PruneFixture { ctx: Context, repo: str, project: str, home: str }
+
+/// Installs `alpha` for Claude Code and Codex from a repository that then deletes it.
+priv fn make_prune_fixture(root: str, path: str) -> PruneFixture
+    needs { std.sys.Env.TestControl, CommandServices } fails { bskills.core.Diag, std.NotFound, std.sys.IoError } {
+    use_temp_home(root, path)?
+    make_repo(root, "acme/pack.git", [("skills/alpha/SKILL.md", skill_text("alpha")), ("skills/alpha/run.sh", "echo hi\n"), ("skills/beta/SKILL.md", skill_text("beta"))])?
+    let project = "$root/project"
+    let ctx = new_context([], project, "1.0.0")?
+    let fetched = ctx.fetch_source(git_request("acme/pack.git", ["alpha"]))
+    let done = ctx.install_from_source(fetched, fetched.select_skills(["alpha"])?, SourceInstallOptions { agents: ["claude-code", "codex"], via: Map.new() })
+    ctx.release_source(fetched)
+    if done.installed != ["alpha"] { fail std.NotFound {} }
+    let repo = "$root/repos/acme/pack.git"
+    test_git(repo, ["rm", "-rq", "skills/alpha"])?
+    test_git(repo, ["commit", "-qm", "remove alpha"])?
+    PruneFixture { ctx, repo, project, home: root.clone() }
+}
+
+priv fn PruneFixture.reason(fixture: PruneFixture) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { bskills.core.Diag, std.sys.IoError } {
+    let lock = bskills.lock.read_local_lock(fixture.project)?
+    fixture.ctx.prune_skip_reason("alpha", false, lock, .Some(fixture.repo.clone())) ?? "prune"
+}
+
+priv fn test_chmod(mode: str, path: str) needs { std.sys.Process } fails { std.NotFound, std.sys.IoError } {
+    let cmd = std.sys.command("/bin/chmod")
+    cmd.args = [mode.clone(), path.clone()]
+    if std.sys.Process.run_status(cmd)?.status != (std.sys.Exit.Code { code: 0 }) { fail std.NotFound {} }
+}
+
+test "allows a removal only while every install path still holds the locked files" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-prune-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let fixture = make_prune_fixture(td.path().clone(), path)?
+        let installed = "${fixture.project}/.agents/skills/alpha"
+        assert fixture.reason()? == "prune"
+
+        // Line endings do not change the lock hash, but they are a change of the user.
+        write_file("$installed/run.sh", "echo hi\r\n")?
+        assert fixture.reason()?.contains("local changes")
+        write_file("$installed/run.sh", "echo hi\n")?
+        assert fixture.reason()? == "prune"
+
+        write_file("$installed/notes.txt", "mine")?
+        assert fixture.reason()?.contains("local changes")
+        std.sys.Fs.remove("$installed/notes.txt")?
+
+        test_chmod("u+x", "$installed/run.sh")?
+        assert fixture.reason()?.contains("local changes")
+        test_chmod("u-x", "$installed/run.sh")?
+        assert fixture.reason()? == "prune"
+
+        // A file that became a link to the same bytes is not the installed file.
+        std.sys.Fs.rename("$installed/run.sh", "${fixture.home}/run.sh")?
+        std.sys.Fs.symlink("${fixture.home}/run.sh", "$installed/run.sh")?
+        assert fixture.reason()?.contains("local changes")
+        std.sys.Fs.rename("${fixture.home}/run.sh", "$installed/run.sh")?
+        assert fixture.reason()? == "prune"
+
+        assert std.sys.Fs.list("${fixture.home}/tmp")?.len() == 0
+    }
+}
+
+test "keeps a skill whose install paths lead somewhere else" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-prune-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let fixture = make_prune_fixture(td.path().clone(), path)?
+        let link = "${fixture.project}/.claude/skills/alpha"
+
+        std.sys.Fs.make_dir_all("${fixture.home}/outside/alpha")?
+        std.sys.Fs.remove(link)?
+        std.sys.Fs.symlink("${fixture.home}/outside/alpha", link)?
+        assert fixture.reason()?.contains("does not point to the canonical skill")
+        std.sys.Fs.remove(link)?
+        std.sys.Fs.symlink("nowhere", link)?
+        assert fixture.reason()?.contains("does not point to the canonical skill")
+        std.sys.Fs.remove(link)?
+        assert fixture.reason()? == "prune"
+
+        std.sys.Fs.make_dir_all("${fixture.project}/.trae")?
+        std.sys.Fs.symlink("${fixture.home}/outside", "${fixture.project}/.trae/skills")?
+        assert fixture.reason()?.contains("outside the project")
+        std.sys.Fs.remove("${fixture.project}/.trae/skills")?
+
+        std.sys.Fs.make_dir_all("${fixture.home}/.claude/skills")?
+        std.sys.Fs.symlink("${fixture.project}/.agents/skills/alpha", "${fixture.home}/.claude/skills/alpha")?
+        assert fixture.reason()?.contains("shared with global skills")
+        std.sys.Fs.remove("${fixture.home}/.claude/skills/alpha")?
+
+        std.sys.Fs.rename("${fixture.project}/.agents/skills/alpha", "${fixture.home}/moved")?
+        std.sys.Fs.symlink("${fixture.home}/moved", "${fixture.project}/.agents/skills/alpha")?
+        assert fixture.reason()? != "prune"
+    }
+}
+
+test "keeps a skill whose deletion or original commit cannot be verified" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-prune-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let fixture = make_prune_fixture(td.path().clone(), path)?
+        let lock = bskills.lock.read_local_lock(fixture.project)?
+        assert fixture.ctx.prune_skip_reason("alpha", true, lock, .Some(fixture.repo.clone())) is .Some(_)
+        assert fixture.ctx.prune_skip_reason("alpha", false, lock, .None) is .Some(_)
+        assert fixture.ctx.prune_skip_reason("gone", false, lock, .Some(fixture.repo.clone())) is .Some(_)
+        // Not a Git checkout, so git cannot confirm that the path is gone.
+        assert (fixture.ctx.prune_skip_reason("alpha", false, lock, .Some("${fixture.home}/tmp")) ?? "").contains("cannot be verified as deleted")
+
+        // The file is missing on disk, but the commit still has it, as in an incomplete checkout.
+        assert !is_upstream_path_missing(fixture.repo, "skills/beta/SKILL.md")
+        std.sys.Fs.remove("${fixture.repo}/skills/beta/SKILL.md")?
+        assert !is_upstream_path_missing(fixture.repo, "skills/beta/SKILL.md")
+        assert is_upstream_path_missing(fixture.repo, "skills/alpha/SKILL.md")
+        assert !is_upstream_path_missing(fixture.repo, "../alpha/SKILL.md")
+        assert !is_upstream_path_missing(fixture.repo, "/skills/alpha/SKILL.md")
+        std.sys.Fs.symlink("nowhere", "${fixture.repo}/skills/alpha")?
+        assert !is_upstream_path_missing(fixture.repo, "skills/alpha/SKILL.md")
+        std.sys.Fs.remove("${fixture.repo}/skills/alpha")?
+
+        let lock_path = "${fixture.project}/skills-lock.json"
+        let text = std.sys.Fs.read_text(lock_path)?
+        let .Some(entry) = lock.local_entry("alpha") else { assert false; return }
+        write_file(lock_path, text.replace(entry.computed_hash, std.text.repeat("0", 64)))?
+        assert fixture.reason()?.contains("original installed contents cannot be verified")
+        write_file(lock_path, text.replace(entry.commit ?? "", std.text.repeat("a", 40)))?
+        assert fixture.reason()?.contains("original installed commit cannot be retrieved")
+        // The lock changed after the caller read it.
+        assert (fixture.ctx.prune_skip_reason("alpha", false, lock, .Some(fixture.repo.clone())) ?? "").contains("changed during update")
+        write_file(lock_path, text)?
+        assert fixture.reason()? == "prune"
+    }
+}

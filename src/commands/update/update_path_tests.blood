@@ -1,0 +1,308 @@
+/// `update` of project skills at the paths in the lock, and with `--prune`.
+namespace bskills.commands
+
+/// The repository of the tests: `alpha`, and a skill that cannot be read.
+priv fn publish_alpha(root: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.NotFound, std.sys.IoError } {
+    publish(root, [team_skill("alpha", "# alpha"), ("broken/SKILL.md", "---\nname: broken\ndescription: Broken: this YAML is invalid\n---\n# broken\n")])?
+    std.sys.Fs.make_dir_all("$root/project/.claude")?
+}
+
+/// Publishes `alpha` and installs it for Claude Code.
+priv fn install_alpha(root: str) needs { CommandServices, std.sys.Stdio.CaptureControl } fails { std.Malformed, std.NotFound, std.sys.IoError } {
+    publish_alpha(root)?
+    add_team(root, ["--skill", "alpha", "-a", "claude-code"])?
+}
+
+priv fn claude_file(root: str, name: str) -> str { "$root/project/.claude/skills/${name}/SKILL.md" }
+
+priv fn prune(root: str) -> CliRun needs { CommandServices, std.sys.Stdio.CaptureControl } fails { std.Malformed } { cli(root, ["update", "-p", "-y", "--prune"])? }
+
+/// Whether the skill `name` is still in the lock and installed.
+priv fn is_kept(root: str, name: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, bskills.core.Diag } {
+    locked_names("$root/project")?.contains(name) && std.sys.Fs.exists(claude_file(root, name))?
+}
+
+test "keeps a skill with changed file mode bits" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        install_alpha(root)?
+        test_chmod("1644", claude_file(root, "alpha"))?
+        unpublish(root, "skills")?
+        assert prune(root)?.err.contains("local changes")
+        assert is_kept(root, "alpha")?
+    }
+}
+
+test "keeps a tracked skill when the current Git submodule cannot be checked out" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        allow_submodules(root)
+        publish_alpha(root)?
+        make_repo(root, "team/pack.git", [("SKILL.md", skill_text("team-skill"))])?
+        test_git(team_repo(root), ["submodule", "add", "-q", "https://git.example.com/team/pack.git", "skills/team"])?
+        test_git(team_repo(root), ["commit", "-qm", "pack"])?
+        add_team(root, ["--skill", "team-skill", "-a", "claude-code"])?
+        assert locked_text(root, "team-skill", "skillPath")? == "skills/team/SKILL.md"
+        test_git(team_repo(root), ["config", "-f", ".gitmodules", "submodule.skills/team.url", "https://git.example.com/team/unavailable.git"])?
+        test_git(team_repo(root), ["commit", "-qam", "change the pack"])?
+        assert prune(root)?.err.contains("current source path cannot be verified as deleted")
+        assert is_kept(root, "team-skill")?
+    }
+}
+
+test "keeps an install path whose parent resolves outside the project" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        install_alpha(root)?
+        write_file("$root/outside/alpha/SKILL.md", std.sys.Fs.read_text(claude_file(root, "alpha"))?)?
+        std.sys.Fs.make_dir_all("$root/project/.trae")?
+        std.sys.Fs.symlink("$root/outside", "$root/project/.trae/skills")?
+        unpublish(root, "skills")?
+        assert prune(root)?.err.contains("outside the project")
+        assert std.sys.Fs.exists("$root/outside/alpha/SKILL.md")?
+        assert is_kept(root, "alpha")?
+    }
+}
+
+test "keeps a project install linked from a global agent directory" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        std.sys.Fs.make_dir_all("$root/.claude/skills")?
+        install_alpha(root)?
+        std.sys.Fs.symlink("$root/project/.claude/skills/alpha", "$root/.claude/skills/alpha")?
+        unpublish(root, "skills")?
+        assert prune(root)?.err.contains("shared with global skills")
+        assert is_kept(root, "alpha")?
+    }
+}
+
+test "does not delete anything for check --prune" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        install_alpha(root)?
+        unpublish(root, "skills")?
+        let r = cli(root, ["check", "-p", "-y", "--prune"])?
+        assert r.status == 0
+        assert r.out.contains("appear to have been deleted upstream")
+        assert is_kept(root, "alpha")?
+    }
+}
+
+test "does not mistake an invalid upstream SKILL.md for deletion" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        install_alpha(root)?
+        publish(root, [("skills/alpha/SKILL.md", "---\ninvalid: [\n---\n")])?
+        assert prune(root)?.err.contains("cannot prune")
+        assert is_kept(root, "alpha")?
+    }
+}
+
+test "a source that cannot be fetched is not a deletion" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        install_alpha(root)?
+        std.sys.Fs.rename(team_repo(root), "$root/moved")?
+        let r = prune(root)?
+        assert r.status == 1
+        assert !r.out.contains("deleted upstream")
+        assert is_kept(root, "alpha")?
+    }
+}
+
+test "does not follow a locked %s symlink outside the clone" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        install_alpha(root)?
+        write_file("$root/private/SKILL.md", "---\nname: private\ndescription: p\n---\n# private\n")?
+        write_file("$root/private/secret.txt", "secret")?
+        std.sys.Fs.remove_tree("${team_repo(root)}/skills/alpha")?
+        std.sys.Fs.symlink("$root/private", "${team_repo(root)}/skills/alpha")?
+        test_git(team_repo(root), ["add", "-A"])?
+        test_git(team_repo(root), ["commit", "-qm", "redirect alpha"])?
+        let _ = cli(root, ["update", "-p", "-y"])?
+        // No file of the project has the private text.
+        assert git_text("$root/project", ["grep", "--no-index", "-lE", "secret|# private", "--", "."])? == ""
+        assert std.sys.Fs.read_text(claude_file(root, "alpha"))?.contains("# alpha")
+    }
+}
+
+test "checks and updates an explicitly installed internal skill at its locked path" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let v1 = "---\nname: alpha\ndescription: alpha\nmetadata: {internal: true}\n---\nv1\n"
+        publish(root, [("skills/alpha/SKILL.md", v1.clone())])?
+        add_team(root, ["-s", "alpha", "-a", "universal"])?
+        assert installed_text(root, "alpha/SKILL.md")? == v1
+        let lock = "$root/project/skills-lock.json"
+        let before = std.sys.Fs.read_text(lock)?
+        assert locked_text(root, "alpha", "skillPath")? == "skills/alpha/SKILL.md"
+
+        let v2 = v1.replace("v1", "v2")
+        publish(root, [("skills/alpha/SKILL.md", v2.clone())])?
+        let check = cli(root, ["check", "-p"])?
+        assert check.status == 1
+        assert check.out.contains("alpha has an update")
+        assert installed_text(root, "alpha/SKILL.md")? == v1
+        assert std.sys.Fs.read_text(lock)? == before
+
+        assert cli(root, ["update", "-p", "-y"])?.status == 0
+        assert installed_text(root, "alpha/SKILL.md")? == v2
+        assert locked_text(root, "alpha", "skillPath")? == "skills/alpha/SKILL.md"
+        let again = cli(root, ["check", "-p"])?
+        assert again.status == 0
+        assert again.out.contains("All project skills are up to date")
+    }
+}
+
+test "updates a generic Git skill from its locked path despite a same-name mirror" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        publish_alpha(root)?
+        publish(root, [(".claude/skills/alpha/SKILL.md", "${skill_text("alpha")}# alpha mirror\n")])?
+        add_team(root, ["--skill", "alpha", "-a", "claude-code"])?
+        assert locked_text(root, "alpha", "skillPath")? == "skills/alpha/SKILL.md"
+        publish(root, [team_skill("alpha", "# alpha updated")])?
+        let r = cli(root, ["update", "-p", "-y"])?
+        assert r.status == 0
+        for text in ["Multiple current paths match", "YAML parse error"] { assert !"${r.out}${r.err}".contains(text) }
+        assert r.out.contains("Updated alpha")
+        assert std.sys.Fs.read_text(claude_file(root, "alpha"))?.contains("# alpha updated")
+    }
+}
+
+/// Checks `alpha` as a script does. The rest of its entry has to be `expected`, and nothing changes.
+priv fn check_json(root: str, status: u8, expected: str) -> str needs { CommandServices, std.sys.Stdio.CaptureControl } fails { bskills.core.Diag, std.Malformed, std.NotFound, std.json.Bad, std.sys.IoError } {
+    let lock = std.sys.Fs.read_text("$root/project/skills-lock.json")?
+    let text = std.sys.Fs.read_text(claude_file(root, "alpha"))?
+    let r = cli(root, ["check", "-p", "alpha", "--source", TEAM_SOURCE, "--json"])?
+    assert r.status == status
+    let row = compact(r.out)?
+    assert row.starts_with("[{\"name\":\"alpha\",\"scope\":\"project\",\"source\":\"${locked_text(root, "alpha", "source")?}\",\"status\":\"${expected}\",\"hash\":\"${locked_text(root, "alpha", "computedHash")?}\"")
+    assert row.ends_with("}]")
+    assert std.sys.Fs.read_text("$root/project/skills-lock.json")? == lock
+    assert std.sys.Fs.read_text(claude_file(root, "alpha"))? == text
+    row
+}
+
+test "reports one JSON entry per checked skill without changing the lock or installed skill" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        install_alpha(root)?
+        std.sys.Env.Test.set("FORCE_COLOR", "1")
+        let file = claude_file(root, "alpha")
+        let original = std.sys.Fs.read_text(file)?
+        assert !check_json(root, 0, "up_to_date")?.contains("modified")
+        write_file(file, "${original}edited\n")?
+        assert check_json(root, 1, "modified")?.contains("\"modified\":true")
+        publish(root, [("skills/alpha/SKILL.md", "${original}upstream\n")])?
+        let both = check_json(root, 1, "outdated")?
+        assert both.contains("\"modified\":true")
+        let latest = std.text.split(both, "\"latestHash\":\"")[1][0..64].clone()
+        assert latest != locked_text(root, "alpha", "computedHash")?
+        write_file(file, original)?
+        let one = check_json(root, 1, "outdated")?
+        assert one.contains("\"latestHash\":\"${latest}\"")
+        assert !one.contains("modified")
+    }
+}
+
+test "check reports local changes and update reinstalls a skill whose folder was deleted" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        install_alpha(root)?
+        let file = claude_file(root, "alpha")
+        write_file(file, "${std.sys.Fs.read_text(file)?}edited\n")?
+        let edited = cli(root, ["check"])?
+        assert edited.status == 1
+        assert edited.out.contains("alpha has local changes")
+        assert !edited.out.contains("alpha has an update")
+        assert std.sys.Fs.read_text(file)?.contains("edited")
+
+        std.sys.Fs.remove_tree("$root/project/.claude/skills/alpha")?
+        let before = std.sys.Fs.read_text("$root/project/skills-lock.json")?
+        let missing = cli(root, ["check", "-p", "--json"])?
+        assert missing.status == 1
+        assert compact(missing.out)? == "[{\"name\":\"alpha\",\"scope\":\"project\",\"source\":\"${TEAM_SOURCE}\",\"status\":\"missing\",\"hash\":\"${locked_text(root, "alpha", "computedHash")?}\"}]"
+        assert !std.sys.Fs.exists("$root/project/.claude/skills/alpha")?
+        assert std.sys.Fs.read_text("$root/project/skills-lock.json")? == before
+
+        let updated = cli(root, ["update", "-p", "-y"])?
+        assert updated.status == 0
+        assert updated.out.contains("Updated alpha")
+        assert std.sys.Fs.exists(file)?
+    }
+}
+
+test "keeps the old copy and lock entry when an update cannot be written" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        install_alpha(root)?
+        let lock = std.sys.Fs.read_text("$root/project/skills-lock.json")?
+        let old = std.sys.Fs.read_text(claude_file(root, "alpha"))?
+        publish(root, [team_skill("alpha", "# alpha updated")])?
+        let agent_dir = "$root/project/.claude/skills"
+        for dir in ["${agent_dir}/alpha", agent_dir.clone()] { test_chmod("555", dir)? }
+        let r = cli(root, ["update", "-p", "-y"])?
+        for dir in [agent_dir.clone(), "${agent_dir}/alpha"] { test_chmod("755", dir)? }
+        assert r.status == 1
+        assert !r.out.contains("Updated alpha")
+        assert std.sys.Fs.read_text(claude_file(root, "alpha"))? == old
+        assert std.sys.Fs.read_text("$root/project/skills-lock.json")? == lock
+
+        assert cli(root, ["update", "-p", "-y"])?.status == 0
+        assert std.sys.Fs.read_text(claude_file(root, "alpha"))?.contains("# alpha updated")
+    }
+}

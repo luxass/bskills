@@ -6,28 +6,28 @@ priv fn run_here(args: Vec<str>) -> u8 needs { bskills.commands.CommandServices 
 priv fn person_env() -> std.sys.EnvMap fails { std.Malformed } { std.sys.EnvMap.from([("HOME", "/home/u")])? }
 
 test "prints the version" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(person_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(person_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
         assert run_here(["--version"]) == 0
         assert std.sys.Stdio.Capture.stdout_text()? == "$VERSION\n"
     }
 }
 
 test "refuses an unknown command" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(person_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(person_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
         assert run_here(["nope"]) == 1
         assert std.sys.Stdio.Capture.stdout_text()?.starts_with("[SKILLS_UNKNOWN_COMMAND] Unknown command: nope\n")
     }
 }
 
 test "experimental_install --help routes to top-level help" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(person_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(person_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
         assert run_here(["experimental_install", "--help"]) == 0
         assert std.sys.Stdio.Capture.stdout_text()?.contains("Usage: skills <command> [options]")
     }
 }
 
 test "remove and config have their own help" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(person_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(person_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
         assert run_here(["rm", "-h"]) == 0
         assert run_here(["config", "set", "--help"]) == 0
         let out = std.sys.Stdio.Capture.stdout_text()?
@@ -37,12 +37,12 @@ test "remove and config have their own help" {
 }
 
 test "shows the banner to a person but not to an agent" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(person_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(person_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
         assert run_here([]) == 0
         assert std.sys.Stdio.Capture.stdout_text()?.contains("The open agent skills ecosystem")
     }
     let vars = std.sys.EnvMap.from([("HOME", "/home/u"), ("CLAUDECODE", "1")])?
-    provide { std.sys.MemFs, std.sys.Env.Fixed(vars), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(vars), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
         assert run_here([]) == 0
         assert std.sys.Stdio.Capture.stdout_text()? == ""
     }
@@ -63,14 +63,21 @@ test "sends telemetry also when the command fails" {
 }
 
 test "config rejects unknown options with exit code 1" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(person_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(person_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
         assert run_here(["config", "--not-a-real-flag"]) == 1
         assert std.sys.Stdio.Capture.stderr_text()?.contains("Unknown option: --not-a-real-flag")
     }
 }
 
+test "find rejects unknown options with exit code 1" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(person_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        assert run_here(["find", "react", "--not-a-real-flag"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("Unknown option: --not-a-real-flag")
+    }
+}
+
 /// Whether the program's output has colours when it goes to a pipe.
-priv fn is_colored(args: Vec<str>, vars: Vec<(str, str)>) -> bool needs { std.tasks.Tasks } fails { std.Malformed } {
+priv fn is_colored(args: Vec<str>, vars: Vec<(str, str)>) -> bool needs { std.sys.Random, std.tasks.Tasks } fails { std.Malformed } {
     let pairs: Vec<(str, str)> = [("HOME", "/home/u")]
     for (name, value) in vars { pairs.push((name.clone(), value.clone())) }
     let env = std.sys.EnvMap.from(pairs)?
@@ -83,7 +90,7 @@ priv fn is_colored(args: Vec<str>, vars: Vec<(str, str)>) -> bool needs { std.ta
 }
 
 test "emits no ANSI codes when piped, unless the user or CI asks for them" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Random.Fixed, std.tasks.PoolTasks } {
         assert !is_colored(["list"], [])?
         assert !is_colored(["--help"], [])?
         assert is_colored(["list"], [("FORCE_COLOR", "1")])?

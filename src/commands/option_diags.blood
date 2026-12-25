@@ -17,3 +17,12 @@ pub fn option_takes_no_value(option: str) -> bskills.core.Diag {
 pub fn duplicate_option(option: str) -> bskills.core.Diag {
     bskills.core.diag("SKILLS_DUPLICATE_OPTION", "Only one ${option} value can be provided")
 }
+
+/// `expected` is what the value may be, such as `valid JSON`.
+pub fn invalid_option_value(option: str, expected: str) -> bskills.core.Diag {
+    bskills.core.diag("SKILLS_INVALID_OPTION_VALUE", "${option} must be ${expected}")
+}
+
+pub fn missing_argument(name: str) -> bskills.core.Diag {
+    bskills.core.diag("SKILLS_MISSING_ARGUMENT", "Missing required argument: ${name}")
+}

@@ -1,0 +1,296 @@
+/// Installs the skills of a fetched source and records them in the lock files. `sync`, `update` and
+/// `install` use it too. Mirrors upstream's `src/commands/add/pipeline.ts`; the fetching is in
+/// `pipeline_fetch.blood`, and what a source holds in `pipeline_source.blood`.
+///
+/// Upstream passes a `select` function into the pipeline. Here the caller fetches, selects with
+/// [[FetchedSource.select_skills]] and its own rules, and passes the result to
+/// [[Context.install_from_source]] or [[Context.install_to_targets]].
+namespace bskills.commands
+
+/// Where and how to install.
+@derive(Eq)
+pub struct InstallPlacement {
+    pub global: bool = false,
+    pub targets: Vec<InstallTarget>,
+    pub mode: bskills.agents.InstallMode = .Symlink,
+    /// Create the missing project folder of every agent, not only of those in `create_roots_of`.
+    pub create_all_roots: bool = false,
+    pub create_roots_of: Vec<str> = [],
+    /// Skill names with the [[InstallTarget.key]] not to install them to.
+    pub skip: Vec<(str, str)> = [],
+}
+
+/// What installing one skill to one target gave.
+pub struct TargetInstallResult {
+    /// The skill's name.
+    pub skill: str,
+    pub target: InstallTarget,
+    pub plugin_name: Option<str> = .None,
+    pub result: bskills.agents.InstallResult,
+}
+
+/// The agent's name for the user.
+pub fn TargetInstallResult.agent_name(r: TargetInstallResult) -> str { r.target.display_name() }
+
+/// The target's folder is the source itself, so nothing was written.
+priv fn is_source_itself(result: bskills.agents.InstallResult) -> bool { result.skipped && !result.missing_agent_project_directory }
+
+/// A skill that was installed, with its `computedHash`.
+@derive(Eq)
+pub struct InstalledSource {
+    pub source: SourceSkill,
+    pub hash: str,
+    /// Eve's subagents for the lock, with `""` for the root agent. Empty when only the root has it.
+    pub subagents: Vec<str> = [],
+}
+
+/// The names in the lock file of the scope.
+pub fn Context.locked_skill_names(ctx: Context, global: bool) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Env } fails { bskills.core.Diag, std.sys.IoError } {
+    if global { bskills.lock.read_global_lock()?.skill_names() } else { bskills.lock.read_local_lock(ctx.host.cwd)?.skill_names() }
+}
+
+priv fn skill_files_of(files: Vec<bskills.sources.ArchiveFile>) -> Vec<bskills.agents.SkillFile> {
+    [bskills.agents.SkillFile { path: file.path.clone(), contents: file.contents.clone(), executable: file.executable } for file in files]
+}
+
+priv fn Context.install_one(ctx: Context, source: SourceSkill, spec: bskills.agents.AgentSpec, options: bskills.agents.InstallOptions) -> bskills.agents.InstallResult
+    needs { std.sys.Env, std.sys.Fs } {
+    match source.content {
+        .WellKnown { fetched } => bskills.agents.install_well_known_skill_for_agent(fetched.install_name, skill_files_of(fetched.files), spec, ctx.host, options),
+        .Blob { files, .. } => bskills.agents.install_blob_skill_for_agent(source.skill.name, files, spec, ctx.host, options),
+        .Folder => bskills.agents.install_skill_for_agent(source.skill, spec, ctx.host, options),
+    }
+}
+
+/// Installs each skill to each target, and prints the warnings. The results are in the order of
+/// `skills` and, per skill, of the targets.
+pub fn Context.install_to_targets(ctx: Context, skills: Vec<SourceSkill>, placement: InstallPlacement) -> Vec<TargetInstallResult>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let results: Vec<TargetInstallResult> = []
+    for source in skills {
+        for result in ctx.install_skill_to_targets(source, placement)? { results.push(result.clone()) }
+    }
+    results
+}
+
+priv fn Context.install_skill_to_targets(ctx: Context, source: SourceSkill, placement: InstallPlacement) -> Vec<TargetInstallResult>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let name = source.skill.name.clone()
+    let targets: Vec<InstallTarget> = [target.clone() for target in placement.targets if !placement.skip.contains((name.clone(), target.key()))]
+    let results: Vec<TargetInstallResult> = []
+    if targets.len() == 0 { return results }
+
+    let options_of: Vec<bskills.agents.InstallOptions> = []
+    let every_target_skips = placement.mode == .Copy
+    for target in targets {
+        let options = bskills.agents.InstallOptions {
+            global: placement.global, mode: placement.mode, subagent: target.subagent.clone(), clones: ctx.clones.clone(),
+            create_missing_agent_root: placement.create_all_roots || placement.create_roots_of.contains(target.agent),
+        }
+        let .Some(spec) = bskills.agents.get_agent(target.agent) else { continue }
+        if !bskills.agents.should_skip_project_agent_dir(spec, ctx.host.cwd, options) { every_target_skips = false }
+        options_of.push(options)
+    }
+
+    // The shared copies that are already written, each named by who owns it.
+    let prepared: Vec<str> = []
+    let renamed_paths: Vec<str> = []
+    for i in 0..targets.len() {
+        let target = targets[i].clone()
+        let .Some(spec) = bskills.agents.get_agent(target.agent) else { continue }
+        let copy_owner = if spec.owns_canonical_dir { target.key() } else { "" }
+        // Copies for no agent at all would install nothing, so then the folders are made.
+        let result = ctx.install_one(source, spec, bskills.agents.InstallOptions {
+            create_missing_agent_root: options_of[i].create_missing_agent_root || every_target_skips,
+            canonical_already_prepared: placement.mode != .Copy && prepared.contains(copy_owner),
+            ..options_of[i].clone()
+        })
+        for warning in result.warnings { ctx.console.warn(warning) }
+        if result.success && !is_source_itself(result) {
+            if result.canonical_path is .Some(path) {
+                if !prepared.contains(copy_owner) { prepared.push(copy_owner) }
+                if !renamed_paths.contains(path) { renamed_paths.push(path.clone()) }
+            }
+            if result.path != "" && !renamed_paths.contains(result.path) { renamed_paths.push(result.path.clone()) }
+        }
+        results.push(TargetInstallResult {
+            skill: bskills.skills.skill_display_name(source.skill), target, plugin_name: try source.skill.plugin_names.get(0), result,
+        })
+    }
+    if source.skill.renamed_from is .Some(_) {
+        for path in renamed_paths { rename_installed(path, name)? }
+    }
+    results
+}
+
+priv fn rename_installed(path: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    bskills.agents.set_installed_skill_name(path, name) catch {
+        std.Malformed { .. } => fail std.sys.IoError { kind: .Invalid, path: path.clone() },
+        _ => ?,
+    }
+}
+
+/// The subagents that got the skill, for the lock. Empty when only the root agent did.
+pub fn locked_subagents(results: Vec<TargetInstallResult>, skill_name: str) -> Vec<str> {
+    let subagents: Vec<str> = []
+    for r in results {
+        if !r.result.success || r.skill != skill_name || !agent_has(r.target.agent, { spec => spec.has_subagents }) { continue }
+        let name = r.target.subagent.clone() ?? ""
+        if !subagents.contains(name) { subagents.push(name) }
+    }
+    if subagents.any({ name => name != "" }) { subagents } else { [] }
+}
+
+/// The skills that were installed somewhere, with their hashes.
+pub fn Context.collect_installed(ctx: Context, skills: Vec<SourceSkill>, results: Vec<TargetInstallResult>) -> Vec<InstalledSource>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let installed: Vec<InstalledSource> = []
+    for source in skills {
+        let name = bskills.skills.skill_display_name(source.skill)
+        let at = results.find_index({ r => r.result.success && r.skill == name && (!r.result.skipped || r.result.canonical_path is .Some(_)) })
+        if at is .None { at = results.find_index({ r => r.result.success && r.skill == name }) }
+        let .Some(place) = at else { continue }
+        let result = results[place].result.clone()
+        let hash = if source.content is .WellKnown { .. } {
+            bskills.skills.compute_skill_folder_hash(result.canonical_path.clone() ?? result.path.clone(), ctx.clones)?
+        } else { ctx.source_skill_hash(source)? }
+        installed.push(InstalledSource { source: source.clone(), hash, subagents: locked_subagents(results, name) })
+    }
+    installed
+}
+
+/// The placement for the project. `subagents` is as in the lock: `""` is the root agent.
+pub fn project_placement(agents: Vec<str>, mode: bskills.agents.InstallMode, subagents: Vec<str>) -> InstallPlacement {
+    let wanted: Vec<Option<str>> = [if name == "" { Option<str>.None } else { Option.Some(name.clone()) } for name in subagents]
+    if wanted.len() == 0 { wanted.push(.None) }
+    InstallPlacement { targets: build_install_targets(agents, wanted), mode, create_all_roots: true }
+}
+
+/// What [[Context.install_fetched]] did.
+pub struct FetchedInstallOutcome {
+    pub installed: Vec<InstalledSource> = [],
+    /// One line per skill and agent.
+    pub failed: Vec<str> = [],
+    pub error: Option<bskills.core.Diag> = .None,
+}
+
+/// Installs selected skills without touching a lock file or the source's temporary folder.
+pub fn Context.install_fetched(ctx: Context, selected: Vec<SourceSkill>, placement: InstallPlacement) -> FetchedInstallOutcome
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let outcome: Result<FetchedInstallOutcome, std.sys.IoError> = try ctx.install_and_collect(selected, placement)
+    match move outcome {
+        .Ok(done) => done,
+        .Err(e) => FetchedInstallOutcome { error: .Some(io_diag(e)) },
+    }
+}
+
+priv fn Context.install_and_collect(ctx: Context, selected: Vec<SourceSkill>, placement: InstallPlacement) -> FetchedInstallOutcome
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let results = ctx.install_to_targets(selected, placement)?
+    let failed: Vec<str> = [failure_line(r) for r in results if !r.result.success]
+    FetchedInstallOutcome { installed: ctx.collect_installed(selected, results)?, failed }
+}
+
+/// `<skill> → <agent>: <error>`.
+pub fn failure_line(r: TargetInstallResult) -> str { "${r.skill} → ${r.agent_name()}: ${r.result.error.clone() ?? "Unknown error"}" }
+
+/// How [[Context.install_from_source]] installs.
+pub struct SourceInstallOptions {
+    pub agents: Vec<str>,
+    /// Eve's subagents, with `""` for the root agent.
+    pub subagents: Vec<str> = [],
+    pub mode: bskills.agents.InstallMode = .Symlink,
+    /// The package that asks for each skill, by the skill's installed name.
+    pub via: Map<str, str>,
+    /// Change nothing when a skill differs from this lock.
+    pub frozen_lock: Option<bskills.lock.LockDocument> = .None,
+    /// Write `skills-lock.json`. Otherwise the caller writes `lock_entries`.
+    pub record_lock: bool = true,
+}
+
+/// What [[Context.install_from_source]] did.
+pub struct SourceInstallResult {
+    pub installed: Vec<str> = [],
+    pub failed: Vec<str> = [],
+    /// For the caller to write, without `record_lock`.
+    pub lock_entries: Vec<bskills.lock.NamedLocalEntry> = [],
+    pub error: Option<bskills.core.Diag> = .None,
+}
+
+/// Installs selected skills in the project and updates its lock, or only checks it when frozen.
+/// Releases the source, also after an error. When selecting fails, the caller must release it.
+pub fn Context.install_from_source(mut ctx: Context, fetched: FetchedSource, selected: Vec<SourceSkill>, options: SourceInstallOptions) -> SourceInstallResult
+    needs { CommandServices } {
+    let result = SourceInstallResult { }
+    let done: Result<(), bskills.core.Diag> = try ctx.install_and_record(fetched, selected, options, mut result)
+    if done is .Err(error) { result.error = .Some(error.clone()) }
+    ctx.release_source(fetched)
+    result
+}
+
+priv fn Context.install_and_record(ctx: Context, fetched: FetchedSource, selected: Vec<SourceSkill>, options: SourceInstallOptions, mut result: SourceInstallResult)
+    needs { CommandServices } fails { bskills.core.Diag } {
+    let placement = project_placement(options.agents, options.mode, options.subagents)
+    // Compare everything before the first file or link is replaced.
+    if options.frozen_lock is .Some(lock) { ctx.check_frozen(lock, selected, placement)? }
+    let outcome = ctx.install_fetched(selected, placement)
+    result.installed = [bskills.skills.skill_display_name(item.source.skill) for item in outcome.installed]
+    result.failed = outcome.failed.clone()
+    if options.frozen_lock is .Some(lock) {
+        let changes: Vec<str> = []
+        for item in outcome.installed {
+            if bskills.lock.lock_change_reason(lock, item.source.skill.name, item.hash, .None) is .Some(reason) { changes.push(reason.clone()) }
+        }
+        if changes.len() > 0 { fail frozen_lock_diag(changes) }
+    } else {
+        let installed = outcome.installed.clone()
+        // A restore for some other agent must not forget the locked subagents.
+        if options.subagents.len() > 0 { for item in mut installed { item.subagents = options.subagents.clone() } }
+        let entries = ctx.project_lock_entries(fetched, installed, options.via, false)
+        if options.record_lock { ctx.write_project_lock(entries)? } else { result.lock_entries = entries }
+    }
+    if outcome.error is .Some(error) { fail error.clone() }
+}
+
+priv fn frozen_lock_diag(changes: Vec<str>) -> bskills.core.Diag { bskills.core.diag("", bskills.lock.frozen_lockfile_error(changes)) }
+
+/// Fails when a selected skill is not the one in the lock.
+priv fn Context.check_frozen(ctx: Context, lock: bskills.lock.LockDocument, selected: Vec<SourceSkill>, placement: InstallPlacement)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { bskills.core.Diag } {
+    let changes: Vec<str> = []
+    for source in selected {
+        let hash: str = if source.content is .WellKnown { fetched } {
+            if placement.targets.len() == 0 { continue }
+            let .Some(spec) = bskills.agents.get_agent(placement.targets[0].agent) else { continue }
+            ctx.staged_well_known_hash(source, fetched, spec)?
+        } else {
+            ctx.source_skill_hash(source) catch { std.sys.IoError { kind, path } => fail io_diag(std.sys.IoError { kind, path }) }
+        }
+        if bskills.lock.lock_change_reason(lock, source.skill.name, hash, .None) is .Some(reason) { changes.push(reason.clone()) }
+    }
+    if changes.len() > 0 { fail frozen_lock_diag(changes) }
+}
+
+/// The hash that the skill of a well-known site will have when it is installed. It has no folder
+/// yet, so its files are written to a temporary one.
+priv fn Context.staged_well_known_hash(ctx: Context, source: SourceSkill, fetched: bskills.sources.WellKnownSkill, spec: bskills.agents.AgentSpec) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { bskills.core.Diag } {
+    let bytes: Option<Vec<u8>> = try std.sys.Random.bytes(8)
+    let .Some(random) = bytes else { fail bskills.core.diag("", "Could not make a temporary folder: no random bytes") }
+    let dir = bskills.utils.join_path_like_node(std.sys.temp_dir(), "skills-frozen-${std.enc.hex_str(random.view_of())}")
+    let hash: Result<str, std.sys.IoError> = try ctx.write_and_hash(dir, source, fetched, spec)
+    let _: Option<()> = try std.sys.Fs.remove_tree(dir)
+    match hash { .Ok(text) => text, .Err(e) => fail io_diag(e) }
+}
+
+priv fn Context.write_and_hash(ctx: Context, dir: str, source: SourceSkill, fetched: bskills.sources.WellKnownSkill, spec: bskills.agents.AgentSpec) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    bskills.agents.write_skill_files(dir, skill_files_of(fetched.files), spec, ctx.host) catch {
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        _ => fail std.sys.IoError { kind: .Invalid, path: dir.clone() },
+    }
+    if source.skill.renamed_from is .Some(_) { rename_installed(dir, source.skill.name)? }
+    bskills.skills.compute_skill_folder_hash(dir, ctx.clones)?
+}

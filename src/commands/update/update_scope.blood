@@ -1,0 +1,200 @@
+/// Updates or checks all skills of one scope. Mirrors `updateScopeSkills` of upstream's
+/// `src/commands/update/update.ts`.
+namespace bskills.commands
+
+/// A global skill that has no version to compare.
+priv struct UncheckableSkill {
+    skill: LockedSkill,
+    reason: str,
+}
+
+priv fn uncheckable_reason(skill: LockedSkill) -> str {
+    match skill.source.source_type {
+        "local" => "Local path",
+        "git" => "Git URL",
+        "well-known" => "Well-known skill",
+        // Entries from an old lock have no hash either, so this comes first.
+        _ => if skill.source.skill_path == "" { "No skill path recorded" } else if skill.hash == "" { "Private or deleted repo" } else { "No version tracking" },
+    }
+}
+
+pub fn LockedSkill.reinstall(skill: LockedSkill) -> ReinstallSkill {
+    ReinstallSkill { name: skill.name.clone(), skill_name: skill.skill_name.clone(), is_copy: skill.copied }
+}
+
+/// The locked skills that `run` asks for. Local and npm skills of a project have no upstream.
+pub fn select_scope_skills(lock: bskills.lock.LockDocument, global: bool, options: UpdateOptions) -> Vec<LockedSkill>
+    needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
+    let selected: Vec<LockedSkill> = []
+    for skill in locked_skills_of(lock, global) {
+        if !global && (skill.source.source_type == "node_modules" || skill.source.source_type == "local") { continue }
+        if !matches_skill_filter(skill.name, options.skills) { continue }
+        if options.source is .Some(wanted) { if !matches_update_source(skill.source, wanted)? { continue } }
+        selected.push(skill.clone())
+    }
+    selected
+}
+
+/// Runs one scope and fills `run`. Answers how many skills it looked at.
+pub fn Context.update_scope(mut ctx: Context, mut run: UpdateRun) -> u64 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    let lock = ctx.read_scope_lock(run.global)?
+    run.options = run.options.with_locked_names(lock.skill_names())
+    let has_filter = run.options.skills.len() > 0 || run.options.source is .Some(_)
+    let selected = select_scope_skills(lock, run.global, run.options)?
+    let palette = ctx.console.palette
+    if (if run.global { lock.skill_names().len() == 0 } else { selected.len() == 0 }) {
+        if !has_filter {
+            ctx.say_dim(if run.global { "No global skills tracked in lock file." } else { "No project skills to update." })
+            ctx.console.print_line("${palette.start_dim()}Install ${if run.global { "" } else { "project " }}skills with${palette.reset()} ${palette.start_text()}npx skills add <package>${if run.global { " -g" } else { "" }}${palette.reset()}")
+        }
+        return 0
+    }
+
+    let sites: Vec<WellKnownGroup> = []
+    let site_skills: u64 = 0
+    let downloads: Vec<LockedSkill> = []
+    let git_skills: Vec<LockedSkill> = []
+    let uncheckable: Vec<UncheckableSkill> = []
+    let legacy: Vec<LockedSkill> = []
+    for skill in selected {
+        let source = skill.source.clone()
+        let site_url = if run.global { source.source_base_url.clone() } else { source.source_url.clone() }
+        if source.source_type == "well-known" && site_url != "" && skill.well_known_digest != "" {
+            let item = WellKnownUpdateItem {
+                name: skill.name.clone(), skill_name: skill.skill_name.clone(), digest: skill.well_known_digest.clone(), subagents: skill.subagents.clone(), copied: skill.copied,
+            }
+            if sites.find_index({ site => site.base_url == site_url }) is .Some(at) { sites[at].items.push(item) } else { sites.push(WellKnownGroup { base_url: site_url, items: [item] }) }
+            site_skills += 1
+        } else if source.source_type == "download" && source.source_url != "" {
+            downloads.push(skill.clone())
+        } else if run.global && (source.skill_path == "" || (skill.hash == "" && !skill.is_git())) {
+            let reason = uncheckable_reason(skill)
+            run.record_skipped(skill.name, reason)
+            uncheckable.push(UncheckableSkill { skill: skill.clone(), reason })
+        } else if !run.global && source.skill_path == "" {
+            run.record_skipped(skill.name, "Installed before skillPath tracking")
+            legacy.push(skill.clone())
+        } else { git_skills.push(skill.clone()) }
+    }
+
+    let checkable = git_skills.len() + site_skills + downloads.len()
+    if !run.global {
+        if checkable == 0 {
+            ctx.say_dim("No project skills can be updated in place.")
+            ctx.print_legacy_project_skills(legacy, std.path.host_flavor())
+            return selected.len()
+        }
+        ctx.print_project_agents()
+        ctx.say_text("Checking ${checkable} skill(s)…")
+        ctx.console.print_line()
+    }
+
+    let sites_changed = ctx.process_well_known_updates(mut run, sites, lock)?
+    let quiet_sites = run.success_count == 0 && run.fail_count == 0
+    let current_downloads = ctx.process_download_updates(mut run, downloads, lock)?
+    let current_lock = if run.global { lock.clone() } else { ctx.read_scope_lock(false)? }
+    let git = ctx.process_git_updates(mut run, git_skills, current_lock)?
+
+    if !run.global {
+        let up_to_date = current_downloads + git.up_to_date
+        if up_to_date > 0 {
+            if git.printed_notice { ctx.console.print_line() }
+            if up_to_date == git_skills.len() + downloads.len() && quiet_sites { ctx.say_text("✓ All project skills are up to date") }
+            else { ctx.say_dim("${up_to_date} project skill(s) already up to date") }
+        }
+        ctx.print_legacy_project_skills(legacy, std.path.host_flavor())
+        return selected.len()
+    }
+
+    if git_skills.len() > 0 && !run.options.json { std.sys.Stdio.write_out(bskills.ui.clear_line())? }
+    let checked = checkable + uncheckable.len()
+    if checked == 0 {
+        if !has_filter { ctx.say_dim("No global skills to check.") }
+        return 0
+    }
+    if git.global_updates.len() == 0 {
+        if !sites_changed && current_downloads == downloads.len() && uncheckable.len() == 0 && run.fail_count == 0 { ctx.say_text("✓ All global skills are up to date") }
+    } else if run.check_only {
+        for update in git.global_updates {
+            let has_hash = update.status == .Outdated && update.hash != ""
+            ctx.report_outdated(mut run, SkillReport { name: update.skill.name.clone(), status: update.status, latest_hash: if has_hash { .Some(update.hash.clone()) } else { .None } })
+        }
+    } else { ctx.apply_global_updates(mut run, current_lock, git.global_updates)? }
+    ctx.print_uncheckable_skills(uncheckable, std.path.host_flavor())
+    checked
+}
+
+/// Names the agents whose folders the project uses.
+pub fn Context.print_project_agents(ctx: Context) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let names: Vec<str> = []
+    if std.sys.Fs.exists(std.path.join(ctx.host.cwd, bskills.core.AGENTS_DIR)) ?? false { names.push("Universal") }
+    for id in bskills.agents.get_agent_ids() {
+        let spec = bskills.agents.get_agent(id) ?? continue
+        if !spec.is_universal() && !bskills.agents.should_skip_project_agent_dir(spec, ctx.host.cwd, bskills.agents.InstallOptions { }) { names.push(spec.display_name.clone()) }
+    }
+    if names.len() > 0 { ctx.say_text("Updating for: ${std.text.join(names, ", ")}") }
+}
+
+/// Lists project skills that were locked before their path was recorded. `shell` decides how the hints are quoted.
+pub fn Context.print_legacy_project_skills(ctx: Context, legacy: Vec<LockedSkill>, shell: std.path.PathFlavor) needs { std.sys.Stdio } {
+    if legacy.len() == 0 { return }
+    let palette = ctx.console.palette
+    ctx.console.print_line()
+    ctx.say_dim("${legacy.len()} project skill(s) cannot be updated automatically (installed before skillPath tracking):")
+    for skill in legacy {
+        ctx.console.print_line("  ${palette.start_text()}•${palette.reset()} ${bskills.skills.sanitize_metadata(skill.name)}")
+        let hint = "reinstall using the original full Git URL; this lock entry only has an ambiguous shorthand."
+        if skill.source.local_install_source() is .Some(address) {
+            let again = build_reinstall_commands(address, [skill.reinstall()], false, shell)
+            hint = if again.commands.len() > 0 { "${palette.start_text()}${again.commands[0]}" } else { "reinstall manually; the source or skill name cannot be safely represented as a command." }
+        }
+        ctx.console.print_line("    ${palette.start_dim()}To refresh: ${hint}${palette.reset()}")
+    }
+}
+
+/// Where to install an uncheckable skill from again.
+pub fn LockedSkill.reinstall_source(skill: LockedSkill) -> str {
+    let url = skill.source.source_url.clone()
+    if skill.source.source_type == "well-known" {
+        let at: Option<u64> = try url.find("/.well-known/")
+        if at is .Some(end) { url = url[0..end].clone() }
+    }
+    format_source_input(url, skill.source.git_ref)
+}
+
+pub fn Context.print_uncheckable_skills(ctx: Context, uncheckable: Vec<UncheckableSkill>, shell: std.path.PathFlavor) needs { std.sys.Stdio } {
+    if uncheckable.len() == 0 { return }
+    let palette = ctx.console.palette
+    ctx.console.print_line()
+    ctx.say_dim("${uncheckable.len()} skill(s) cannot be checked automatically:")
+    let sources: Vec<str> = []
+    for item in uncheckable { add_name(mut sources, item.skill.reinstall_source()) }
+    for source in sources {
+        let group: Vec<UncheckableSkill> = [item.clone() for item in uncheckable if item.skill.reinstall_source() == source]
+        let names: Vec<str> = [bskills.skills.sanitize_metadata(item.skill.name) for item in group]
+        ctx.console.print_line("  ${palette.start_text()}•${palette.reset()} ${std.text.join(names, ", ")} ${palette.start_dim()}(${group[0].reason})${palette.reset()}")
+        let again = build_reinstall_commands(source, [item.skill.reinstall() for item in group], true, shell)
+        for command in again.commands { ctx.console.print_line("    ${palette.start_dim()}To update: ${palette.start_text()}${command}${palette.reset()}") }
+        if again.omitted.len() == 0 { continue }
+        let omitted: Vec<str> = [bskills.skills.sanitize_metadata(skill.name) for skill in again.omitted]
+        let which = if again.commands.len() > 0 { " ${std.text.join(omitted, ", ")}" } else { "" }
+        ctx.console.print_line("    ${palette.start_dim()}To update: reinstall${which} manually; the source or skill name cannot be safely represented as a command.${palette.reset()}")
+    }
+}
+
+/// The project skills that `options` asks for whose files differ from the lock.
+pub fn Context.find_modified_skills(ctx: Context, lock: bskills.lock.LockDocument, options: UpdateOptions) -> Vec<str>
+    needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
+    let filters = options.with_locked_names(lock.skill_names())
+    let installed = bskills.agents.list_installed_skills(ctx.host, bskills.agents.detect_installed_agents(ctx.host), bskills.agents.ListOptions { global: .Some(false) })
+    let modified: Vec<str> = []
+    for skill in locked_skills_of(lock, false) {
+        if !matches_skill_filter(skill.name, filters.skills) { continue }
+        if filters.source is .Some(wanted) { if !matches_update_source(skill.source, wanted)? { continue } }
+        let folder = bskills.skills.sanitize_name(skill.name)
+        let dir = bskills.lock.installed_skill_dir(skill.name, ctx.host.cwd)
+        for found in installed.skills { if bskills.skills.sanitize_name(found.name) == folder { dir = found.path.clone() } }
+        if bskills.lock.locked_skill_state(skill.hash, dir) == .Modified { modified.push(skill.name.clone()) }
+    }
+    modified
+}

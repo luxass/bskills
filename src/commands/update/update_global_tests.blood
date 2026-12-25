@@ -1,0 +1,261 @@
+/// Global updates: which copies they refresh, and which hash they compare.
+namespace bskills.commands
+
+/// The site of `scope-skill` with `body`, for a nested [[http.Client.Stub]].
+priv fn scope_site(body: str) -> http.ClientStubConfig fails { http.InvalidHeader, std.Malformed } { web(versioned_site("scope-skill", body))? }
+
+priv const SCOPE_FILE: str = "/home/u/.agents/skills/scope-skill/SKILL.md"
+
+/// Makes Codex an installed agent, and puts a skill of the user's own in Grok's external folder.
+priv fn have_agents() needs { std.sys.Fs } fails { std.sys.IoError } {
+    for dir in ["/home/u/.codex", "/project"] { std.sys.Fs.make_dir_all(dir)? }
+    write_file("/external-grok/skills/scope-skill/SKILL.md", "external sentinel\n")?
+}
+
+test "refreshes both global copies of a well-known skill installed through the API" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([("GROK_HOME", "/external-grok")])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(scope_site("v1")?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        have_agents()?
+        assert run_cli(["add", "https://skills.example.com", "-g", "-y", "-a", "codex", "claude-code", "--copy"])?.status == 0
+        for version in ["v1", "v2"] {
+            if version == "v2" { provide { http.Client.Stub(scope_site("v2")?) } { assert run_cli(["update", "-g", "-y"])?.status == 0 } }
+            for base in [".agents", ".claude"] {
+                let dir = "/home/u/${base}/skills/scope-skill"
+                assert std.sys.Fs.lstat(dir)?.kind == .Dir
+                assert std.sys.Fs.read_text("${dir}/SKILL.md")? == "${skill_text("scope-skill")}${version}\n"
+            }
+        }
+        let entry = bskills.lock.read_global_lock()?.raw_entry("scope-skill") ?? fail std.NotFound {}
+        assert bskills.lock.text_member(entry, "installMode") == .Some("copy")
+        assert std.sys.Fs.read_text("/external-grok/skills/scope-skill/SKILL.md")? == "external sentinel\n"
+    }
+}
+
+test "updates installed files without unsupported targets when detecting %s" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([("GROK_HOME", "/external-grok"), ("CODEX_CI", "1")])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(scope_site("v1")?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        have_agents()?
+        assert run_cli(["add", "https://skills.example.com", "-g", "-y", "--agent", "codex", "--copy"])?.status == 0
+        assert std.sys.Fs.read_text(SCOPE_FILE)?.contains("v1")
+        let entry = bskills.lock.read_global_lock()?.raw_entry("scope-skill") ?? fail std.NotFound {}
+        let digest = bskills.lock.text_member(entry, "wellKnownDigest")
+        // Without this folder, `update` chooses the agents itself.
+        std.sys.Fs.remove_tree("/home/u/.agents/skills/scope-skill")?
+        provide { http.Client.Stub(scope_site("v2")?) } {
+            let r = run_cli(["update", "-g", "-y"])?
+            assert r.status == 0
+            let shown = "${r.out}${r.err}"
+            assert shown.contains("Updated scope-skill")
+            for text in ["does not support global skill installation", "no global skills directory"] { assert !shown.contains(text) }
+        }
+        assert std.sys.Fs.read_text(SCOPE_FILE)?.contains("v2")
+        assert std.sys.Fs.lstat("/external-grok/skills/scope-skill")?.kind == .Dir
+        assert std.sys.Fs.read_text("/external-grok/skills/scope-skill/SKILL.md")? == "external sentinel\n"
+        let updated = bskills.lock.read_global_lock()?.raw_entry("scope-skill") ?? fail std.NotFound {}
+        assert bskills.lock.text_member(updated, "wellKnownDigest") != digest
+    }
+}
+
+/// Checks the global skills. None may be out of date.
+priv fn assert_all_current(root: str, args: Vec<str>, count: u64) needs { CommandServices, std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let all: Vec<str> = ["check", "-g", "--json"]
+    for arg in args { all.push(arg.clone()) }
+    let r = cli(root, all)?
+    assert r.status == 0
+    assert std.text.split(r.out, "\"status\": \"up_to_date\"").len() == count + 1
+}
+
+test "keeps the locked folder when the root aliases its SKILL.md" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        use_github_fixtures(root)
+        let repo = team_repo(root)
+        publish(root, [team_skill("scope-skill")])?
+        std.sys.Fs.symlink("skills/scope-skill/SKILL.md", "$repo/SKILL.md")?
+        publish(root, [])?
+        have_team_skills(root, [("scope-skill", "skills/scope-skill/SKILL.md", folder_hash("$repo/skills/scope-skill")?)])?
+        assert_all_current(root, [], 1)?
+    }
+}
+
+test "reports changes to explicitly installed internal skills" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        use_github_fixtures(root)
+        std.sys.Env.Test.set("INSTALL_INTERNAL_SKILLS", "0")
+        let repo = team_repo(root)
+        publish(root, [("skills/scope-skill/SKILL.md", internal_text("scope-skill"))])?
+        have_team_skills(root, [("scope-skill", "skills/scope-skill/SKILL.md", folder_hash("$repo/skills/scope-skill")?)])?
+        publish(root, [("skills/scope-skill/SKILL.md", "${internal_text("scope-skill")}v2\n")])?
+        let r = cli(root, ["check", "-g", "--json"])?
+        assert r.status == 1
+        let row = compact(r.out)?
+        assert row.contains("\"status\":\"outdated\"")
+        assert row.contains("\"latestHash\":\"${folder_hash("$repo/skills/scope-skill")?}\"")
+    }
+}
+
+test "recognizes both GitHub root hashes across fallback, discovery and API recovery" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        use_github_fixtures(root)
+        let repo = team_repo(root)
+        publish(root, [("SKILL.md", skill_text("scope-skill")), ("logs-support/SKILL.md", skill_text("logs-support"))])?
+        let sha = git_text(repo, ["rev-parse", "HEAD"])?
+        let root_tree = git_text(repo, ["rev-parse", "HEAD^{tree}"])?
+        let logs = git_text(repo, ["rev-parse", "HEAD:logs-support"])?
+        let update: Vec<str> = ["update", "-g", "-y", "--bypass-audit"]
+
+        // The lock has the commit, as the API gives it.
+        have_team_skills(root, [("scope-skill", "SKILL.md", sha.clone())])?
+        assert_all_current(root, [], 1)?
+        provide { http.Client.Stub(live_tree(repo, TEAM_API)?) } {
+            assert_all_current(root, ["--discover"], 1)?
+
+            // The lock has the tree. The other skill still gets the letter case of its path right.
+            have_team_skills(root, [("scope-skill", "SKILL.md", root_tree.clone()), ("logs-support", "Logs-Support/SKILL.md", logs.clone())])?
+            assert_all_current(root, [], 2)?
+            let r = cli(root, update)?
+            assert r.status == 0
+            assert !r.out.contains("Updated ")
+            assert locked_text(root, "logs-support", "skillPath", true)? == "logs-support/SKILL.md"
+
+            // With the commit in the lock too, nothing needs Git.
+            write_global_entries(root, [
+                ("scope-skill", global_entry("SKILL.md", root_tree, "\"commit\":\"${sha}\",", "team/skills")), ("logs-support", global_entry("logs-support/SKILL.md", logs, "", "team/skills")),
+            ])?
+            std.sys.Fs.rename(repo, "$root/offline")?
+            assert_all_current(root, [], 2)?
+            let offline = cli(root, update)?
+            assert offline.status == 0
+            assert !offline.out.contains("Updated ")
+            std.sys.Fs.rename("$root/offline", repo)?
+            assert locked_text(root, "scope-skill", "skillFolderHash", true)? == root_tree
+        }
+
+        publish(root, [("SKILL.md", "${skill_text("scope-skill")}v2\n")])?
+        let r = cli(root, update)?
+        assert r.status == 0
+        assert r.out.contains("Updated scope-skill")
+        assert !r.out.contains("Updated logs-support")
+        assert locked_text(root, "scope-skill", "skillFolderHash", true)? == git_text(repo, ["rev-parse", "HEAD"])?
+        assert_all_current(root, [], 2)?
+    }
+}
+
+priv fn scope_text(body: str) -> str { "${skill_text("scope-skill")}${body}\n" }
+
+test "updates to the catalog pin rather than the tip of the submodule" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        use_github_fixtures(root)
+        // Submodules may come from local files only when the environment allows it.
+        for (name, value) in [("GIT_CONFIG_COUNT", "2"), ("GIT_CONFIG_KEY_1", "protocol.file.allow"), ("GIT_CONFIG_VALUE_1", "always")] { std.sys.Env.Test.set(name, value) }
+        let catalog = team_repo(root)
+        let pack = "$root/repos/team/pack.git"
+        let submodule = "skills/pack"
+        let inner = "$catalog/$submodule"
+        let installed = "$root/.agents/skills/scope-skill/SKILL.md"
+        make_repo(root, "team/pack.git", [("scope-skill/SKILL.md", scope_text("v1"))])?
+        publish(root, [("README.md", "catalog\n")])?
+        let steps: Vec<Vec<str>> = [["-c", "protocol.file.allow=always", "submodule", "add", "-q", pack.clone(), submodule.clone()], ["config", "-f", ".gitmodules", "submodule.${submodule}.url", "https://github.com/team/pack.git"], ["add", "-A"], ["commit", "-qm", "Pin v1"]]
+        for args in steps { test_git(catalog, args)? }
+        provide { http.Client.Stub(live_tree(catalog, TEAM_API)?) } {
+            assert cli(root, ["add", "team/skills", "-g", "-y", "-a", "codex", "--skill", "scope-skill"])?.status == 0
+        }
+        assert std.sys.Fs.read_text(installed)? == scope_text("v1")
+        assert locked_text(root, "scope-skill", "source", true)? == "team/skills"
+        assert locked_text(root, "scope-skill", "skillFolderHash", true)? == git_text(pack, ["rev-parse", "HEAD:scope-skill"])?
+
+        // A pin that changes another file, and a newer pack without a new pin, are no updates.
+        commit_file(pack, "README.md", "# Pack\n")?
+        pin_submodule(catalog, submodule, git_text(pack, ["rev-parse", "HEAD"])?)?
+        provide { http.Client.Stub(live_tree(catalog, TEAM_API)?) } { assert_all_current(root, [], 1)? }
+        commit_file(pack, "scope-skill/SKILL.md", scope_text("v2"))?
+        let v2 = git_text(pack, ["rev-parse", "HEAD"])?
+        provide { http.Client.Stub(live_tree(catalog, TEAM_API)?) } { assert_all_current(root, [], 1)? }
+
+        pin_submodule(catalog, submodule, v2)?
+        commit_file(pack, "scope-skill/SKILL.md", scope_text("v3"))?
+        let v3 = git_text(pack, ["rev-parse", "HEAD"])?
+        let locked = git_text(pack, ["rev-parse", "${v2}:scope-skill"])?
+        provide { http.Client.Stub(live_tree(catalog, TEAM_API)?) } {
+            let check = cli(root, ["check", "-g", "--json"])?
+            assert check.status == 1
+            assert compact(check.out)?.contains("\"status\":\"outdated\"")
+            assert std.sys.Fs.read_text(installed)? == scope_text("v1")
+
+            // A lock without a hash is out of date.
+            have_hash(root, "")?
+            assert cli(root, ["update", "-g", "-y", "--bypass-audit", "scope-skill"])?.out.contains("Updated scope-skill")
+            assert std.sys.Fs.read_text(installed)? == scope_text("v2")
+            assert locked_text(root, "scope-skill", "skillFolderHash", true)? == locked
+            assert !cli(root, ["update", "-g", "-y", "--bypass-audit", "scope-skill"])?.out.contains("Updated ")
+        }
+
+        // The tree hash is known only for a safe path in a submodule that is at its pin.
+        assert bskills.sources.git_tree_hash(catalog, "${submodule}/SKILL.md") == .Some(git_text(pack, ["rev-parse", "${v2}^{tree}"])?)
+        assert bskills.sources.git_tree_hash(catalog, "../scope-skill/SKILL.md") is .None
+        checkout_newest(inner, v3)?
+        assert bskills.sources.git_tree_hash(catalog, "${submodule}/scope-skill/SKILL.md") is .None
+        std.sys.Fs.remove_tree("$inner/.git")?
+        assert bskills.sources.git_tree_hash(catalog, "${submodule}/scope-skill/SKILL.md") is .None
+    }
+}
+
+priv fn commit_file(dir: str, path: str, text: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.NotFound, std.sys.IoError } {
+    write_file("$dir/$path", text)?
+    commit_changes(dir)?
+}
+
+/// Moves the submodule at `path` to `commit`, and commits that.
+priv fn pin_submodule(dir: str, path: str, commit: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.NotFound, std.sys.IoError } {
+    checkout_newest("$dir/$path", commit)?
+    commit_changes(dir)?
+}
+
+priv fn checkout_newest(dir: str, commit: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.NotFound, std.sys.IoError } {
+    test_git(dir, ["fetch", "-q", "origin", "HEAD"])?
+    test_git(dir, ["checkout", "-q", commit.clone()])?
+}
+
+priv fn commit_changes(dir: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.NotFound, std.sys.IoError } {
+    test_git(dir, ["add", "-A"])?
+    test_git(dir, ["commit", "-qm", "change"])?
+}
+
+/// Sets the hash of `scope-skill` in the global lock.
+priv fn have_hash(root: str, hash: str) needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag, std.sys.IoError, std.NotFound, std.Malformed } {
+    let path = "$root/.agents/.skill-lock.json"
+    let old = locked_text(root, "scope-skill", "skillFolderHash", true)?
+    write_file(path, std.sys.Fs.read_text(path)?.replace(old, hash))?
+}
+
+test "keeps the Git object hash for a symlinked skill folder outside submodules" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let repo = team_repo(root)
+        publish(root, [("real-skill/SKILL.md", skill_text("scope-skill"))])?
+        std.sys.Fs.symlink("real-skill", "$repo/linked-skill")?
+        publish(root, [])?
+        assert bskills.sources.git_tree_hash(repo, "linked-skill/SKILL.md") == .Some(git_text(repo, ["rev-parse", "HEAD:linked-skill"])?)
+    }
+}

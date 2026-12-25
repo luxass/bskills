@@ -13,7 +13,7 @@ priv fn yaml_options() -> yaml.Options {
 }
 
 /// The value of the YAML text `content`; an empty file is `.Null`. `path` is for messages.
-priv fn parse_yaml_value(path: str, content: str) -> std.json.Value fails { bskills.core.Diag } {
+pub fn parse_yaml_value(path: str, content: str) -> std.json.Value fails { bskills.core.Diag } {
     let doc = yaml.parse_with(content, yaml_options()) catch {
         yaml.Error { line, col, msg, .. } => {
             fail invalid_yaml(path, bskills.skills.sanitize_metadata(msg), ":${line}:${col}")

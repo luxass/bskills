@@ -1,0 +1,79 @@
+/// Keeps the managed block of `.gitignore` in step with the synced skills.
+namespace bskills.commands
+
+/// What a sync knows beyond the lock and the disk.
+pub struct GitignorePlan {
+    pub dry_run: bool = false,
+    /// Skills that this run installed or would install.
+    pub active: Vec<str> = [],
+    /// Skills and paths that a dry run would remove.
+    pub pruned: Vec<str> = [],
+    pub pruned_paths: Vec<str> = [],
+    /// Paths that a dry run would write.
+    pub planned_paths: Vec<bskills.utils.SyncedSkillPath> = [],
+}
+
+/// Adds a path inside the project, which counts as a folder only when every mention of it does.
+priv fn record_skill_path(mut paths: Vec<bskills.utils.SyncedSkillPath>, rel_path: str, is_dir: bool) {
+    if rel_path == "" || rel_path == "." || rel_path.starts_with("..") { return }
+    if paths.find_index({ known => known.rel_path == rel_path }) is .Some(at) { paths[at].is_dir = paths[at].is_dir && is_dir } else {
+        paths.push(bskills.utils.SyncedSkillPath { rel_path: rel_path.clone(), is_dir })
+    }
+}
+
+priv fn add_name(mut names: Vec<str>, name: str) { if !names.contains(name) { names.push(name.clone()) } }
+
+/// Updates `.gitignore`. A failure only warns, because the skills are installed all the same.
+/// `known_lock` counts when the lock cannot be read again.
+pub fn Context.sync_gitignore(ctx: Context, mode: bskills.utils.GitignoreMode, frozen: bool, known_lock: bskills.lock.LockDocument, plan: GitignorePlan)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if mode == .Never || (mode == .Auto && frozen) { return }
+    let reason: str = try {
+        let update = bskills.utils.update_sync_gitignore(ctx.host.cwd, mode, ctx.synced_skills(frozen, known_lock, plan)?)?
+        log_gitignore_update(ctx.console, update, plan.dry_run)
+        ""
+    } catch {
+        bskills.core.Diag { why, .. } => why,
+        std.sys.IoError { kind, path } => io_diag(std.sys.IoError { kind, path }).why,
+    }
+    if reason != "" { ctx.console.log_warn("Could not update .gitignore: ${reason}") }
+}
+
+priv fn Context.synced_skills(ctx: Context, frozen: bool, known_lock: bskills.lock.LockDocument, plan: GitignorePlan) -> bskills.utils.SyncedSkills
+    needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
+    let cwd = ctx.host.cwd.clone()
+    let read: Option<bskills.lock.LockDocument> = try bskills.lock.read_local_lock(cwd)
+    let lock = read ?? known_lock.clone()
+    let active: Vec<str> = []
+    let preserved: Vec<str> = []
+    let entries: Map<str, bskills.lock.LocalLockEntry> = Map.new()
+    for key in lock.skill_names() {
+        let .Some(entry) = lock.local_entry(key) else { continue }
+        let folder = bskills.skills.sanitize_name(key)
+        if is_owned_by_sync(entry) { add_name(mut active, folder) } else { add_name(mut preserved, folder) }
+        entries.insert(folder, entry)
+    }
+    for name in ctx.linked_package_skills() { add_name(mut active, name) }
+    for name in plan.active { add_name(mut active, bskills.skills.sanitize_name(name)) }
+    if plan.dry_run { active = [name.clone() for name in active if !plan.pruned.contains(name)] }
+
+    let agents = bskills.agents.get_agent_ids()
+    let paths: Vec<bskills.utils.SyncedSkillPath> = []
+    for name in active {
+        let places = ctx.skill_destinations(name, agents)?
+        let entry = entries.lookup(name)
+        for path in places.all {
+            let .Some(kind) = entry_kind_at(path) else { continue }
+            if bskills.utils.has_symlink_parent_dir(path, cwd) { continue }
+            if ctx.foreign_reason(path, places.shared, entry) is .None { record_skill_path(mut paths, std.path.relative(cwd, path), kind == .Dir) }
+        }
+    }
+    for planned in plan.planned_paths { record_skill_path(mut paths, planned.rel_path, planned.is_dir) }
+
+    let known_dirs: Vec<str> = [std.path.relative(cwd, bskills.agents.get_canonical_skills_dir(false, ctx.host))]
+    for id in agents { if bskills.agents.get_agent(id) is .Some(spec) { add_name(mut known_dirs, std.path.normalize(spec.skills_dir)) } }
+    bskills.utils.SyncedSkills {
+        synced_paths: paths, active_names: active, preserved_names: preserved, pruned_paths: plan.pruned_paths.clone(),
+        known_skills_dirs: known_dirs, frozen, dry_run: plan.dry_run,
+    }
+}

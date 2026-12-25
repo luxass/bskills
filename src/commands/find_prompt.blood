@@ -1,0 +1,271 @@
+/// The search prompt of `skills find`: it searches while the user types. The state and its lines
+/// come first and touch no terminal; `pick_skill` runs them.
+namespace bskills.commands
+
+/// A shorter query finds too much to be useful.
+priv const MIN_QUERY_CHARS: u64 = 2
+priv const MAX_RESULT_ROWS: u64 = 8
+priv const MAX_COLUMN_WIDTH: u64 = 32
+priv const NS_PER_MS: u64 = 1_000_000
+
+@derive(Eq, Show)
+priv struct FindPrompt {
+    /// One character each.
+    query: Vec<str> = [],
+    results: Vec<bskills.sources.SearchSkill> = [],
+    cursor: u64 = 0,
+    /// A search waits or runs. Enter does nothing then, because the results are of an older query.
+    loading: bool = false,
+    failure: Option<bskills.core.Diag> = .None,
+    /// Goes up with each change of the query, so that the result of an older one is dropped.
+    version: u64 = 0,
+    /// When the search for the present query starts, in nanoseconds of the clock.
+    search_at: Option<u64> = .None,
+    status: bskills.ui.PromptStatus = .Active,
+}
+
+/// A search that must start now.
+@derive(Eq, Show)
+priv struct DueSearch {
+    version: u64,
+    query: str,
+}
+
+/// Applies one key at the time `now`; answers whether the prompt must be drawn again.
+priv fn press_find_key(mut prompt: FindPrompt, key: bskills.ui.Key, now: u64) -> bool {
+    match key {
+        .Escape => prompt.status = .Cancelled,
+        .Enter => if !prompt.loading { prompt.status = if prompt.results.len() == 0 { .Cancelled } else { .Submitted } },
+        .Up => return prompt.move_up(),
+        .Down => return prompt.move_down(),
+        .Ctrl { letter } => match letter {
+            "c" => prompt.status = .Cancelled,
+            "p" => return prompt.move_up(),
+            "n" => return prompt.move_down(),
+            _ => {},
+        },
+        .Backspace => {
+            if prompt.query.len() == 0 { return false }
+            prompt.query.truncate(prompt.query.len() - 1)
+            prompt.query_changed(now)
+            return true
+        },
+        .Space => {
+            prompt.query.push(" ")
+            prompt.query_changed(now)
+            return true
+        },
+        .Text { text } => {
+            prompt.query.push(text.clone())
+            prompt.query_changed(now)
+            return true
+        },
+        _ => {},
+    }
+    false
+}
+
+priv fn FindPrompt.move_up(mut prompt: FindPrompt) -> bool {
+    if prompt.cursor > 0 { prompt.cursor -= 1 }
+    true
+}
+
+priv fn FindPrompt.move_down(mut prompt: FindPrompt) -> bool {
+    if prompt.cursor + 1 < prompt.results.len() { prompt.cursor += 1 }
+    true
+}
+
+/// Plans the search for the new query. A short query waits longer, because more typing is likely:
+/// 250 ms for two characters, 200 ms for three, 150 ms from four on.
+priv fn FindPrompt.query_changed(mut prompt: FindPrompt, now: u64) {
+    prompt.version += 1
+    prompt.failure = .None
+    let count = prompt.query.len()
+    prompt.loading = count >= MIN_QUERY_CHARS
+    if prompt.loading {
+        let wait_ms: u64 = if count >= 4 { 150 } else { 350 - count * 50 }
+        prompt.search_at = .Some(now + wait_ms * NS_PER_MS)
+    } else {
+        prompt.search_at = .None
+        prompt.results = []
+        prompt.cursor = 0
+    }
+}
+
+/// The search whose time has come, once.
+priv fn take_due_search(mut prompt: FindPrompt, now: u64) -> Option<DueSearch> {
+    let at = prompt.search_at ?? return .None
+    if now < at { return .None }
+    prompt.search_at = .None
+    .Some(DueSearch { version: prompt.version, query: std.text.join(prompt.query, "") })
+}
+
+/// Takes the outcome of the search for query `version`; answers whether the prompt must be drawn
+/// again. The outcome of an older query changes nothing.
+priv fn finish_search(mut prompt: FindPrompt, version: u64, outcome: Result<bskills.sources.RankedSearchResult, bskills.core.Diag>) -> bool {
+    if version != prompt.version { return false }
+    prompt.loading = false
+    match outcome {
+        .Ok(found) => {
+            prompt.results = found.skills.clone()
+            prompt.cursor = 0
+        },
+        .Err(diag) => {
+            prompt.failure = .Some(diag.clone())
+            prompt.results = []
+        },
+    }
+    true
+}
+
+/// The skill that the user chose, or `.None` when the prompt was cancelled.
+priv fn picked_skill(prompt: FindPrompt) -> Option<bskills.sources.SearchSkill> {
+    if prompt.status is .Submitted && prompt.cursor < prompt.results.len() { .Some(prompt.results[prompt.cursor].clone()) } else { .None }
+}
+
+/// The lines of the prompt in its present state.
+priv fn find_frame(prompt: FindPrompt, palette: bskills.ui.Palette) -> Vec<str> {
+    let reset = palette.reset()
+    let dim = palette.start_dim()
+    let lines: Vec<str> = ["${palette.start_text()}Search skills:${reset} ${std.text.join(prompt.query, "")}${palette.start_bold()}_${reset}", ""]
+    if prompt.query.len() < MIN_QUERY_CHARS {
+        lines.push("${dim}Start typing to search (min 2 chars)${reset}")
+    } else if prompt.failure is .Some(diag) {
+        for line in palette.format_diag(diag).split("\n") { lines.push(line.clone()) }
+    } else if prompt.results.len() == 0 {
+        lines.push("${dim}${if prompt.loading { "Searching…" } else { "No skills found" }}${reset}")
+    } else {
+        for line in find_result_lines(prompt, palette) { lines.push(line.clone()) }
+    }
+    lines.push("")
+    lines.push("${dim}↑↓ navigate · enter select · esc cancel${reset}")
+    lines
+}
+
+/// The results around the cursor, and how many are hidden on each side.
+priv fn find_result_lines(prompt: FindPrompt, palette: bskills.ui.Palette) -> Vec<str> {
+    let reset = palette.reset()
+    let start: u64 = if prompt.cursor >= MAX_RESULT_ROWS { prompt.cursor + 1 - MAX_RESULT_ROWS } else { 0 }
+    let end = std.num.min(start + MAX_RESULT_ROWS, prompt.results.len())
+    let name_width: u64 = 0
+    let source_width: u64 = 0
+    for i in start..end {
+        name_width = std.num.max(name_width, bskills.ui.text_width(prompt.results[i].name))
+        source_width = std.num.max(source_width, bskills.ui.text_width(prompt.results[i].source))
+    }
+    name_width = std.num.min(name_width, MAX_COLUMN_WIDTH)
+    source_width = std.num.min(source_width, MAX_COLUMN_WIDTH)
+    let lines: Vec<str> = []
+    for i in start..end {
+        let skill = prompt.results[i]
+        let at_cursor = i == prompt.cursor
+        let arrow = if at_cursor { "${palette.start_cyan()}❯${reset}" } else { " " }
+        let name = "${if at_cursor { palette.start_bold() } else { palette.start_text() }}${skill.name}${reset}${padding(skill.name, name_width)}"
+        let source = if source_width == 0 { "" } else { "  ${palette.start_dim()}${skill.source}${reset}${padding(skill.source, source_width)}" }
+        let installs = format_installs(skill.installs)
+        let badge = if installs == "" { "" } else { "  ${palette.start_cyan()}${installs}${reset}" }
+        let busy = if prompt.loading && i == start { " ${palette.start_dim()}…${reset}" } else { "" }
+        lines.push("  ${arrow} ${name}${source}${badge}${busy}")
+    }
+    let hidden: Vec<str> = []
+    if start > 0 { hidden.push("↑ ${start} more") }
+    if end < prompt.results.len() { hidden.push("↓ ${prompt.results.len() - end} more") }
+    if hidden.len() > 0 { lines.push("    ${palette.start_dim()}${std.text.join(hidden, "  ")}${reset}") }
+    lines
+}
+
+/// The spaces that fill the column of `text` to `width`.
+priv fn padding(text: str, width: u64) -> str {
+    let used = bskills.ui.text_width(text)
+    if used >= width { "" } else { std.text.repeat(" ", width - used) }
+}
+
+/// What the prompt waits for.
+priv enum FindEvent {
+    /// Bytes from the terminal; none at its end.
+    Input { bytes: Vec<u8> },
+    Searched { version: u64, outcome: Result<bskills.sources.RankedSearchResult, bskills.core.Diag> },
+}
+
+/// Reads the terminal once for each item of `turns`, and once before the first. It never waits for
+/// input that nobody wants: a read cannot be stopped, and would take a key from the next prompt.
+priv fn read_terminal(events: std.sync.Channel<FindEvent>, turns: std.sync.Channel<bool>) needs { std.sys.Stdio } {
+    while true {
+        let buffer = std.bytes.Bytes.new()
+        let count = try { std.sys.Stdio.read_in(mut buffer)? } catch { std.sys.IoError { .. } => 0 }
+        let bytes: Vec<u8> = []
+        if count > 0 { for b in buffer.view_of() { bytes.push(b) } }
+        let _ = events.send(.Input { bytes })
+        let _ = turns.recv() catch { std.sync.ChannelClosed { .. } => return }
+    }
+}
+
+/// Runs the next search of `waiting`.
+priv fn run_find_search(events: std.sync.Channel<FindEvent>, waiting: std.sync.Channel<DueSearch>, base: str, owner: Option<str>) needs { http.Client, std.tasks.Tasks } {
+    let due = waiting.recv() catch { std.sync.ChannelClosed { .. } => return }
+    let outcome: Result<bskills.sources.RankedSearchResult, bskills.core.Diag> = try bskills.sources.search_ranked_skills_at(base, due.query, owner)
+    let _ = events.send(.Searched { version: due.version, outcome })
+}
+
+/// The next event, or `.None` when it is time for the search at `search_at`.
+priv fn next_find_event(events: std.sync.Channel<FindEvent>, search_at: Option<u64>) -> Option<FindEvent> needs { std.sys.Clock } {
+    let .Some(at) = search_at else {
+        let event = events.recv() catch { std.sync.ChannelClosed { .. } => return .Some(.Input { bytes: [] }) }
+        return .Some(event)
+    }
+    let now = std.sys.Clock.now()
+    if now >= at { return .None }
+    match events.recv_timeout(at - now) {
+        .Ok(event) => .Some(event),
+        .Err(_) => .None,
+    }
+}
+
+/// Lets the user search and choose a skill, or answers `.None` when they cancel. Searches run
+/// beside the prompt, and end with it.
+priv fn pick_skill(mut console: bskills.ui.Console, owner: Option<str>) -> Option<bskills.sources.SearchSkill>
+    needs { CommandServices } {
+    let base = bskills.sources.search_api_base()
+    let prompt = FindPrompt { }
+    let screen = bskills.ui.open_screen()
+    defer bskills.ui.close_screen(screen)
+    console.show_cursor(false)
+    defer console.show_cursor(true)
+    let events: std.sync.Channel<FindEvent> = std.sync.Channel.new(0)
+    let turns: std.sync.Channel<bool> = std.sync.Channel.new(0)
+    let waiting: std.sync.Channel<DueSearch> = std.sync.Channel.new(0)
+    bskills.ui.draw_screen(console, mut screen, find_frame(prompt, console.palette))
+    scope {
+        let running: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        running.push_linear(fork { read_terminal(events, turns) })
+        while prompt.status is .Active {
+            if take_due_search(mut prompt, std.sys.Clock.now()) is .Some(due) {
+                let _ = waiting.send(due.clone())
+                running.push_linear(fork { run_find_search(events, waiting, base, owner) })
+            }
+            let .Some(event) = next_find_event(events, prompt.search_at) else { continue }
+            match event {
+                .Searched { version, outcome } => {
+                    if finish_search(mut prompt, version, outcome) { bskills.ui.draw_screen(console, mut screen, find_frame(prompt, console.palette)) }
+                },
+                .Input { bytes } => {
+                    if bytes.len() == 0 { prompt.status = .Cancelled }
+                    console.add_input(bytes)
+                    // Keys after the last one of this prompt stay for the next prompt.
+                    while prompt.status is .Active {
+                        let .Some(key) = console.take_key() else { break }
+                        if press_find_key(mut prompt, key, std.sys.Clock.now()) { bskills.ui.draw_screen(console, mut screen, find_frame(prompt, console.palette)) }
+                    }
+                    if prompt.status is .Active { let _ = turns.send(true) }
+                },
+            }
+        }
+        turns.close()
+        std.tasks.scope_token().cancel()
+        for task in move running { move task.join_ok() }
+    }
+    std.sync.Channel.release(move waiting)
+    std.sync.Channel.release(move turns)
+    std.sync.Channel.release(move events)
+    picked_skill(prompt)
+}
