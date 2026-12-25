@@ -25,3 +25,6 @@ One namespace per folder: `src/<area>/` is `namespace bskills.<area>`, and `src/
   `n/a` cases need a reason.
 
 Before a commit: `blood check`, `blood test` and `blood lint` pass.
+
+`node tools/live-tests.mjs --skip-unreachable -- <program>` runs upstream's e2e cases on a built program with live
+sources. Run it after changes to fetching, installing or lock files. A `SKIPPED` case was not verified.
