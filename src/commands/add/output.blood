@@ -162,7 +162,7 @@ pub struct SkillListEntry {
 pub fn show_skill_list(console: bskills.ui.Console, entries: Vec<SkillListEntry>, outro: str) needs { std.sys.Stdio } {
     let palette = console.palette
     console.print_line()
-    console.log_step(palette.bold("Available Skills"))
+    console.print_line("  ${palette.bold("Available Skills")}")
     let all = group_by_plugin([entry.plugin_names.clone() for entry in entries])
     for group in all.groups {
         console.print_line(palette.bold(group.0))
@@ -173,7 +173,6 @@ pub fn show_skill_list(console: bskills.ui.Console, entries: Vec<SkillListEntry>
         if all.groups.len() > 0 { console.print_line(palette.bold("General")) }
         print_skill_entries(console, entries, all.ungrouped)
     }
-    console.print_line()
     console.outro(outro)
 }
 

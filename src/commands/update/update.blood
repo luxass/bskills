@@ -1,4 +1,4 @@
-/// Updates installed skills: `skills update`, and `skills check` when `check_only` is set. Mirrors
+/// Updates installed skills: `bskills update`, and `bskills check` when `check_only` is set. Mirrors
 /// `runUpdate` of upstream's `src/commands/update/update.ts`.
 namespace bskills.commands
 
@@ -106,7 +106,7 @@ priv fn Context.update_with_text(mut ctx: Context, asked: UpdateOptions, check_o
     } else if options.skills.len() > 0 && found == 0 {
         ctx.say_dim("No installed skills found matching: ${std.text.join(options.skills, ", ")}")
         if options.skills.find_index({ name => name.contains("/") }) is .Some(at) {
-            ctx.console.print_line("${palette.start_dim()}To filter by source, run${palette.reset()} ${palette.start_text()}npx skills ${mode} --source ${options.skills[at]}${palette.reset()}")
+            ctx.console.print_line("${palette.start_dim()}To filter by source, run${palette.reset()} ${palette.start_text()}bskills ${mode} --source ${options.skills[at]}${palette.reset()}")
         }
     }
 
@@ -115,14 +115,13 @@ priv fn Context.update_with_text(mut ctx: Context, asked: UpdateOptions, check_o
     if failed > 0 { ctx.say_dim("Failed to ${mode} ${failed} skill(s)") }
     if outdated > 0 {
         let filters = if options.source is .Some(_) { " with the same filters" } else { "" }
-        ctx.say_text("${outdated} skill(s) can be updated; run ${palette.bold("npx skills update")}${palette.start_text()}${filters} to install")
+        ctx.say_text("${outdated} skill(s) can be updated; run ${palette.bold("bskills update")}${palette.start_text()}${filters} to install")
     }
     if modified > 0 {
-        let hint = if options.source is .Some(_) { "" } else { "; run ${palette.bold("npx skills install --force")}${palette.start_text()} to restore them" }
+        let hint = if options.source is .Some(_) { "" } else { "; run ${palette.bold("bskills install --force")}${palette.start_text()} to restore them" }
         ctx.say_text("${modified} skill(s) differ from skills-lock.json${hint}")
     }
     ctx.track_update(scope, succeeded, failed)
-    ctx.console.print_line()
     if failed > 0 || outdated > 0 || modified > 0 || has_removal_error { 1 } else { 0 }
 }
 

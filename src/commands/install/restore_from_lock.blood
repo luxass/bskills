@@ -79,7 +79,7 @@ priv fn Context.report_empty_lock(ctx: Context, frozen: bool) -> u8 needs { std.
         return 1
     }
     console.log_warn("No project skills found in skills-lock.json")
-    console.log_info("Add project-level skills with ${palette.cyan("npx skills add <package>")} (without ${palette.cyan("-g")})")
+    console.log_info("Add project-level skills with ${palette.cyan("bskills add <package>")} (without ${palette.cyan("-g")})")
     0
 }
 

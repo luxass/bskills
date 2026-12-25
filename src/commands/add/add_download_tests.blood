@@ -142,7 +142,7 @@ test "lists all discovered skills without downloading their supporting files" {
     provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(pack_site([]))?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
         let r = add_pack(["--list", "--skill", "healthy"])?
         assert r.status == 0
-        for name in ["healthy", "incomplete"] { assert r.out.contains("│    ${name}\n") }
+        for name in ["healthy", "incomplete"] { assert r.out.contains("    ${name}\n") }
         assert read_only_descriptions()
         assert !std.sys.Fs.exists("/project/.agents/skills")?
     }

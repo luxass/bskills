@@ -136,5 +136,5 @@ pub fn update_notice(global: bool, cwd: str, exclude: Vec<str>) -> Option<str>
     let scope = if global { "global" } else { "project" }
     let verb = if count == 1 { "skill has" } else { "skills have" }
     let flag = if global { "-g" } else { "-p" }
-    .Some("${count} ${scope} ${verb} new updates. Run `npx skills update ${flag}` to update them.")
+    .Some("${count} ${scope} ${verb} new updates. Run `bskills update ${flag}` to update them.")
 }

@@ -4,7 +4,7 @@ namespace bskills.commands
 
 pub fn Context.print_prune_tip(ctx: Context) needs { std.sys.Stdio } {
     let palette = ctx.console.palette
-    ctx.console.print_line("  ${palette.start_dim()}Tip: To remove verified deleted skills, run${palette.reset()} ${palette.start_text()}npx skills update -p --prune${palette.reset()}")
+    ctx.console.print_line("  ${palette.start_dim()}Tip: To remove verified deleted skills, run${palette.reset()} ${palette.start_text()}bskills update -p --prune${palette.reset()}")
 }
 
 /// Handles the skills `deleted` that `source` no longer has. `lock` is the lock of the scope, when

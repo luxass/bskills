@@ -100,7 +100,7 @@ pub fn Context.update_scope(mut ctx: Context, mut run: UpdateRun) -> u64 needs {
 priv fn Context.print_nothing_to_update(ctx: Context, global: bool) needs { std.sys.Stdio } {
     let palette = ctx.console.palette
     ctx.say_dim(if global { "No global skills tracked in lock file." } else { "No project skills to update." })
-    ctx.console.print_line("${palette.start_dim()}Install ${if global { "" } else { "project " }}skills with${palette.reset()} ${palette.start_text()}npx skills add <package>${if global { " -g" } else { "" }}${palette.reset()}")
+    ctx.console.print_line("${palette.start_dim()}Install ${if global { "" } else { "project " }}skills with${palette.reset()} ${palette.start_text()}bskills add <package>${if global { " -g" } else { "" }}${palette.reset()}")
 }
 
 /// Sorts `selected` by the way to update, and reports the skills that cannot be checked as skipped.

@@ -196,7 +196,7 @@ priv fn check_single_match(count: u64, names: Vec<str>, search: UseSearch) fails
         fail bskills.core.Diag {
             code: "SKILLS_MULTIPLE_SKILLS_IN_SOURCE",
             why: "This source contains multiple skills. Specify exactly one skill:\n  - ${std.text.join(shown, "\n  - ")}",
-            fix: "Examples:\n  skills use ${search.source}@${shown[0]}\n  skills use ${search.source} --skill ${shown[0]}",
+            fix: "Examples:\n  bskills use ${search.source}@${shown[0]}\n  bskills use ${search.source} --skill ${shown[0]}",
         }
     }
     if count > 1 { fail bskills.core.diag("SKILLS_AMBIGUOUS_SKILL_SELECTOR", "Skill selector \"${selector}\" matched multiple skills.") }

@@ -1,9 +1,8 @@
-/// Creates a skill: `skills init`. Mirrors upstream's `src/commands/init.ts`.
+/// Creates a skill: `bskills init`. Mirrors upstream's `src/commands/init.ts`.
 namespace bskills.commands
 
 pub fn run_init(mut ctx: Context, args: Vec<str>) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
     let parsed = verify_args(args, [])?
-    ctx.print_logo()
     ctx.console.print_line()
     init_skill(ctx, if parsed.positionals.len() > 0 { parsed.positionals[0].clone() } else { "" })?
     0
@@ -43,8 +42,8 @@ priv fn init_skill(ctx: Context, name: str)
           2. Update the ${text}name${reset} and ${text}description${reset} in the frontmatter
 
         ${dim}Publishing:${reset}
-          ${dim}GitHub:${reset}  Push to a repo, then ${text}npx skills add <owner>/<repo>${reset}
-          ${dim}URL:${reset}     Host the file, then ${text}npx skills add https://example.com/${url_path}${reset}
+          ${dim}GitHub:${reset}  Push to a repo, then ${text}bskills add <owner>/<repo>${reset}
+          ${dim}URL:${reset}     Host the file, then ${text}bskills add https://example.com/${url_path}${reset}
 
         Browse existing skills for inspiration at ${text}https://skills.sh/${reset}
 

@@ -243,7 +243,7 @@ pub fn build_reinstall_commands(source: str, skills: Vec<ReinstallSkill>, is_glo
         if names.len() == 0 { continue }
         let copy = if group[0].is_copy { " --copy" } else { "" }
         let scope = if is_global { " -g" } else { "" }
-        result.commands.push("npx skills add ${quoted_source} --skill ${std.text.join(names, " ")}${rename}${copy}${scope} -y")
+        result.commands.push("bskills add ${quoted_source} --skill ${std.text.join(names, " ")}${rename}${copy}${scope} -y")
     }
     result
 }

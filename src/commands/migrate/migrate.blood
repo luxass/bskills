@@ -1,4 +1,4 @@
-/// Copies legacy agent skills into `.agents/skills`: `skills migrate`. Mirrors upstream's
+/// Copies legacy agent skills into `.agents/skills`: `bskills migrate`. Mirrors upstream's
 /// `src/commands/migrate.ts`.
 ///
 /// A plan is made first and then carried out. Nothing here deletes a folder: a legacy copy stays,

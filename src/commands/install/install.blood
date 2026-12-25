@@ -1,5 +1,5 @@
-/// Restores skills from `skills-lock.json`: `skills install`. With a source it
-/// works like `skills add`, unless `lock_only` is set, as for the old `experimental_install`.
+/// Restores skills from `skills-lock.json`: `bskills install`. With a source it
+/// works like `bskills add`, unless `lock_only` is set, as for the old `experimental_install`.
 /// Mirrors upstream's `src/commands/install.ts`; the restore is in `restore_from_lock.blood`.
 namespace bskills.commands
 
@@ -34,7 +34,6 @@ pub fn run_install(mut ctx: Context, args: Vec<str>, lock_only: bool) -> u8 need
     if !lock_only && parse_add_options(args).sources.len() > 0 { return run_add(mut ctx, args)? }
     let options = parse_install_options(args)?
     ctx.load_config(args)?
-    ctx.print_logo()
     ctx.console.rail_warnings = true
     ctx.restore_from_lock(options)?
 }

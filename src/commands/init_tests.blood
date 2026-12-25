@@ -1,6 +1,6 @@
 namespace bskills.commands
 
-/// Runs `skills init` in `cwd` and answers what it has printed so far.
+/// Runs `bskills init` in `cwd` and answers what it has printed so far.
 priv fn init_in(cwd: str, args: Vec<str>) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { bskills.core.Diag, std.sys.IoError, std.Malformed } {
     let ctx = new_context(args, cwd, "1.0.0")?
@@ -76,8 +76,8 @@ test "should initialize a skill and create SKILL.md" {
               2. Update the name and description in the frontmatter
 
             Publishing:
-              GitHub:  Push to a repo, then npx skills add <owner>/<repo>
-              URL:     Host the file, then npx skills add https://example.com/my-test-skill/SKILL.md
+              GitHub:  Push to a repo, then bskills add <owner>/<repo>
+              URL:     Host the file, then bskills add https://example.com/my-test-skill/SKILL.md
 
             Browse existing skills for inspiration at https://skills.sh/
 

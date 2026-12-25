@@ -6,25 +6,25 @@ namespace bskills.commands
 priv fn use_help() -> str {
     let agents = std.text.join(bskills.agents.get_use_supported_agents(), ", ")
     std.text.join([
-        "Usage: skills use <source>[@<skill>] [options]",
+        "Usage: bskills use <source>[@<skill>] [options]",
         "",
         "Generate a prompt for using one skill without installing it.",
         "",
         "Options:",
         "  -s, --skill <skill>   Select the skill to use",
         "  -a, --agent <agent>   Start one supported agent interactively (${agents})",
-        "  --full-depth          Search nested directories like skills add --full-depth",
+        "  --full-depth          Search nested directories like bskills add --full-depth",
         "  --bypass-audit        Skip skills.sh security audit checks",
         "  -h, --help            Show this help message",
         "",
         "Examples:",
-        "  skills use vercel-labs/agent-skills@web-design-guidelines | claude",
-        "  skills use vercel-labs/agent-skills --skill web-design-guidelines --agent claude-code",
-        "  skills use vercel-labs/agent-skills@web-design-guidelines --agent codex",
+        "  bskills use vercel-labs/agent-skills@web-design-guidelines | claude",
+        "  bskills use vercel-labs/agent-skills --skill web-design-guidelines --agent claude-code",
+        "  bskills use vercel-labs/agent-skills@web-design-guidelines --agent codex",
     ], "\n")
 }
 
-/// The command line of `skills use`.
+/// The command line of `bskills use`.
 @derive(Eq, Show)
 priv struct UseOptions {
     sources: Vec<str>,
@@ -54,9 +54,9 @@ priv fn parse_use_options(args: Vec<str>) -> UseOptions {
     let known = bskills.agents.get_agent_ids()
     let invalid: Vec<str> = [id.clone() for id in agents if id != "*" && !known.contains(id)]
     if agents.contains("*") {
-        errors.push(bskills.core.diag("SKILLS_USE_AGENT_WILDCARD", "skills use --agent does not support '*'; specify exactly one agent."))
+        errors.push(bskills.core.diag("SKILLS_USE_AGENT_WILDCARD", "bskills use --agent does not support '*'; specify exactly one agent."))
     }
-    if agents.len() > 1 { errors.push(bskills.core.diag("SKILLS_USE_MULTIPLE_AGENTS", "skills use --agent accepts exactly one agent.")) }
+    if agents.len() > 1 { errors.push(bskills.core.diag("SKILLS_USE_MULTIPLE_AGENTS", "bskills use --agent accepts exactly one agent.")) }
     if invalid.len() > 0 { errors.push(bskills.config.invalid_agents(invalid, known)) }
     UseOptions {
         sources: parsed.positionals.clone(),

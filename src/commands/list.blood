@@ -1,4 +1,4 @@
-/// Lists the installed skills: `skills list`. Mirrors upstream's `src/commands/list.ts`.
+/// Lists the installed skills: `bskills list`. Mirrors upstream's `src/commands/list.ts`.
 namespace bskills.commands
 
 /// Longer lines about a skill's agents and source become two.

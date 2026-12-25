@@ -54,7 +54,7 @@ pub fn check_commit_policy(
             fail bskills.core.Diag {
                 code: "SKILLS_COMMIT_UNVERIFIED",
                 why: "GitHub has not verified the signature on ${commit}.${hint}",
-                fix: "Pin a GitHub-verified commit or check your policy with `skills config get git.verifiedOnly`.",
+                fix: "Pin a GitHub-verified commit or check your policy with `bskills config get git.verifiedOnly`.",
             }
         }
         if minutes == 0 { return sha }

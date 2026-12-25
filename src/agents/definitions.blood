@@ -48,7 +48,7 @@ pub struct AgentSpec {
     pub global_reads_canonical: bool = true,
     /// Lets a non-interactive project install create a missing skills folder.
     pub create_project_skills_dir_by_default: bool = false,
-    /// The program that `skills use --agent <id>` starts.
+    /// The program that `bskills use --agent <id>` starts.
     pub use_command: Option<str> = .None,
     /// Skips the one-time offer to install `find-skills`.
     pub exclude_from_find_skills: bool = false,
@@ -202,7 +202,7 @@ pub fn get_subagent_agents() -> Vec<str> { agent_ids_where({ spec => spec.has_su
 
 pub fn get_own_canonical_agents() -> Vec<str> { agent_ids_where({ spec => spec.owns_canonical_dir }) }
 
-/// The agents that `skills use --agent` can start.
+/// The agents that `bskills use --agent` can start.
 pub fn get_use_supported_agents() -> Vec<str> { agent_ids_where({ spec => spec.use_command is .Some(_) }) }
 
 /// Each agent's own skills folder. Project-only agents are left out of the global list.

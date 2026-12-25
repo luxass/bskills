@@ -12,7 +12,7 @@ priv fn add_test_skill(skills_dir: str, name: str) needs { std.sys.Fs } fails { 
     write_file("${skills_dir}/${name}/SKILL.md", "---\nname: ${name}\ndescription: A skill\n---\n# ${name}\n")?
 }
 
-/// Runs `skills list` in `/work`.
+/// Runs `bskills list` in `/work`.
 priv fn list_here(args: Vec<str>) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
     let ctx = new_context(args, "/work", "1.0.0")?
     run_list(mut ctx, args)?
@@ -101,7 +101,7 @@ test "should include list examples in help" {
     provide { std.sys.Env.Fixed(list_env()?), std.sys.Stdio.Capture } {
         print_help(bskills.ui.new_console([]))?
         let out = std.sys.Stdio.Capture.stdout_text()?
-        for example in ["skills list", "skills ls -g", "skills ls -a claude-code"] { assert out.contains(example) }
+        for example in ["bskills list", "bskills ls -g", "bskills ls -a claude-code"] { assert out.contains(example) }
     }
 }
 

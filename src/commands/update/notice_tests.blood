@@ -31,14 +31,14 @@ test "counts global GitHub skills whose folder hash changed upstream" {
         std.sys.Stdio.Capture.set_tty(true)
         // The last skill has no hash of a GitHub tree, so it cannot be compared.
         lock_globally([("a", "owner/repo", sha("1")), ("b", "owner/repo", sha("2")), ("c", "owner/repo", sha("3"))], r#","d":{"source":"owner/repo","sourceType":"git","skillPath":"skills/d/SKILL.md","skillFolderHash":"abc"}"#)?
-        assert update_notice(true, "/project", []) == .Some("2 global skills have new updates. Run `npx skills update -g` to update them.")
+        assert update_notice(true, "/project", []) == .Some("2 global skills have new updates. Run `bskills update -g` to update them.")
         // One anonymous request for each repository and branch.
         let requests = http.ClientStubCtrl.requests()
         assert requests.len() == 1
         assert requests[0].url == "https://api.github.com/repos/owner/repo/git/trees/HEAD?recursive=1"
         assert !requests[0].headers.contains("authorization")
         // Skills that the running install writes do not count.
-        assert update_notice(true, "/project", ["b"]) == .Some("1 global skill has new updates. Run `npx skills update -g` to update them.")
+        assert update_notice(true, "/project", ["b"]) == .Some("1 global skill has new updates. Run `bskills update -g` to update them.")
     }
 }
 
@@ -58,7 +58,7 @@ test "compares project skills against the tree at their locked commit" {
         std.sys.Stdio.Capture.set_tty(true)
         let rows: Vec<str> = ["\"${name}\":{\"source\":\"owner/repo\",\"sourceType\":\"github\",\"skillPath\":\"skills/${name}/SKILL.md\",\"commit\":\"${sha("c")}\",\"computedHash\":\"x\"}" for name in ["a", "b"]]
         write_file("/project/skills-lock.json", "{\"version\":2,\"skills\":{${std.text.join(rows, ",")}}}")?
-        assert update_notice(false, "/project", []) == .Some("1 project skill has new updates. Run `npx skills update -p` to update them.")
+        assert update_notice(false, "/project", []) == .Some("1 project skill has new updates. Run `bskills update -p` to update them.")
         assert http.ClientStubCtrl.request_count() == 2
     }
 }

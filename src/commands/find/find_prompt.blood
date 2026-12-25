@@ -1,4 +1,4 @@
-/// The search prompt of `skills find`: it searches while the user types. The state and its lines
+/// The search prompt of `bskills find`: it searches while the user types. The state and its lines
 /// come first and touch no terminal; `pick_skill` runs them.
 namespace bskills.commands
 

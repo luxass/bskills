@@ -64,6 +64,5 @@ pub fn Context.print_removals(ctx: Context, results: Vec<RemoveSkillResult>, tar
         ctx.console.log_error(palette.red("Failed to remove ${bskills.ui.pluralize(failed.len(), "skill")}"))
         for result in failed { ctx.console.diagnostic_detail("  ${palette.red("✗")} ${result.skill}: ${result.error.clone() ?? ""}") }
     }
-    ctx.console.print_line()
     ctx.console.outro(palette.green("Done!"))
 }

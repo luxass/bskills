@@ -43,7 +43,7 @@ priv fn unsupported_layout(file: str) -> bskills.core.Diag {
     bskills.core.Diag {
         code: "SKILLS_CONFIG_PARSE_ERROR",
         why: "Cannot change ${file} without damaging its layout.",
-        fix: "Open it with `skills config edit` and change the key by hand.",
+        fix: "Open it with `bskills config edit` and change the key by hand.",
     }
 }
 

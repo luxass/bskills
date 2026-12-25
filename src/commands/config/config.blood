@@ -1,4 +1,4 @@
-/// Runs `skills config` and changes config files: `config set` and `config unset`. Mirrors
+/// Runs `bskills config` and changes config files: `config set` and `config unset`. Mirrors
 /// upstream's `src/commands/config.ts`.
 namespace bskills.commands
 
@@ -87,7 +87,7 @@ priv fn Context.config_set(ctx: Context, parsed: ParsedArgs, words: Vec<str>) ->
     if git.verified_only == .Some(false) {
         ctx.console.warn(bskills.security.unverified_commit_age())
     } else {
-        ctx.console.print_result("GitHub verification is required because commit dates can be backdated. Check with `skills config get git.verifiedOnly`.")?
+        ctx.console.print_result("GitHub verification is required because commit dates can be backdated. Check with `bskills config get git.verifiedOnly`.")?
     }
     0
 }

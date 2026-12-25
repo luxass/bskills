@@ -34,11 +34,9 @@ test "clack nostics rendering: routes warnings into the Clack rail on stderr" {
         assert std.sys.Stdio.Capture.stdout_text()? == ""
         let lines: Vec<str> = [line.clone() for line in std.sys.Stdio.Capture.stderr_text()?.split("\n") if line != ""]
         assert lines == [
-            "│",
-            "▲  [SKILLS_AUDIT_FLAGGED] Security audits on skills.sh flag agent-browser: Snyk: medium risk",
-            "│  ╰▶ fix: Review the findings before an agent uses it: https://skills.sh/a",
-            "│",
-            "│  Snyk · 2 issues",
+            "  ! [SKILLS_AUDIT_FLAGGED] Security audits on skills.sh flag agent-browser: Snyk: medium risk",
+            "    ╰▶ fix: Review the findings before an agent uses it: https://skills.sh/a",
+            "    Snyk · 2 issues",
         ]
     }
 }
@@ -50,7 +48,7 @@ test "clack nostics rendering: indents multiline diagnostics under └ in errorO
         let text = console.palette.format_diag(d)
         console.error_outro(text)
         console.outro("Line one\nLine two")
-        assert std.sys.Stdio.Capture.stdout_text()? == "│\n└  [SKILLS_INVALID_AGENTS] Invalid agents: claud\n   ╰▶ fix: Did you mean claude-code?\n   Valid agents: claude-code, codex\n\n│\n└  Line one\n   Line two\n\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == "\n  [SKILLS_INVALID_AGENTS] Invalid agents: claud\n  ╰▶ fix: Did you mean claude-code?\n  Valid agents: claude-code, codex\n\n  Line one\n  Line two\n"
         assert std.sys.Stdio.Capture.stderr_text()? == ""
         console.quiet = true
         console.error_outro(text)
@@ -81,7 +79,7 @@ test "quiet output keeps results, warnings and errors" {
         console.security_note("risk", "Title")
         console.print_result("{}")?
         assert std.sys.Stdio.Capture.stdout_text()? == "{}\n"
-        assert std.sys.Stdio.Capture.stderr_text()? == "│\n▲  careful\n│\n◇  Title\n│    risk\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "  ! careful\n\n  Title\n    risk\n"
     }
 }
 
@@ -96,40 +94,29 @@ test "JSON output keeps everything else off standard output" {
         spinner.stop("d")
         console.print_result("[]")?
         assert std.sys.Stdio.Capture.stdout_text()? == "[]\n"
-        assert std.sys.Stdio.Capture.stderr_text()? == "┌  a\n│\n◆  b\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "\n  a\n  ✓ b\n"
     }
 }
 
-test "a note is a box around its lines" {
-    let lines = note_lines(Palette { enabled: true }, "body\nlonger body", "Title", 80)
-    assert lines == [
-        "\x1b[90m│\x1b[39m",
-        "\x1b[32m◇\x1b[39m  \x1b[0mTitle\x1b[0m \x1b[90m───────╮\x1b[39m",
-        "\x1b[90m│\x1b[39m               \x1b[90m│\x1b[39m",
-        "\x1b[90m│\x1b[39m  body         \x1b[90m│\x1b[39m",
-        "\x1b[90m│\x1b[39m  longer body  \x1b[90m│\x1b[39m",
-        "\x1b[90m│\x1b[39m               \x1b[90m│\x1b[39m",
-        "\x1b[90m├───────────────╯\x1b[39m",
-    ]
+test "a note is a title with its lines below" {
+    provide { std.sys.Stdio.Capture, FixedTty(80, 24) } {
+        plain_console().note("body\nlonger body", "Title")
+        assert std.sys.Stdio.Capture.stdout_text()? == "\n  Title\n    body\n    longer body\n\n"
+    }
 }
 
-test "a select draws Clack's lines" {
+test "a select shows its choices, and then only the answer" {
     let choices: Vec<Choice> = [Choice { value: "a", label: "Alpha", hint: "h" }, Choice { value: "b", label: "Beta", hint: "g" }]
     let prompt = new_select("Pick", choices, "")
-    let palette = Palette { enabled: true }
-    assert list_frame(prompt, palette, ScreenSize {}) == [
-        "\x1b[36m◆\x1b[39m  Pick",
-        "\x1b[36m│\x1b[39m  \x1b[32m●\x1b[39m Alpha \x1b[2m(h)\x1b[22m",
-        "\x1b[36m│\x1b[39m  \x1b[2m○\x1b[22m \x1b[2mBeta\x1b[22m",
-        "\x1b[36m│\x1b[39m  \x1b[2m↑/↓\x1b[22m to navigate • \x1b[2mEnter:\x1b[22m confirm",
-        "\x1b[36m└\x1b[39m",
-    ]
+    let palette = Palette { enabled: false }
+    assert list_frame(prompt, palette, ScreenSize {}) == ["  ? Pick", "  › ● Alpha  h", "    ○ Beta", "    ↑↓ move · enter confirm"]
     let cancelled = new_select("Pick", choices, "")
     assert press_list_key(mut cancelled, .Ctrl { letter: "c" })
-    assert list_frame(cancelled, palette, ScreenSize {}) == ["\x1b[31m■\x1b[39m  Pick", "\x1b[90m│\x1b[39m  \x1b[9m\x1b[2mAlpha\x1b[22m\x1b[29m", "\x1b[90m│\x1b[39m"]
+    assert list_frame(cancelled, palette, ScreenSize {}) == ["  ✗ Pick  cancelled"]
     assert press_list_key(mut prompt, .Up)
     assert press_list_key(mut prompt, .Enter)
-    assert list_frame(prompt, palette, ScreenSize {}) == ["\x1b[32m◇\x1b[39m  Pick", "\x1b[90m│\x1b[39m  \x1b[2mBeta\x1b[22m"]
+    assert list_frame(prompt, palette, ScreenSize {}) == ["  ✓ Pick  Beta"]
+    assert list_frame(new_confirm("Sure?", false), palette, ScreenSize {}) == ["  ? Sure?  ○ Yes / ● No"]
 }
 
 test "a required multiselect refuses an empty answer" {
@@ -137,9 +124,9 @@ test "a required multiselect refuses an empty answer" {
     let palette = Palette { enabled: false }
     assert press_list_key(mut prompt, .Enter)
     assert prompt.status is .Active
-    assert std.text.join(list_frame(prompt, palette, ScreenSize {}), "\n").contains("└  Please select at least one option.")
+    assert std.text.join(list_frame(prompt, palette, ScreenSize {}), "\n").contains("  ! Select at least one option.")
     assert press_list_key(mut prompt, .Space)
-    assert list_frame(prompt, palette, ScreenSize {})[1] == "│  ◼ Project"
+    assert list_frame(prompt, palette, ScreenSize {})[1] == "  › ◉ Project"
     assert press_list_key(mut prompt, .Text { text: "i" })
     assert prompt.ticked == ["global"]
     assert press_list_key(mut prompt, .Text { text: "a" })
@@ -177,6 +164,43 @@ test "a spinner on a terminal is replaced by its last message" {
         spinner.start("Loading...")
         spinner.message("Still loading")
         spinner.stop("Done")
-        assert std.sys.Stdio.Capture.stdout_text()? == "│\n\r\x1b[K◒  Loading\r\x1b[K◒  Still loading\r\x1b[K◇  Done\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == "\r\x1b[K  ⠋ Loading\r\x1b[K  ⠋ Still loading\r\x1b[K  ✓ Done\n"
+    }
+}
+
+priv fn failing_work() -> u64 fails { bskills.core.Diag } { fail bskills.core.diag("SKILLS_X", "Bad") }
+
+priv fn fail_while_busy(spinner: Spinner) -> u64 needs { std.sys.Stdio, std.tasks.Tasks } fails { bskills.core.Diag } {
+    spinner.while_busy() { failing_work()? }
+}
+
+test "a spinner moves while the work runs, and only on a terminal" {
+    provide { std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let hidden = plain_console().spinner()
+        hidden.start("Fetching")
+        assert hidden.while_busy() { 7u64 } == 7
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        std.sys.Stdio.Capture.set_tty(true)
+        let spinner = plain_console().spinner()
+        spinner.start("Fetching…")
+        let answer = spinner.while_busy() {
+            std.tasks.sleep(std.time.millis(200)) catch { std.tasks.Cancelled { .. } => {} }
+            7u64
+        }
+        assert answer == 7
+        spinner.stop("Fetched")
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        assert text.contains("  ⠋ Fetching…\r\x1b[K  ⠙ Fetching…")
+        assert text.ends_with("\r\x1b[K  ✓ Fetched\n")
+    }
+}
+
+test "a spinner lets a failure of the work through" {
+    provide { std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        std.sys.Stdio.Capture.set_tty(true)
+        let spinner = plain_console().spinner()
+        spinner.start("Fetching")
+        let result: Result<u64, bskills.core.Diag> = try fail_while_busy(spinner)
+        assert result is .Err(_)
     }
 }

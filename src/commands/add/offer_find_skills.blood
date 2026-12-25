@@ -30,7 +30,7 @@ priv fn Context.ask_for_find_skills(mut ctx: Context, options: AddOptions, agent
     ctx.dismiss_find_skills()?
     let .Some(wants) = answer else { return 0 }
     if !wants {
-        ctx.console.log_message(palette.dim("You can install it later with: npx skills add vercel-labs/skills@find-skills"))
+        ctx.console.log_message(palette.dim("You can install it later with: bskills add vercel-labs/skills@find-skills"))
         return 0
     }
     let chosen: Vec<str> = [id.clone() for id in agents if !agent_has(id, { spec => spec.exclude_from_find_skills })]

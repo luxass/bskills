@@ -71,12 +71,10 @@ pub fn Context.plan_sync(mut ctx: Context, options: SyncOptions) -> SyncPlan nee
     if frozen { ctx.check_frozen_sync(plan)? }
     if !plan.has_installs() && plan.stale.len() == 0 {
         ctx.sync_gitignore(gitignore, frozen, plan.lock, GitignorePlan { dry_run: options.dry_run })
-        console.print_line()
         console.outro(palette.yellow("Nothing to sync."))
         fail SyncEnded { status: 0 }
     }
 
-    console.print_line()
     console.note(std.text.join(ctx.sync_summary(plan, options.dry_run)?, "\n"), "Sync Summary")
     plan
 }
@@ -88,13 +86,13 @@ priv fn Context.find_sync_candidates(ctx: Context, options: SyncOptions) -> Sync
     console.print_line()
     if ctx.running_agent is .Some(agent) {
         console.agent_detected_note(agent, "installing")
-    } else { console.intro(palette.bg_cyan(palette.black(" skills sync "))) }
+    }
 
     let spinner = console.spinner()
     spinner.start("Scanning node_modules for skills…")
     let discovery = discover_package_skills(ctx.host.cwd, options.recursive)?
     if discovery.errors.len() > 0 {
-        spinner.stop(palette.red("Could not discover skills from package.json"))
+        spinner.fail_with("Could not discover skills from package.json")
         for error in discovery.errors { console.log_error(palette.format_diag(error)) }
         console.error_outro(palette.red("Fix the package.json error and run sync again."))
         fail SyncEnded { status: 1 }

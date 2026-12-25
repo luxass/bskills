@@ -15,7 +15,7 @@ priv fn search_routes(answers: Vec<(str, Vec<(str, str, str, u64)>)>) -> http.Cl
     config.with_default_reply(.Ok { status: 200, body: [b for b in std.bytes.of_str("{\"skills\":[]}")] })
 }
 
-/// The outcome of `skills find` with `args`, for a user whose input is not a terminal.
+/// The outcome of `bskills find` with `args`, for a user whose input is not a terminal.
 priv struct FindRun {
     status: u8,
     out: str,
@@ -50,7 +50,7 @@ test "an unknown option shows the usage and sends no request" {
         let ran = find_here(["react", "--not-a-real-flag"], search_routes([]))?
         assert ran.status == 1
         assert ran.err.contains("Unknown option: --not-a-real-flag")
-        assert ran.err.contains("Usage: npx skills find <query> [--owner <owner>]")
+        assert ran.err.contains("Usage: bskills find <query> [--owner <owner>]")
         assert ran.urls == []
     }
 }
@@ -158,7 +158,7 @@ test "without a query and a terminal, find explains how to search" {
     provide { std.tasks.PoolTasks } {
         let ran = find_here([], search_routes([]))?
         assert ran.status == 0
-        assert ran.out.contains("npx skills find [query] [--owner <owner>]")
+        assert ran.out.contains("bskills find [query] [--owner <owner>]")
         assert ran.urls == []
     }
 }

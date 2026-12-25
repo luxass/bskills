@@ -1,4 +1,4 @@
-/// The commented file that `skills config init` writes.
+/// The commented file that `bskills config init` writes.
 namespace bskills.config
 
 /// The global file, after the line that names the schema.

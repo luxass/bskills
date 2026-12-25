@@ -49,7 +49,8 @@ priv fn SourceFetcher.fetch_submodules(mut f: SourceFetcher, mut spinner: bskill
     for path in missing { f.fetched_submodules.push(path.clone()) }
     spinner.message("Fetching submodules…")
     let wanted = bskills.sources.SubmoduleOptions { paths: if is_all { .None } else { .Some(missing) } }
-    if !bskills.sources.fetch_submodules(f.clones, dir, wanted, mut f.warnings) {
+    let is_fetched = spinner.while_busy() { bskills.sources.fetch_submodules(f.clones, dir, wanted, mut f.warnings) }
+    if !is_fetched {
         f.submodules_failed = true
         std.sys.Stdio.eprintln(bskills.sources.SUBMODULES_FAILED_WARNING)
         if !is_all { bskills.sources.fetch_submodules(f.clones, dir, bskills.sources.SubmoduleOptions { }, mut f.warnings) }
@@ -153,7 +154,7 @@ pub fn SourceFetcher.checked_commit(mut f: SourceFetcher, dir: str, url: str, gi
 pub fn SourceFetcher.clone_and_discover(mut f: SourceFetcher, mut spinner: bskills.ui.Spinner, parsed: bskills.core.ParsedSource, options: ResolveOptions, is_started: bool) -> ResolvedSkills
     needs { CommandServices } fails { bskills.core.Diag } {
     if is_started { spinner.message("Cloning repository…") } else { spinner.start("Cloning repository…") }
-    let dir = f.clone_source(parsed, options)?
+    let dir = spinner.while_busy() { f.clone_source(parsed, options)? }
     let resolved: Result<ResolvedSkills, bskills.core.Diag> = try f.read_clone(mut spinner, dir, parsed, options)
     match move resolved {
         .Ok(found) => found,

@@ -816,7 +816,7 @@ priv fn has_control_or_line_break(text: str) -> bool {
     false
 }
 
-/// Reads the source argument of `skills add`, where `https://host/path#@skill` also names a skill of
+/// Reads the source argument of `bskills add`, where `https://host/path#@skill` also names a skill of
 /// a well-known host.
 pub fn parse_add_source(input: str) -> bskills.core.ParsedSource needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
     let hash: u64 = find_any(input, 0, "#")

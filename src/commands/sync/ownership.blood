@@ -1,5 +1,5 @@
 /// What sync may replace or remove: only what it installed itself, never the folders of
-/// `skills add` or of the user.
+/// `bskills add` or of the user.
 namespace bskills.commands
 
 /// Where a skill can be: the shared folder and the folders of agents, each once.
@@ -74,7 +74,7 @@ priv fn Context.is_unmanaged_dir(ctx: Context, path: str, entry: Option<bskills.
 pub fn Context.blocked_reason(ctx: Context, name: str, agents: Vec<str>, entry: Option<bskills.lock.LocalLockEntry>) -> Option<str>
     needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
     if entry is .Some(locked) {
-        if !is_owned_by_sync(locked) { return .Some("installed with `skills add` from ${bskills.skills.sanitize_metadata(locked.source)}") }
+        if !is_owned_by_sync(locked) { return .Some("installed with `bskills add` from ${bskills.skills.sanitize_metadata(locked.source)}") }
     }
     let places = ctx.skill_destinations(name, agents)?
     for path in places.all { if ctx.foreign_reason(path, places.shared, entry) is .Some(reason) { return .Some(reason) } }

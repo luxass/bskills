@@ -82,7 +82,7 @@ priv const CONFIG_KEY_PATHS: [str; 20] = [
 
 priv fn top_level_keys() -> Vec<str> { [key.clone() for key in TOP_LEVEL_KEYS] }
 
-/// The keys that `skills config` accepts, with a dot before a nested key.
+/// The keys that `bskills config` accepts, with a dot before a nested key.
 pub fn config_key_paths() -> Vec<str> { [key.clone() for key in CONFIG_KEY_PATHS] }
 
 /// Whether only the global config may set `key`, so that a cloned project cannot.

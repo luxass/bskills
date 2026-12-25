@@ -1,4 +1,4 @@
-/// Prints a prompt for one skill without installing it, or starts an agent with it: `skills use`.
+/// Prints a prompt for one skill without installing it, or starts an agent with it: `bskills use`.
 /// Mirrors upstream's `src/commands/use.ts`.
 namespace bskills.commands
 
@@ -66,7 +66,7 @@ priv fn agent_unsupported(spec: bskills.agents.AgentSpec) -> bskills.core.Diag {
     bskills.core.Diag {
         code: "SKILLS_USE_AGENT_UNSUPPORTED",
         why: "Running ${spec.display_name} is not supported yet.",
-        fix: "Supported agents for skills use --agent: ${std.text.join(bskills.agents.get_use_supported_agents(), ", ")}",
+        fix: "Supported agents for bskills use --agent: ${std.text.join(bskills.agents.get_use_supported_agents(), ", ")}",
     }
 }
 

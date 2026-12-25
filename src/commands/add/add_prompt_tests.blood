@@ -127,7 +127,7 @@ test "lists the skill under every group with --list" {
         let r = run_cli(["add", "/repo", "--list"])?
         assert r.status == 0
         let known: Vec<str> = ["Available Skills", "Document Skills", "docx", "xlsx", "Office Tools", "General", "standalone"]
-        let lines: Vec<str> = [line.replace("│", "").replace("◇", "").trim().clone() for line in std.text.split(r.out, "\n")]
+        let lines: Vec<str> = [line.replace("✓", "").trim().clone() for line in std.text.split(r.out, "\n")]
         assert [line.clone() for line in lines if known.contains(line)] == ["Available Skills", "Document Skills", "docx", "xlsx", "Office Tools", "xlsx", "General", "standalone"]
     }
 }

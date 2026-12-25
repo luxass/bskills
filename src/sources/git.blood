@@ -106,9 +106,9 @@ priv fn auth_failed(url: str, remote: Option<GitHubRemote>, message: str) -> bsk
     let ssh_url: str = repo.ssh_url()
     let checks: str = "gh auth status -h ${repo.host} or ssh -T git@${repo.host}"
     if is_github_sso_auth_error(message) {
-        return bskills.core.diag("SKILLS_GIT_SAML_SSO_BLOCKED", "GitHub blocked HTTPS access to $shown because the organization enforces SAML SSO.\n  skills tried your existing git credentials and available fallbacks, but none succeeded.\n  - Re-authorize your GitHub credentials/app for that org's SSO policy\n  - Or rerun with SSH: skills add $ssh_url\n  - Verify access with: $checks")
+        return bskills.core.diag("SKILLS_GIT_SAML_SSO_BLOCKED", "GitHub blocked HTTPS access to $shown because the organization enforces SAML SSO.\n  skills tried your existing git credentials and available fallbacks, but none succeeded.\n  - Re-authorize your GitHub credentials/app for that org's SSO policy\n  - Or rerun with SSH: bskills add $ssh_url\n  - Verify access with: $checks")
     }
-    bskills.core.diag("SKILLS_GIT_AUTH_FAILED", "Could not access $shown.\n  - Check the repository URL. The repository may have been renamed or deleted.\n  - For private repos, ensure you have access\n  - Retry with SSH: skills add $ssh_url\n  - Check access with: $checks")
+    bskills.core.diag("SKILLS_GIT_AUTH_FAILED", "Could not access $shown.\n  - Check the repository URL. The repository may have been renamed or deleted.\n  - For private repos, ensure you have access\n  - Retry with SSH: bskills add $ssh_url\n  - Check access with: $checks")
 }
 
 /// `subpath` for `git sparse-checkout`, or `None` when it needs a full clone.
@@ -420,7 +420,7 @@ priv fn update_same_host_submodules(
         warnings.push(bskills.core.Diag {
             code: "SKILLS_SUBMODULE_OTHER_HOST",
             why: "Skipping Git submodule on a different host than the repository: ${format_submodule_warning_url(shown)}",
-            fix: "Run `skills config set -g git.submodules all` if you trust this repository",
+            fix: "Run `bskills config set -g git.submodules all` if you trust this repository",
         })
     }
     run_in_path_batches(git, dir, ["submodule", "update", "--depth", "1"], allowed)?

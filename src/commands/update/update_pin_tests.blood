@@ -112,7 +112,7 @@ test "only updates matching project skills from the selected source and tracked 
 
         let check = cli(root, ["check", "-p", "--source", "https://github.com/example/skills"])?
         assert check.status == 1
-        assert check.out.contains("2 skill(s) can be updated; run npx skills update with the same filters")
+        assert check.out.contains("2 skill(s) can be updated; run bskills update with the same filters")
         assert !check.out.contains("unselected has an update")
         assert std.sys.Fs.read_text(lock)? == before
 
@@ -164,7 +164,7 @@ test "suggests --source when a positional argument looks like a source" {
         add_team(root, ["-a", "universal"])?
         let r = cli(root, ["update", "-p", "-y", "owner/skills"])?
         assert r.status == 0
-        assert r.out.contains("npx skills update --source owner/skills")
+        assert r.out.contains("bskills update --source owner/skills")
     }
 }
 

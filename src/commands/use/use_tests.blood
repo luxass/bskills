@@ -15,7 +15,7 @@ priv struct UseRun {
     launched: Vec<Vec<str>> = [],
 }
 
-/// Runs `skills use` in `/work`. An agent that it starts ends at once with `agent_status`. An error
+/// Runs `bskills use` in `/work`. An agent that it starts ends at once with `agent_status`. An error
 /// is printed as the dispatch does it.
 priv fn use_here(args: Vec<str>, agent_status: u8 = 0) -> UseRun needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
     std.sys.Fs.make_dir_all("/work")?
@@ -49,10 +49,10 @@ priv fn temp_names() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } 
 priv fn error_lines(args: Vec<str>) -> Vec<str> { [error.why.clone() for error in parse_use_options(args).errors] }
 
 test "rejects wildcard, missing, invalid, and multiple agents" {
-    assert error_lines(["source", "--agent", "*"]) == ["skills use --agent does not support '*'; specify exactly one agent."]
+    assert error_lines(["source", "--agent", "*"]) == ["bskills use --agent does not support '*'; specify exactly one agent."]
     assert error_lines(["source", "--agent", "--skill", "web-design-guidelines"]) == ["--agent requires an agent name"]
     assert error_lines(["source", "--agent", "not-an-agent"]) == ["Invalid agents: not-an-agent"]
-    assert error_lines(["source", "--agent", "claude-code", "codex"]) == ["skills use --agent accepts exactly one agent."]
+    assert error_lines(["source", "--agent", "claude-code", "codex"]) == ["bskills use --agent accepts exactly one agent."]
 }
 
 test "use accepts agents that read .agents/skills" {
