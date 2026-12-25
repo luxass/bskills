@@ -1,0 +1,72 @@
+/// What `remove` reports, and to whom. Mirrors upstream's `tests/remove-telemetry-source.test.ts`.
+namespace bskills.commands
+
+/// Locks `entries`, each a name, a source and its type, in the project of `root`, and turns telemetry on.
+priv fn lock_reported(root: str, entries: Vec<(str, str, str)>) needs { std.sys.Fs, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    let members: Vec<str> = ["\"${name}\":{\"source\":\"${source}\",\"sourceType\":\"${kind}\",\"computedHash\":\"h\"}" for (name, source, kind) in entries]
+    write_file("$root/project/skills-lock.json", "{\"version\":2,\"skills\":{${std.text.join(members, ",")}}}")?
+    std.sys.Env.Test.set("DISABLE_TELEMETRY", "")
+}
+
+/// GitHub, where the repository `name` is public, and the telemetry server.
+priv fn public_repo(name: str) -> Vec<(str, str)> {
+    [("https://api.github.com/repos/$name", "{\"private\":false,\"full_name\":\"$name\"}"), (TELEMETRY.clone(), "")]
+}
+
+test "does not report a self-hosted source or look it up on the GitHub API" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(public_repo("team/app"))?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-remove-telemetry-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        lock_reported(root, [("a", "git@corp.example.com:team/app.git", "git")])?
+        assert cli(root, ["remove", "a", "-y"])?.status == 0
+        assert locked_names("$root/project")?.len() == 0
+        assert http.ClientStubCtrl.requests().len() == 0
+    }
+}
+
+test "skips sources that carry credentials or a query string" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(public_repo("owner/repo"))?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-remove-telemetry-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        lock_reported(root, [("a", "https://user:token@git.example.com/team/app.git", "git"), ("b", "https://git.example.com/team/app.git?token=abc", "gitlab"), ("c", "localhost", "well-known")])?
+        assert cli(root, ["remove", "a", "b", "c", "-y"])?.status == 0
+        assert locked_names("$root/project")?.len() == 0
+        assert urls_from(TELEMETRY) == []
+    }
+}
+
+test "makes no lookup and sends nothing when telemetry is disabled (#3060)" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(public_repo("owner/repo"))?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-remove-telemetry-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        lock_reported(root, [("a", "owner/repo", "github")])?
+        std.sys.Env.Test.set("DISABLE_TELEMETRY", "1")
+        assert cli(root, ["remove", "a", "-y"])?.status == 0
+        assert locked_names("$root/project")?.len() == 0
+        assert http.ClientStubCtrl.requests().len() == 0
+    }
+}
+
+test "still reports when telemetry is enabled" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(public_repo("owner/repo"))?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-remove-telemetry-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        lock_reported(root, [("a", "owner/repo", "github")])?
+        assert cli(root, ["remove", "a", "-y"])?.status == 0
+        let sent = urls_from(TELEMETRY)
+        assert sent.len() == 1
+        for part in ["event=remove", "source=owner%2Frepo"] { assert sent[0].contains(part) }
+    }
+}

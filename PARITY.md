@@ -26,9 +26,9 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `src/commands/find.test.ts` | 20 | 20 | ported | the install case checks the arguments for `add`, not a call to it |
 | `src/commands/init.test.ts` | 5 | 5 | ported |  |
 | `src/commands/list.test.ts` | 7 | 7 | ported |  |
-| `src/commands/migrate.test.ts` | 7 | 0 | pending |  |
+| `src/commands/migrate.test.ts` | 7 | 7 | ported | `sort_like_locale_compare` orders names with other than ASCII characters by code point |
 | `src/commands/notion-test.test.ts` | 11 | 11 | ported |  |
-| `src/commands/remove.test.ts` | 20 | 0 | pending |  |
+| `src/commands/remove.test.ts` | 20 | 20 | ported |  |
 | `src/commands/update/relocation.test.ts` | 2 | 2 | ported |  |
 | `src/commands/update/source.test.ts` | 12 | 12 | ported |  |
 | `src/commands/use.test.ts` | 9 | 9 | ported | launch cases use a stand-in for starting the agent program |
@@ -44,7 +44,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `src/ui/search-multiselect.test.ts` | 11 | 11 | ported |  |
 | `src/utils/gitignore.test.ts` | 9 | 9 | ported | the time limit became large inputs without a clock |
 | `src/utils/test-utils.test.ts` | 7 | 0 | n/a | tests upstream's vitest helpers |
-| `tests/agent-profile-paths.test.ts` | 2 | 0 | partial | install and list parts are tested in `installer_tests.blood`; removal and the API are not ported |
+| `tests/agent-profile-paths.test.ts` | 2 | 2 | ported | tested with the commands `add` and `remove`; the Node API is not ported |
 | `tests/antigravity-global-install.test.ts` | 14 | 14 | ported |  |
 | `tests/api.test.ts` | 34 | 29 | ported | the behavior that the CLI shares is in `src/commands/library_behavior_tests.blood`, for clone errors in `src/sources/git_tests.blood`, and for colliding names in `src/commands/add/add_option_tests.blood`. Five cases are n/a without the JavaScript API: `isDiagnostic`, cancellation in `install:start`, `dispose` during an install, a renamed duplicate with `duplicates: error`, and silence on a GitHub rate limit (the CLI warns, tested in `add_snapshot_tests`). The symlink case is ported too, but not counted, since it is a `unixOnly(` call. The CLI ignores `duplicates: error` and `symlinks: reject`, as upstream's CLI does |
 | `tests/blob-fallback-output.test.ts` | 5 | 5 | ported |  |
@@ -77,8 +77,8 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `tests/plugin-manifest-discovery.test.ts` | 11 | 11 | ported | time limits became large inputs without a clock |
 | `tests/private-repo-add-security.test.ts` | 5 | 5 | ported |  |
 | `tests/reasonix-agent.test.ts` | 4 | 4 | ported |  |
-| `tests/remove-telemetry-source.test.ts` | 4 | 0 | pending |  |
-| `tests/rename-telemetry.test.ts` | 9 | 8 | partial | the `add` half of the source name case is ported; the other half waits for `remove` |
+| `tests/remove-telemetry-source.test.ts` | 4 | 4 | ported | in `src/commands/remove_telemetry_tests.blood` |
+| `tests/rename-telemetry.test.ts` | 9 | 9 | ported |  |
 | `tests/rename.test.ts` | 3 | 3 | ported |  |
 | `tests/sanitize-terminal.test.ts` | 9 | 9 | ported | the archive path case is in `src/sources/archive_tests.blood`, without its time limit |
 | `tests/skill-discovery.test.ts` | 13 | 13 | ported |  |
@@ -93,10 +93,10 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `tests/telemetry-endpoints.test.ts` | 3 | 2 | ported | the exit-timer case is n/a: `flush` is a call, and leaves no timer behind |
 | `tests/update-discover-new.test.ts` | 12 | 12 | ported |  |
 | `tests/update-global-agent.test.ts` | 7 | 7 | ported |  |
-| `tests/update-lock-only-walk.test.ts` | 13 | 11 | partial | the two cases that remove a deleted skill wait for `remove`, which must keep the lock entry when a folder cannot be removed |
+| `tests/update-lock-only-walk.test.ts` | 13 | 13 | ported | the two deletion cases are in `src/commands/update/update_deletion_tests.blood` |
 | `tests/update-notice.test.ts` | 4 | 4 | ported |  |
 | `tests/update-placement.test.ts` | 3 | 3 | ported |  |
-| `tests/update.test.ts` | 36 | 35 | partial | removing a deleted skill after the prompt waits for `remove` |
+| `tests/update.test.ts` | 36 | 36 | ported | the deletion case is in `src/commands/update/update_deletion_tests.blood` |
 | `tests/use-security-audits.test.ts` | 7 | 7 | ported |  |
 | `tests/wellknown-eve.test.ts` | 5 | 5 | ported |  |
 | `tests/wellknown-provider.test.ts` | 33 | 33 | ported | the limit is an option; the case for the global setter is tested through `wellKnown.maxIndexSize` |
