@@ -121,7 +121,7 @@ test "reports the result for @$selector without downloading snapshots" {
             assert compact(r.out)? == "[{\"name\":\"${selector}\",\"status\":\"skipped\",\"reason\":\"${reason}\"}]"
             assert downloaded().len() == 0
             // Only the unknown skill needs a look at the whole repository.
-            assert r.err.contains("Repository cloned") == (status == 1)
+            assert clone_count() == (if status == 1 { 1 } else { 0 })
         }
     }
 }

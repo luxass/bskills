@@ -176,26 +176,24 @@ priv fn note_lines(palette: Palette, message: str, title: str, columns: u64) -> 
 }
 
 /// A line that shows what the command is doing. It does not move, and shows only on a terminal.
+/// It prints nothing with `--quiet` or `--json`.
 pub struct Spinner {
-    priv console_quiet: bool,
-    priv to_err: bool,
+    priv silent: bool,
     priv palette: Palette,
     priv running: bool = false,
     priv drawn: bool = false,
 }
 
 pub fn Console.spinner(console: Console) -> Spinner {
-    Spinner { console_quiet: console.quiet, to_err: console.json, palette: console.palette }
+    Spinner { silent: console.quiet || console.json, palette: console.palette }
 }
 
 priv fn Spinner.write(spinner: Spinner, text: str) needs { std.sys.Stdio } {
-    try {
-        if spinner.to_err { std.sys.Stdio.write_err_bytes(std.bytes.of_str(text))? } else { std.sys.Stdio.write_out(text)? }
-    } catch { std.sys.IoError { .. } => {} }
+    try { std.sys.Stdio.write_out(text)? } catch { std.sys.IoError { .. } => {} }
 }
 
 pub fn Spinner.start(mut spinner: Spinner, message: str) needs { std.sys.Stdio } {
-    if spinner.console_quiet { return }
+    if spinner.silent { return }
     spinner.write("${spinner.palette.gray("│")}\n")
     spinner.running = true
     spinner.message(message)
