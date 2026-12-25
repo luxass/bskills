@@ -7,7 +7,10 @@ wording can differ.
 Every upstream command works. Of upstream's 912 test cases, 878 are ported. The other 34 do not apply, mostly
 because they test the JavaScript API or npm packaging. [PARITY.md](PARITY.md) lists every file and the reasons.
 
-Not run yet: anything on macOS or Windows, and the live services skills.sh, vercel.com and Notion.
+Not run yet: anything on macOS or Windows, and the live services skills.sh and Notion.
+
+To try an install without a live service, run `node tools/skill-server.mjs` and then
+`bskills add http://127.0.0.1:4873`.
 
 Blood and its TLS are pre-alpha and unaudited. GitHub tokens pass through that TLS code.
 

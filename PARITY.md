@@ -6,14 +6,14 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | Upstream test file | Cases | Ported | State | Notes |
 | --- | ---: | ---: | --- | --- |
 | `cli-preview/preview.test.ts` | 4 | 0 | n/a | preview image tooling |
-| `e2e/api.e2e.ts` | 9 | 7 | ported | run by `tools/live-tests.mjs` through the CLI; the interop case (CLI and library on one project) and the type declarations are n/a, as the JavaScript API has no port; the well-known case has not run yet, since vercel.com was out of reach |
-| `e2e/blob.e2e.ts` | 2 | 2 | ported | run by `tools/live-tests.mjs`; not run yet, since skills.sh was out of reach |
+| `e2e/api.e2e.ts` | 9 | 7 | ported | run by `tools/live-tests.mjs` through the CLI; the interop case (CLI and library on one project) and the type declarations are n/a, as the JavaScript API has no port |
+| `e2e/blob.e2e.ts` | 2 | 2 | ported | run by `tools/live-tests.mjs`, with `tools/skill-server.mjs` in place of skills.sh; not run yet on this port, since raw.githubusercontent.com was out of reach |
 | `e2e/github.e2e.ts` | 7 | 7 | ported | run by `tools/live-tests.mjs` |
 | `e2e/notion.e2e.ts` | 7 | 7 | ported | run by `tools/live-tests.mjs` with a stand-in for `ntn`, as upstream does |
 | `e2e/npm.e2e.ts` | 3 | 3 | ported | run by `tools/live-tests.mjs` with a prepared `node_modules` in place of `npm install` |
 | `e2e/package.e2e.ts` | 8 | 0 | n/a | npm tarball |
 | `e2e/rename.e2e.ts` | 6 | 6 | ported | run by `tools/live-tests.mjs`; the `installSkills` case renames one skill per run |
-| `e2e/well-known.e2e.ts` | 3 | 3 | ported | run by `tools/live-tests.mjs`; not run yet, since vercel.com was out of reach |
+| `e2e/well-known.e2e.ts` | 3 | 3 | ported | run by `tools/live-tests.mjs`, with `tools/skill-server.mjs` in place of vercel.com |
 | `src/agents/definitions.test.ts` | 14 | 14 | ported | the `parseUseOptions` checks are in `src/commands/use_tests.blood` |
 | `src/agents/detect.test.ts` | 4 | 4 | ported |  |
 | `src/api/search.test.ts` | 3 | 2 | ported | tested on `fetch_search_matches`; the other case passes a cancellation signal to the JavaScript API, which has no port; `find` cancels its searches by ending their task scope |

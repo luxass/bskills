@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Runs upstream's e2e cases that apply to the CLI against any `skills` program, with live sources.
+// Runs upstream's e2e cases that apply to the CLI against any `skills` program. GitHub is live;
+// tools/skill-server.mjs stands in for skills.sh and for a website with skills.
 //
 //   node tools/live-tests.mjs [options] -- <program> [arguments]
 //   node tools/live-tests.mjs --skip-unreachable -- /tmp/bskills
@@ -20,7 +21,8 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { gzipSync } from 'node:zlib';
+
+import { FILE_SKILL, TAR_SKILL, ZIP_SKILL, skillText, startSkillServer, tarArchive } from './skill-server.mjs';
 
 const USAGE = `Usage: node tools/live-tests.mjs [options] -- <program> [arguments]
 
@@ -33,8 +35,7 @@ const USAGE = `Usage: node tools/live-tests.mjs [options] -- <program> [argument
 const SERVICES = {
   'github.com': 'https://github.com/anthropics/skills/info/refs?service=git-upload-pack',
   'api.github.com': 'https://api.github.com/rate_limit',
-  'skills.sh': 'https://skills.sh/api/search?q=pdf',
-  'vercel.com': 'https://vercel.com/.well-known/agent-skills/index.json',
+  'raw.githubusercontent.com': 'https://raw.githubusercontent.com/vercel-labs/agent-skills/HEAD/README.md',
 };
 const GITHUB = ['github.com', 'api.github.com'];
 
@@ -90,6 +91,10 @@ function runProgram(command, args, { cwd, env, check = true }) {
   });
 }
 
+function withLocalHosts(value) {
+  return ['127.0.0.1', 'localhost', value].filter(Boolean).join(',');
+}
+
 /** A throwaway user: a HOME of its own and an empty project. */
 class Sandbox {
   constructor(name) {
@@ -114,6 +119,9 @@ class Sandbox {
       NO_COLOR: '1',
       GIT_CONFIG_NOSYSTEM: '1',
       GIT_TERMINAL_PROMPT: '0',
+      // Some cases host a server.
+      NO_PROXY: withLocalHosts(process.env.NO_PROXY),
+      no_proxy: withLocalHosts(process.env.no_proxy),
       ...extra,
     };
   }
@@ -182,10 +190,6 @@ function skillName(dir) {
   const name = readFileSync(path, 'utf8').match(/^name:\s*["']?([^"'\n]+?)["']?\s*$/m)?.[1];
   assert.ok(name, `SKILL.md in ${dir} has no name`);
   return name;
-}
-
-function skillText(name, description = `The ${name} skill`) {
-  return `---\nname: ${name}\ndescription: ${description}\n---\n\n# ${name}\n\nLive test fixture.\n`;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -352,17 +356,39 @@ for (const repo of REPOS) {
 const BLOB_SOURCE = 'vercel-labs/agent-skills';
 const BLOB_SKILLS = ['web-design-guidelines', 'vercel-react-best-practices'];
 
-test('blob: installs from snapshots without cloning, identical to a git clone', [...GITHUB, 'skills.sh'], async () => {
+/** Adds a case where tools/skill-server.mjs stands in for skills.sh, with files from a fresh clone. */
+function snapshotTest(name, run) {
+  test(`blob: ${name}`, [...GITHUB, 'raw.githubusercontent.com'], async () => {
+    const box = new Sandbox('snapshots');
+    const repo = join(box.root, 'repo');
+    await runProgram('git', ['clone', '-q', '--depth', '1', `https://github.com/${BLOB_SOURCE}`, repo], { cwd: box.root, env: box.env() });
+    const server = await startSkillServer({ snapshotsOf: repo });
+    try {
+      await run({ server, env: { SKILLS_DOWNLOAD_URL: server.url } });
+    } finally {
+      await server.close();
+    }
+  });
+}
+
+/** Checks that the skills came from the server. The program may ask for the other skills too. */
+function hasDownloaded(server, skills) {
+  for (const name of skills) assert.ok(server.requests.includes(`/api/download/${BLOB_SOURCE}/${name}`), `${name} was not downloaded`);
+}
+
+snapshotTest('installs from snapshots without cloning, identical to a git clone', async ({ server, env }) => {
   const install = async (extra) => {
     const box = new Sandbox('blob');
-    const { output } = await box.skills(['add', BLOB_SOURCE, '--skill', ...BLOB_SKILLS, '-a', 'codex', '-y', ...extra]);
+    const { output } = await box.skills(['add', BLOB_SOURCE, '--skill', ...BLOB_SKILLS, '-a', 'codex', '-y', ...extra], { env });
     return { box, output };
   };
   const blob = await install([]);
-  includes(blob.output, 'Fetching skills');
+  excludes(blob.output, 'falling back');
   excludes(blob.output, 'Cloning repository');
+  hasDownloaded(server, BLOB_SKILLS);
+  const count = server.requests.length;
   const clone = await install(['--full-depth']);
-  includes(clone.output, 'Repository cloned');
+  assert.equal(server.requests.length, count);
   for (const name of BLOB_SKILLS) {
     const fromBlob = blob.box.path('.agents', 'skills', name);
     const fromClone = clone.box.path('.agents', 'skills', name);
@@ -374,16 +400,17 @@ test('blob: installs from snapshots without cloning, identical to a git clone', 
   }
 });
 
-test('blob: records the GitHub folder hash for global blob installs', [...GITHUB, 'skills.sh'], async () => {
+snapshotTest('records the GitHub folder hash for global blob installs', async ({ server, env }) => {
   const box = new Sandbox('blob-global');
   const [name] = BLOB_SKILLS;
-  const { output } = await box.skills(['add', BLOB_SOURCE, '--skill', name, '-g', '-a', 'claude-code', '-y']);
+  const { output } = await box.skills(['add', BLOB_SOURCE, '--skill', name, '-g', '-a', 'claude-code', '-y'], { env });
   excludes(output, 'Cloning repository');
+  hasDownloaded(server, [name]);
   assert.equal(skillName(box.homePath('.claude', 'skills', name)), name);
   const entry = box.globalLock().skills[name];
   hasFields(entry, { source: BLOB_SOURCE, sourceType: 'github' });
   assert.match(entry.skillFolderHash, /^[0-9a-f]{40}$/);
-  includes((await box.skills(['check', '-g'])).output, 'All global skills are up to date');
+  includes((await box.skills(['check', '-g'], { env })).output, 'All global skills are up to date');
 });
 
 // e2e/rename.e2e.ts
@@ -499,41 +526,77 @@ test('rename: renames several skills, one per run', GITHUB, async () => {
 
 // e2e/well-known.e2e.ts
 
-const WELL_KNOWN = 'https://vercel.com';
-const WELL_KNOWN_FILE = 'deploy-to-vercel';
-const WELL_KNOWN_ARCHIVE = 'vercel-composition-patterns';
+// Upstream uses vercel.com as the website. Here tools/skill-server.mjs is one.
 
-test('well-known: lists skills from the discovery index', ['vercel.com'], async () => {
-  const box = new Sandbox('wk-list');
-  const { output } = await box.skills(['add', WELL_KNOWN, '--list']);
-  for (const part of ['well-known', WELL_KNOWN_FILE, WELL_KNOWN_ARCHIVE]) includes(output, part);
+const SITE_SKILLS = [FILE_SKILL, TAR_SKILL, ZIP_SKILL];
+
+function siteTest(name, run) {
+  test(name, [], async () => {
+    const site = await startSkillServer();
+    try {
+      await run(site, new Sandbox('site'));
+    } finally {
+      await site.close();
+    }
+  });
+}
+
+siteTest('well-known: lists skills from the discovery index', async (site, box) => {
+  const { output } = await box.skills(['add', site.url, '--list']);
+  for (const name of SITE_SKILLS) includes(output, name);
+  assert.ok(site.requests.includes('/.well-known/agent-skills/index.json'));
   assert.deepEqual(entries(box.project), []);
 });
 
-test('well-known: installs skill-md and archive artifacts, then removes them', ['vercel.com'], async () => {
-  const box = new Sandbox('wk-install');
-  const both = [WELL_KNOWN_FILE, WELL_KNOWN_ARCHIVE];
-  await box.skills(['add', WELL_KNOWN, '--skill', ...both, '-a', 'claude-code', '-y']);
+siteTest('well-known: installs skill-md and archive artifacts, then removes them', async (site, box) => {
+  await box.skills(['add', site.url, '--skill', ...SITE_SKILLS, '-a', 'claude-code', '-y']);
   const lock = box.projectLock().skills;
-  for (const name of both) {
+  for (const name of SITE_SKILLS) {
     assert.equal(skillName(box.path('.claude', 'skills', name)), name);
-    hasFields(lock[name], { source: 'vercel.com', sourceUrl: WELL_KNOWN, sourceType: 'well-known' });
+    hasFields(lock[name], { sourceUrl: site.url, sourceType: 'well-known' });
     assert.match(lock[name].wellKnownDigest, /^sha256:[0-9a-f]{64}$/);
   }
-  assert.ok(entries(box.path('.claude', 'skills', WELL_KNOWN_ARCHIVE)).length > 1);
-  await box.skills(['remove', ...both, '-y']);
-  for (const name of both) assert.ok(!existsSync(box.path('.claude', 'skills', name)));
+  for (const name of [TAR_SKILL, ZIP_SKILL]) {
+    assert.equal(readFileSync(box.path('.claude', 'skills', name, 'rules', 'first.md'), 'utf8'), `# A rule of ${name}\n`);
+  }
+  await box.skills(['remove', ...SITE_SKILLS, '-y']);
+  for (const name of SITE_SKILLS) assert.ok(!existsSync(box.path('.claude', 'skills', name)));
   assert.deepEqual(box.projectLock().skills, {});
 });
 
-test('well-known: installs globally into the home directory', ['vercel.com'], async () => {
-  const box = new Sandbox('wk-global');
-  const installed = box.homePath('.claude', 'skills', WELL_KNOWN_FILE);
-  await box.skills(['add', WELL_KNOWN, '--skill', WELL_KNOWN_FILE, '-g', '-a', 'claude-code', '-y']);
-  assert.equal(skillName(installed), WELL_KNOWN_FILE);
-  hasFields(box.globalLock().skills[WELL_KNOWN_FILE], { sourceType: 'well-known' });
-  await box.skills(['remove', '-g', WELL_KNOWN_FILE, '-y']);
+siteTest('well-known: installs globally into the home directory', async (site, box) => {
+  const installed = box.homePath('.claude', 'skills', FILE_SKILL);
+  await box.skills(['add', site.url, '--skill', FILE_SKILL, '-g', '-a', 'claude-code', '-y']);
+  assert.equal(skillName(installed), FILE_SKILL);
+  hasFields(box.globalLock().skills[FILE_SKILL], { sourceType: 'well-known' });
+  await box.skills(['remove', '-g', FILE_SKILL, '-y']);
   assert.ok(!existsSync(installed));
+});
+
+siteTest('site: updates a skill that the website changed', async (site, box) => {
+  await box.skills(['add', site.url, '--skill', ...SITE_SKILLS, '-a', 'claude-code', '-y']);
+  assert.equal((await box.skills(['check', '-p'], { check: false })).code, 0);
+  site.skills[FILE_SKILL].body = Buffer.from(`${skillText(FILE_SKILL)}Second version.\n`);
+  assert.equal((await box.skills(['check', '-p'], { check: false })).code, 1);
+  await box.skills(['update', '-p', '-y']);
+  includes(readFileSync(box.path('.claude', 'skills', FILE_SKILL, 'SKILL.md'), 'utf8'), 'Second version.');
+  assert.equal((await box.skills(['check', '-p'], { check: false })).code, 0);
+});
+
+siteTest('site: restores skills from skills-lock.json', async (site, box) => {
+  await box.skills(['add', site.url, '--skill', ...SITE_SKILLS, '-a', 'codex', '-y']);
+  const before = box.projectLock();
+  rmSync(box.path('.agents'), { recursive: true });
+  await box.skills(['install', '--frozen-lockfile']);
+  for (const name of SITE_SKILLS) assert.equal(skillName(box.path('.agents', 'skills', name)), name);
+  assert.deepEqual(box.projectLock(), before);
+});
+
+siteTest('site: refuses a skill whose digest is wrong', async (site, box) => {
+  site.digests[ZIP_SKILL] = `sha256:${'0'.repeat(64)}`;
+  const { code } = await box.skills(['add', site.url, '--skill', ZIP_SKILL, '-a', 'claude-code', '-y'], { check: false });
+  assert.notEqual(code, 0);
+  assert.deepEqual(entries(box.project), []);
 });
 
 // e2e/api.e2e.ts, where the CLI has the same behavior. Upstream's other cases use only the library.
@@ -583,12 +646,11 @@ test('api: pins a git clone to a ref', GITHUB, async () => {
   includes(missing.output, 'SKILLS_GIT_CLONE_FAILED');
 });
 
-test('api: copies a well-known skill into a plain directory', ['vercel.com'], async () => {
-  const box = new Sandbox('api-plain');
-  await box.skills(['add', WELL_KNOWN, '--skill', WELL_KNOWN_FILE, '-a', 'universal', '--copy', '-y']);
-  const dir = box.path('.agents', 'skills', WELL_KNOWN_FILE);
+siteTest('api: copies a well-known skill into a plain directory', async (site, box) => {
+  await box.skills(['add', site.url, '--skill', FILE_SKILL, '-a', 'universal', '--copy', '-y']);
+  const dir = box.path('.agents', 'skills', FILE_SKILL);
   assert.ok(lstatSync(dir).isDirectory());
-  assert.equal(skillName(dir), WELL_KNOWN_FILE);
+  assert.equal(skillName(dir), FILE_SKILL);
 });
 
 test('api: reports failures with their codes', GITHUB, async () => {
@@ -699,35 +761,18 @@ process.stdout.write(JSON.stringify(route));
 `;
 
 /** A gzipped tar archive of text files below the folder `top`. */
-function tarArchive(top, files) {
-  const blocks = [];
-  for (const [path, text] of Object.entries(files)) {
-    const body = Buffer.from(text);
-    const header = Buffer.alloc(512);
-    const octal = (value, length) => `${value.toString(8).padStart(length - 1, '0')}\0`;
-    header.write(`${top}/${path}`, 0);
-    header.write(octal(0o644, 8), 100);
-    header.write(octal(0, 8), 108);
-    header.write(octal(0, 8), 116);
-    header.write(octal(body.length, 12), 124);
-    header.write(octal(0, 12), 136);
-    header.write(' '.repeat(8), 148);
-    header.write('0', 156);
-    header.write('ustar\x0000', 257);
-    header.write(`${header.reduce((sum, byte) => sum + byte, 0).toString(8).padStart(6, '0')}\0 `, 148);
-    blocks.push(header, body, Buffer.alloc((512 - (body.length % 512)) % 512));
-  }
-  return gzipSync(Buffer.concat([...blocks, Buffer.alloc(1024)]));
+function packArchive(top, files) {
+  return tarArchive(Object.fromEntries(Object.entries(files).map(([path, text]) => [`${top}/${path}`, text])));
 }
 
 const ARCHIVES = {
-  '/team-pack.tgz': tarArchive('team-pack', {
+  '/team-pack.tgz': packArchive('team-pack', {
     'skills/notion-alpha/SKILL.md': skillText('notion-alpha'),
     'skills/notion-beta/SKILL.md': skillText('notion-beta'),
     'skills/notion-beta/reference.md': '# Reference\n',
   }),
-  '/other-pack.tgz': tarArchive('other-pack', { 'skills/notion-gamma/SKILL.md': skillText('notion-gamma') }),
-  '/page-skill.tgz': tarArchive('page-skill', {
+  '/other-pack.tgz': packArchive('other-pack', { 'skills/notion-gamma/SKILL.md': skillText('notion-gamma') }),
+  '/page-skill.tgz': packArchive('page-skill', {
     'SKILL.md': skillText('release-notes'),
     'examples/sample.md': '# Sample\n',
   }),
@@ -753,13 +798,10 @@ function notionTest(name, run, routesOf = notionRoutes) {
         'ntn-routes.json': JSON.stringify(routesOf(`http://127.0.0.1:${server.address().port}`)),
       });
       chmodSync(join(bin, 'ntn'), 0o755);
-      const local = (value) => ['127.0.0.1', 'localhost', value].filter(Boolean).join(',');
       const env = {
         PATH: `${bin}${delimiter}${process.env.PATH ?? ''}`,
         FAKE_NTN_ROUTES: routes,
         FAKE_NTN_LOG: log,
-        NO_PROXY: local(process.env.NO_PROXY),
-        no_proxy: local(process.env.no_proxy),
       };
       const calls = () => readFileSync(log, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
       await run({ box, env, calls });
