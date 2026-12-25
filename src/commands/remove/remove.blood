@@ -83,54 +83,108 @@ priv fn is_agent_allowed(agent: str, config: Option<bskills.config.AgentsConfig>
     if rules.exclude is .Some(exclude) { !exclude.contains(agent) } else { true }
 }
 
+/// A removal that ended before it changed anything, because it was refused, was cancelled, or had
+/// nothing to do. The reason is already printed.
+@derive(Copy)
+priv struct RemoveEnded { status: u8 }
+
+/// The skills of the scope that a removal can choose from.
+priv struct RemovableSkills {
+    installed: Vec<str>,
+    lock: bskills.lock.LockDocument,
+}
+
+/// What a removal will do.
+priv struct RemovalPlan {
+    skills: Vec<str>,
+    /// The agents to remove the skills from.
+    targets: Vec<str>,
+}
+
 /// Removes what `request` names, and adds the `--json` elements to `rows`.
 priv fn Context.remove_requested(mut ctx: Context, request: RemoveRequest, mut rows: Vec<std.json.Value>) -> u8
     needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
-    let json = ctx.console.json
-    let palette = ctx.console.palette
+    let plan = ctx.plan_removal(request, mut rows) catch { RemoveEnded { status } => return status, _ => ? }
+    ctx.carry_out_removal(request, plan, mut rows)?
+}
+
+/// Checks the request and asks what it leaves open. Removes nothing.
+priv fn Context.plan_removal(mut ctx: Context, request: RemoveRequest, mut rows: Vec<std.json.Value>) -> RemovalPlan
+    needs { CommandServices } fails { RemoveEnded, bskills.core.Diag, std.sys.IoError } {
     let yes = request.yes
     if ctx.running_agent is .Some(agent) {
         yes = true
         ctx.console.agent_detected_note(agent, "removing")
     }
-    if request.all && request.skills.len() > 0 { return ctx.refuse(remove_all_with_names(request.skills[0]), mut rows) }
-    if json && ctx.console.quiet { return ctx.refuse(bskills.config.invalid_option("--quiet", "used without --json"), mut rows) }
-    if json && !yes { return ctx.refuse_plain("The --json flag requires --yes (or --all) to run non-interactively.", mut rows) }
-    if json && !request.all && request.skills.len() == 0 { return ctx.refuse_plain("The --json flag requires skill names or --all.", mut rows) }
+    ctx.check_remove_options(request, yes, mut rows)?
+    let found = ctx.scan_removable_skills(request.global)?
+    let named = ctx.named_removals(request, found, mut rows)?
+    let targets = ctx.removal_agents(request.agents, mut rows)?
+    let skills = ctx.choose_removals(request, found, named, mut rows)?
+    ctx.check_removals(request, found, skills, mut rows)?
+    if targets.len() == 0 { fail RemoveEnded { status: ctx.refuse(remove_no_target_agents(), mut rows) } }
+    if !yes { ctx.confirm_removals(skills)? }
+    RemovalPlan { skills, targets }
+}
 
-    let global = request.global
+/// Refuses options that do not go together.
+priv fn Context.check_remove_options(ctx: Context, request: RemoveRequest, yes: bool, mut rows: Vec<std.json.Value>) needs { std.sys.Stdio } fails { RemoveEnded } {
+    let json = ctx.console.json
+    if request.all && request.skills.len() > 0 { fail RemoveEnded { status: ctx.refuse(remove_all_with_names(request.skills[0]), mut rows) } }
+    if json && ctx.console.quiet { fail RemoveEnded { status: ctx.refuse(bskills.config.invalid_option("--quiet", "used without --json"), mut rows) } }
+    if json && !yes { fail RemoveEnded { status: ctx.refuse_plain("The --json flag requires --yes (or --all) to run non-interactively.", mut rows) } }
+    if json && !request.all && request.skills.len() == 0 { fail RemoveEnded { status: ctx.refuse_plain("The --json flag requires skill names or --all.", mut rows) } }
+}
+
+/// Finds the installed and the locked skills of the scope.
+priv fn Context.scan_removable_skills(ctx: Context, global: bool) -> RemovableSkills needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    let json = ctx.console.json
     let problems: Vec<str> = []
     let spinner = ctx.console.spinner()
     if !json { spinner.start("Scanning for installed skills…") }
     let installed = scan_installed_skill_names(global, ctx.host, mut problems)
     if !json { spinner.stop("Found ${bskills.ui.pluralize(installed.len(), "installed skill")}") }
     for problem in problems { ctx.console.log_warn(problem) }
-
     let lock = if global { bskills.lock.read_global_lock()? } else { bskills.lock.read_local_lock(ctx.host.cwd)? }
-    let keys = lock.skill_names()
-    let selected = resolve_skills_to_remove(if request.all { keys } else { request.skills }, installed, lock)
-    if json && !request.all {
+    RemovableSkills { installed, lock }
+}
+
+/// The skills that the command line names, or all locked ones for `--all`.
+priv fn Context.named_removals(ctx: Context, request: RemoveRequest, found: RemovableSkills, mut rows: Vec<std.json.Value>) -> Vec<str>
+    needs { std.sys.Stdio } fails { RemoveEnded } {
+    let named = resolve_skills_to_remove(if request.all { found.lock.skill_names() } else { request.skills }, found.installed, found.lock)
+    if ctx.console.json && !request.all {
         for name in request.skills {
-            if resolve_skills_to_remove([name.clone()], installed, lock).len() > 0 { continue }
+            if resolve_skills_to_remove([name.clone()], found.installed, found.lock).len() > 0 { continue }
             let d = remove_no_matching_skills([name.clone()])
             rows.push(text_row([("name", name.clone()), ("status", "not_found"), ("error", d.why.clone()), ("code", d.code.clone())]))
         }
     }
-    if installed.len() == 0 && selected.len() == 0 && !(ctx.console.quiet && request.skills.len() > 0) {
-        ctx.console.outro(palette.yellow("No skills found to remove."))
-        return 0
+    if found.installed.len() == 0 && named.len() == 0 && !(ctx.console.quiet && request.skills.len() > 0) {
+        ctx.console.outro(ctx.console.palette.yellow("No skills found to remove."))
+        fail RemoveEnded { status: 0 }
     }
+    named
+}
 
+/// The agents to remove from: the `requested` ones, else all that the config allows.
+priv fn Context.removal_agents(ctx: Context, requested: Vec<str>, mut rows: Vec<std.json.Value>) -> Vec<str> needs { std.sys.Stdio } fails { RemoveEnded } {
     let known = bskills.agents.get_agent_ids()
     let allowed: Vec<str> = [id.clone() for id in known if is_agent_allowed(id, ctx.config.agents)]
-    let targets = if request.agents.contains("*") || request.agents.len() == 0 { allowed } else { request.agents.clone() }
+    let targets = if requested.contains("*") || requested.len() == 0 { allowed } else { requested.clone() }
     let invalid: Vec<str> = [id.clone() for id in targets if !known.contains(id)]
-    if invalid.len() > 0 { return ctx.refuse(bskills.config.invalid_agents(invalid, known), mut rows) }
+    if invalid.len() > 0 { fail RemoveEnded { status: ctx.refuse(bskills.config.invalid_agents(invalid, known), mut rows) } }
     let disallowed: Vec<str> = [id.clone() for id in targets if !is_agent_allowed(id, ctx.config.agents)]
-    if disallowed.len() > 0 { return ctx.refuse(remove_agents_not_allowed(disallowed), mut rows) }
+    if disallowed.len() > 0 { fail RemoveEnded { status: ctx.refuse(remove_agents_not_allowed(disallowed), mut rows) } }
+    targets
+}
 
+/// The skills to remove: the `named` ones, or the answer to a question when none are named.
+priv fn Context.choose_removals(mut ctx: Context, request: RemoveRequest, found: RemovableSkills, named: Vec<str>, mut rows: Vec<std.json.Value>) -> Vec<str>
+    needs { CommandServices } fails { RemoveEnded } {
+    let palette = ctx.console.palette
     if request.all {
-        let untracked = find_untracked_skills(installed, keys)
+        let untracked = find_untracked_skills(found.installed, found.lock.skill_names())
         if untracked.len() > 0 {
             let warning = remove_untracked_skipped(untracked)
             ctx.console.log_warn(palette.format_diag(warning))
@@ -138,61 +192,72 @@ priv fn Context.remove_requested(mut ctx: Context, request: RemoveRequest, mut r
                 rows.push(text_row([("name", name.clone()), ("status", "skipped"), ("reason", "Not recorded in the lock file"), ("code", warning.code.clone())]))
             }
         }
-    } else if request.skills.len() > 0 {
-        if selected.len() == 0 {
+        return named.clone()
+    }
+    if request.skills.len() > 0 {
+        if named.len() == 0 {
             // Upstream ends with status 0 here, unless `--json` is set.
             ctx.console.log_error(palette.format_diag(remove_no_matching_skills(request.skills)))
-            return 0
+            fail RemoveEnded { status: 0 }
         }
-    } else {
-        let choices: Vec<bskills.ui.Choice> = [bskills.ui.Choice { value: name.clone(), label: name.clone() } for name in installed]
-        let .Some(answer) = ctx.console.multiselect("Select skills to remove ${palette.dim("(space to toggle)")}", choices) else {
-            ctx.console.cancel("Removal cancelled")
-            return 0
-        }
-        selected = resolve_skills_to_remove(answer, installed, lock)
+        return named.clone()
     }
+    let choices: Vec<bskills.ui.Choice> = [bskills.ui.Choice { value: name.clone(), label: name.clone() } for name in found.installed]
+    let .Some(answer) = ctx.console.multiselect("Select skills to remove ${palette.dim("(space to toggle)")}", choices) else {
+        ctx.console.cancel("Removal cancelled")
+        fail RemoveEnded { status: 0 }
+    }
+    resolve_skills_to_remove(answer, found.installed, found.lock)
+}
 
-    bskills.agents.check_install_names(selected, keys)?
-    check_other_scope_names(selected, global, ctx.host)?
-    if !global {
-        let tracked = find_globally_tracked_skills(selected, ctx.host)?
-        if tracked.len() > 0 { return ctx.refuse(remove_globally_tracked(tracked), mut rows) }
+/// Refuses names that share a folder with a skill that must stay.
+priv fn Context.check_removals(ctx: Context, request: RemoveRequest, found: RemovableSkills, skills: Vec<str>, mut rows: Vec<std.json.Value>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { RemoveEnded, bskills.core.Diag, std.sys.IoError } {
+    bskills.agents.check_install_names(skills, found.lock.skill_names())?
+    check_other_scope_names(skills, request.global, ctx.host)?
+    if !request.global {
+        let tracked = find_globally_tracked_skills(skills, ctx.host)?
+        if tracked.len() > 0 { fail RemoveEnded { status: ctx.refuse(remove_globally_tracked(tracked), mut rows) } }
     }
-    if selected.len() == 0 {
-        let kind = if !request.all { "" } else if global { "globally managed " } else { "lock-tracked " }
-        ctx.console.outro(palette.yellow("No ${kind}skills found to remove."))
-        return 0
+    if skills.len() == 0 {
+        let kind = if !request.all { "" } else if request.global { "globally managed " } else { "lock-tracked " }
+        ctx.console.outro(ctx.console.palette.yellow("No ${kind}skills found to remove."))
+        fail RemoveEnded { status: 0 }
     }
-    if targets.len() == 0 { return ctx.refuse(remove_no_target_agents(), mut rows) }
+}
 
-    if !yes {
-        ctx.console.print_line()
-        ctx.console.confirmation_lines("Skills to remove:", ["  ${palette.red("•")} ${name}" for name in selected])
-        ctx.console.print_line()
-        if ctx.console.confirm("Remove ${bskills.ui.pluralize(selected.len(), "skill")}?") != .Some(true) {
-            ctx.console.cancel("Removal cancelled")
-            return 0
-        }
+/// Lists the skills and asks whether to remove them.
+priv fn Context.confirm_removals(mut ctx: Context, skills: Vec<str>) needs { CommandServices } fails { RemoveEnded } {
+    let palette = ctx.console.palette
+    ctx.console.print_line()
+    ctx.console.confirmation_lines("Skills to remove:", ["  ${palette.red("•")} ${name}" for name in skills])
+    ctx.console.print_line()
+    if ctx.console.confirm("Remove ${bskills.ui.pluralize(skills.len(), "skill")}?") != .Some(true) {
+        ctx.console.cancel("Removal cancelled")
+        fail RemoveEnded { status: 0 }
     }
+}
 
+/// Removes the skills of `plan` and reports them. Answers the exit status.
+priv fn Context.carry_out_removal(mut ctx: Context, request: RemoveRequest, plan: RemovalPlan, mut rows: Vec<std.json.Value>) -> u8
+    needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    let json = ctx.console.json
+    let global = request.global
     // Read before the removal, for the paths and agents in the JSON.
     let before: Vec<bskills.agents.InstalledSkill> = if json {
         bskills.agents.list_installed_skills(ctx.host, bskills.agents.detect_installed_agents(ctx.host), bskills.agents.ListOptions { global: .Some(global) }).skills
     } else { [] }
 
+    let spinner = ctx.console.spinner()
     if !json { spinner.start("Removing skills…") }
-    let outcome = remove_installed_skills(selected, ctx.host, RemoveSkillsOptions { global, target_agents: targets.clone(), lockfile: request.lockfile, fail_on_agent_error: request.fail_on_agent_error })?
+    let outcome = remove_installed_skills(plan.skills, ctx.host, RemoveSkillsOptions { global, target_agents: plan.targets.clone(), lockfile: request.lockfile, fail_on_agent_error: request.fail_on_agent_error })?
     if !json { spinner.stop("Removal process complete") }
     for warning in outcome.warnings { ctx.console.warn(warning) }
     for message in outcome.agent_errors { ctx.console.log_warn(message) }
-    ctx.track_removals(outcome.results, targets, global)
-    let status: u8 = if request.fail_on_agent_error && outcome.results.any({ result => result.error is .Some(_) }) { 1 } else { 0 }
+    ctx.track_removals(outcome.results, plan.targets, global)
 
     if json {
-        for result in outcome.results { rows.push(removal_row(result, before, targets, global)) }
-        return status
-    }
-    ctx.print_removals(outcome.results, targets)
-    status
+        for result in outcome.results { rows.push(removal_row(result, before, plan.targets, global)) }
+    } else { ctx.print_removals(outcome.results, plan.targets) }
+    if request.fail_on_agent_error && outcome.results.any({ result => result.error is .Some(_) }) { 1 } else { 0 }
 }

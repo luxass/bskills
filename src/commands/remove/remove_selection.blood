@@ -9,14 +9,14 @@ pub fn resolve_skills_to_remove(requested: Vec<str>, folders: Vec<str>, lock: bs
     let matched: Vec<str> = []
     for name in requested {
         if keys.contains(name) {
-            add_once(mut matched, name)
+            add_name(mut matched, name)
             continue
         }
         // An exact source comes before a similar folder name: `acme/tools` is not `acme-tools`.
         if !folders.contains(name) && name != "" {
             let of_source: Vec<str> = [key.clone() for key in keys if lock_text(lock, key, "source") == name]
             if of_source.len() > 0 {
-                for key in of_source { add_once(mut matched, key) }
+                for key in of_source { add_name(mut matched, key) }
                 continue
             }
         }
@@ -24,13 +24,9 @@ pub fn resolve_skills_to_remove(requested: Vec<str>, folders: Vec<str>, lock: bs
         let hit: Option<str> = .None
         for known in folders { if bskills.skills.sanitize_name(known) == folder { hit = .Some(known.clone()) } }
         for key in keys { if bskills.skills.sanitize_name(key) == folder { hit = .Some(key.clone()) } }
-        if hit is .Some(found) { add_once(mut matched, found) }
+        if hit is .Some(found) { add_name(mut matched, found) }
     }
     matched
-}
-
-priv fn add_once(mut items: Vec<str>, item: str) {
-    if !items.contains(item) { items.push(item.clone()) }
 }
 
 /// The text `field` of the lock entry `name`, or "".
@@ -49,9 +45,9 @@ pub fn find_untracked_skills(folders: Vec<str>, keys: Vec<str>) -> Vec<str> {
 pub fn scan_installed_skill_names(global: bool, host: bskills.agents.Host, mut problems: Vec<str>) -> Vec<str>
     needs { std.sys.Env, std.sys.Fs } {
     let dirs: Vec<str> = [bskills.agents.get_canonical_skills_dir(global, host)]
-    for entry in bskills.agents.agent_skills_dirs(global, host) { add_once(mut dirs, entry.dir) }
+    for entry in bskills.agents.agent_skills_dirs(global, host) { add_name(mut dirs, entry.dir) }
     if !global {
-        for entry in bskills.agents.get_all_subagent_skills_dirs(host.cwd) { add_once(mut dirs, entry.dir) }
+        for entry in bskills.agents.get_all_subagent_skills_dirs(host.cwd) { add_name(mut dirs, entry.dir) }
     }
     let names: Vec<str> = []
     for dir in dirs {
@@ -65,7 +61,7 @@ pub fn scan_installed_skill_names(global: bool, host: bskills.agents.Host, mut p
             // Folders such as Codex's `.system` belong to the agent.
             if entry.name.starts_with(".") { continue }
             let path = bskills.agents.join_path(dir, entry.name)
-            if leads_to_dir(path) && bskills.skills.find_skill_md_file(path) is .Some(_) { add_once(mut names, entry.name) }
+            if leads_to_dir(path) && bskills.skills.find_skill_md_file(path) is .Some(_) { add_name(mut names, entry.name) }
         }
     }
     names.sort()

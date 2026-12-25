@@ -138,10 +138,10 @@ priv fn remove_one_skill(
         // Agents that read the shared folder may still have an entry in their own one.
         let paths: Vec<str> = [install_path]
         let own_dir: Option<str> = if global { spec.global_dir(host) } else { .Some(bskills.agents.join_path(host.cwd, spec.skills_dir)) }
-        if own_dir is .Some(dir) { add_once(mut paths, bskills.agents.join_path(dir, folder)) }
+        if own_dir is .Some(dir) { add_name(mut paths, bskills.agents.join_path(dir, folder)) }
         if !global && spec.has_subagents {
             for subagent in bskills.agents.get_eve_subagents(host.cwd) {
-                add_once(mut paths, bskills.agents.join_path(bskills.agents.get_eve_subagent_skills_dir(subagent, host.cwd), folder))
+                add_name(mut paths, bskills.agents.join_path(bskills.agents.get_eve_subagent_skills_dir(subagent, host.cwd), folder))
             }
         }
         for path in paths {
