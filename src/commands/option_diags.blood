@@ -1,0 +1,19 @@
+/// The diagnostics of command options.
+namespace bskills.commands
+
+pub fn unknown_option(option: str) -> bskills.core.Diag {
+    bskills.core.diag("SKILLS_UNKNOWN_OPTION", "Unknown option: ${option}")
+}
+
+/// `value` is what the option needs, such as `an agent name`.
+pub fn option_requires_value(option: str, value: str) -> bskills.core.Diag {
+    bskills.core.diag("SKILLS_OPTION_REQUIRES_VALUE", "${option} requires ${value}")
+}
+
+pub fn option_takes_no_value(option: str) -> bskills.core.Diag {
+    bskills.core.diag("SKILLS_OPTION_TAKES_NO_VALUE", "${option} does not take a value")
+}
+
+pub fn duplicate_option(option: str) -> bskills.core.Diag {
+    bskills.core.diag("SKILLS_DUPLICATE_OPTION", "Only one ${option} value can be provided")
+}

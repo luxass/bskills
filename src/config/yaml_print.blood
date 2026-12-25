@@ -88,7 +88,7 @@ priv fn yaml_scalar(value: std.json.Value, in_flow: bool) -> str {
 }
 
 /// `text` as a YAML string: plain when that reads back as the same string, else quoted.
-priv fn yaml_text(text: str, in_flow: bool) -> str {
+pub fn yaml_text(text: str, in_flow: bool) -> str {
     if needs_quotes(text, in_flow) { quoted_yaml_text(text) } else { text.clone() }
 }
 

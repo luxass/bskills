@@ -62,11 +62,7 @@ pub fn check_commit_policy(
         // A newly verified, backdated commit must still wait the full time.
         if verified_at > since { since = verified_at }
     } else {
-        warnings.push(bskills.core.Diag {
-            code: "SKILLS_UNVERIFIED_COMMIT_AGE",
-            why: "git.verifiedOnly is false. The committer can backdate a commit to bypass git.minimumAge.",
-            fix: "Unset git.verifiedOnly to require GitHub verification.",
-        })
+        warnings.push(unverified_commit_age())
     }
     let waited_ms = std.sys.Clock.wall().ns / NANOS_PER_MS - since
     if waited_ms < 0 || waited_ms.to_u64() / 60_000 < minutes { fail too_young(commit, minutes, since) }
@@ -97,5 +93,14 @@ priv fn too_young(commit: str, minutes: u64, since: i64) -> bskills.core.Diag {
         code: "SKILLS_COMMIT_AGE_BLOCKED",
         why: "Commit ${commit} requires a wait of ${minutes} minutes.${eligible}",
         fix: "Wait or pin an older eligible commit.",
+    }
+}
+
+/// Warns that `git.minimumAge` does not protect without GitHub's verification.
+pub fn unverified_commit_age() -> bskills.core.Diag {
+    bskills.core.Diag {
+        code: "SKILLS_UNVERIFIED_COMMIT_AGE",
+        why: "git.verifiedOnly is false. The committer can backdate a commit to bypass git.minimumAge.",
+        fix: "Unset git.verifiedOnly to require GitHub verification.",
     }
 }

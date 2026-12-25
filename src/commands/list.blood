@@ -1,0 +1,203 @@
+/// Lists the installed skills: `skills list`. Mirrors upstream's `src/commands/list.ts`.
+namespace bskills.commands
+
+/// Longer lines about a skill's agents and source become two.
+priv const LIST_LINE_WIDTH: u64 = 88
+
+pub fn run_list(mut ctx: Context, args: Vec<str>) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    ctx.load_config(args)?
+    let options = verify_args(args, [
+        switch_option("global", "g"),
+        switch_option("project", "p"),
+        switch_option("json"),
+        switch_option("no-config"),
+        list_option("agent", "a", "an agent name"),
+    ])?
+    let global = options.has("global") || (!options.has("project") && ctx.config.scope == .Some(.Global))
+    let filter: Option<Vec<str>> = if options.has("agent") { .Some(options.all("agent")) } else { .None }
+    let known = bskills.agents.get_agent_ids()
+    let invalid: Vec<str> = [id.clone() for id in options.all("agent") if !known.contains(id)]
+    if invalid.len() > 0 {
+        ctx.console.print_result(ctx.console.palette.format_diag(bskills.config.invalid_agents(invalid, known)))?
+        return 1
+    }
+
+    let found = bskills.agents.list_installed_skills(ctx.host, bskills.agents.detect_installed_agents(ctx.host), bskills.agents.ListOptions {
+        global: .Some(global),
+        agent_filter: filter.clone(),
+    })
+    for warning in found.warnings { ctx.console.warn(warning) }
+    let lock = ctx.lock_or_warn(global)?
+    let listing = Listing {
+        skills: found.skills.clone(),
+        state: bskills.skills.skill_list_state(found.skills, lock, filter is .Some(_)),
+        global,
+    }
+    ctx.console.print_result(if options.has("json") { listing.json() } else { ctx.listing_text(listing) })?
+    0
+}
+
+/// The installed skills of one scope, compared with its lock file.
+priv struct Listing {
+    skills: Vec<bskills.agents.InstalledSkill>,
+    state: bskills.skills.SkillListState,
+    global: bool,
+}
+
+/// The project or global lock. A damaged one gives a warning and counts as empty.
+priv fn Context.lock_or_warn(ctx: Context, global: bool) -> bskills.lock.LockDocument
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { bskills.core.Diag, std.sys.IoError } {
+    try {
+        if global { bskills.lock.read_global_lock()? } else { bskills.lock.read_local_lock(ctx.host.cwd)? }
+    } catch {
+        bskills.core.Diag { code, why, fix } => {
+            let d = bskills.core.Diag { code, why, fix }
+            if d.code != "SKILLS_INVALID_LOCAL_LOCK" && d.code != "SKILLS_INVALID_GLOBAL_LOCK" { fail d }
+            let palette = ctx.console.palette
+            std.sys.Stdio.eprintln("${palette.start_yellow()}Warning: ${palette.format_diag(d)}${palette.reset()}")
+            bskills.lock.LockDocument.empty(0)
+        },
+        _ => ?,
+    }
+}
+
+priv fn agent_names(ids: Vec<str>) -> Vec<str> {
+    [if bskills.agents.get_agent(id) is .Some(spec) { spec.display_name.clone() } else { id.clone() } for id in ids]
+}
+
+priv fn json_texts(texts: Vec<str>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new()
+    for text in texts { items.push(bskills.lock.json_text(text)) }
+    .List { items: move items }
+}
+
+priv fn json_text_or_null(text: Option<str>) -> std.json.Value {
+    if text is .Some(value) { bskills.lock.json_text(value) } else { .Null }
+}
+
+/// One element of the `--json` output.
+priv fn json_row(name: str, path: Option<str>, scope: str, agents: Vec<str>, entry: Option<bskills.skills.ListLockEntry>, status: str) -> std.json.Value {
+    let row = bskills.lock.empty_object()
+    bskills.lock.set_member(mut row, "name", bskills.lock.json_text(name))
+    bskills.lock.set_member(mut row, "path", json_text_or_null(path))
+    bskills.lock.set_member(mut row, "scope", bskills.lock.json_text(scope))
+    bskills.lock.set_member(mut row, "agents", json_texts(agent_names(agents)))
+    bskills.lock.set_member(mut row, "agentIds", json_texts(agents))
+    let source: Option<str> = .None
+    let source_url: Option<str> = .None
+    let source_type: Option<str> = .None
+    let renamed_from: Option<str> = .None
+    if entry is .Some(locked) {
+        source = .Some(locked.source.clone())
+        source_url = locked.source_url.clone()
+        source_type = .Some(locked.source_type.clone())
+        renamed_from = locked.skill_name.clone()
+    }
+    bskills.lock.set_member(mut row, "source", json_text_or_null(source))
+    bskills.lock.set_member(mut row, "sourceUrl", json_text_or_null(source_url))
+    bskills.lock.set_member(mut row, "sourceType", json_text_or_null(source_type))
+    bskills.lock.set_member(mut row, "renamedFrom", json_text_or_null(renamed_from))
+    bskills.lock.set_member(mut row, "status", bskills.lock.json_text(status))
+    row
+}
+
+priv fn Listing.json(listing: Listing) -> str {
+    let rows: buf<std.json.Value> = std.buf.new()
+    for i in 0..listing.skills.len() {
+        let skill = listing.skills[i].clone()
+        rows.push(json_row(skill.name, .Some(skill.path.clone()), if skill.global { "global" } else { "project" }, skill.agents, listing.state.lock_entry(skill.name), listing.state.statuses[i].id()))
+    }
+    for named in listing.state.missing {
+        rows.push(json_row(named.name, .None, if listing.global { "global" } else { "project" }, [], .Some(named.entry.clone()), "missing"))
+    }
+    let all: std.json.Value = .List { items: move rows }
+    std.json.encode_pretty(all)
+}
+
+priv fn is_in_folder(path: str, folder: str) -> bool { (std.path.parent(path) ?? "") == folder }
+
+/// The listing for people, without the last line break.
+priv fn Context.listing_text(ctx: Context, listing: Listing) -> str needs { std.sys.Env } {
+    let palette = ctx.console.palette
+    let bold = palette.start_bold()
+    let dim = palette.start_dim()
+    let reset = palette.reset()
+    if listing.skills.len() == 0 && listing.state.missing.len() == 0 {
+        let hint = if listing.global { "project skills without -g" } else { "global skills with -g" }
+        return "${dim}No ${if listing.global { "global" } else { "project" }} skills found.${reset}\n${dim}Try listing ${hint}${reset}"
+    }
+
+    let shared_dir = bskills.agents.get_canonical_skills_dir(listing.global, ctx.host)
+    let header = if listing.skills.any({ skill => is_in_folder(skill.path, shared_dir) }) {
+        "  ${dim}${bskills.ui.display_path(shared_dir, ctx.host.cwd)}${reset}"
+    } else { "" }
+    let lines: Vec<str> = ["${bold}${if listing.global { "Global" } else { "Project" }} Skills${reset}${header}", ""]
+
+    let plugins: Vec<str> = []
+    let ungrouped: Vec<u64> = []
+    let plugin_of: Vec<str> = []
+    for i in 0..listing.skills.len() {
+        let plugin = ""
+        if listing.state.lock_entry(listing.skills[i].name) is .Some(entry) { plugin = entry.plugin_name.clone() ?? "" }
+        if plugin == "" { ungrouped.push(i) } else if !plugins.contains(plugin) { plugins.push(plugin.clone()) }
+        plugin_of.push(plugin)
+    }
+    plugins.sort()
+    for plugin in plugins {
+        lines.push("${bold}${bskills.ui.kebab_to_title(plugin)}${reset}")
+        let members: Vec<u64> = [i for i in 0..plugin_of.len() if plugin_of[i] == plugin]
+        ctx.add_skill_lines(mut lines, listing, members, shared_dir, "  ")
+    }
+    if plugins.len() == 0 {
+        ctx.add_skill_lines(mut lines, listing, ungrouped, shared_dir, "")
+    } else if ungrouped.len() > 0 {
+        lines.push("${bold}General${reset}")
+        ctx.add_skill_lines(mut lines, listing, ungrouped, shared_dir, "  ")
+    }
+
+    if listing.state.missing.len() > 0 {
+        lines.push("${bold}Missing${reset} ${dim}(not on disk)${reset}")
+        for named in listing.state.missing {
+            lines.push("  ${palette.start_cyan()}${bskills.skills.sanitize_metadata(named.name)}${reset}  ${dim}Source:${reset} ${source_label(palette, named.entry)}")
+        }
+        lines.push("")
+    }
+    std.text.join(lines, "\n")
+}
+
+/// The source of `entry`, and the name the skill has there when it was renamed.
+priv fn source_label(palette: bskills.ui.Palette, entry: bskills.skills.ListLockEntry) -> str {
+    let source = bskills.skills.sanitize_metadata(entry.source)
+    let original = entry.skill_name.clone() ?? ""
+    if original == "" { return source }
+    "${source} ${palette.start_dim()}(renamed from ${bskills.skills.sanitize_metadata(original)})${palette.reset()}"
+}
+
+/// Adds the skills at the indexes `members`, with an empty line at the end.
+priv fn Context.add_skill_lines(ctx: Context, mut lines: Vec<str>, listing: Listing, members: Vec<u64>, shared_dir: str, indent: str) needs { std.sys.Env } {
+    let palette = ctx.console.palette
+    let dim = palette.start_dim()
+    let yellow = palette.start_yellow()
+    let reset = palette.reset()
+    let blocks: Vec<str> = []
+    let any_wrapped = false
+    for i in members {
+        let skill = listing.skills[i].clone()
+        let names = if skill.agents.len() > 0 { bskills.ui.format_list(agent_names(skill.agents), 3) } else { "${yellow}not linked${reset}" }
+        let source = "${yellow}untracked${reset}"
+        if listing.state.lock_entry(skill.name) is .Some(entry) && entry.source != "" { source = source_label(palette, entry) }
+        let modified = if listing.state.statuses[i] == .Modified { "  ${yellow}modified${reset}" } else { "" }
+        let place = if is_in_folder(skill.path, shared_dir) { "" } else { "  ${dim}${bskills.ui.display_path(skill.path, ctx.host.cwd)}${reset}" }
+        let title = "${indent}${palette.start_cyan()}${bskills.skills.sanitize_metadata(skill.name)}${reset}${modified}${place}"
+        let agents_part = "${indent}  ${dim}Agents:${reset} ${names}"
+        let source_part = "${dim}Source:${reset} ${source}"
+        let details = "${agents_part}  ${dim}·${reset}  ${source_part}"
+        if bskills.ui.text_width(bskills.skills.strip_terminal_escapes(details)) > LIST_LINE_WIDTH {
+            any_wrapped = true
+            details = "${agents_part}\n${indent}  ${source_part}"
+        }
+        blocks.push("${title}\n${details}")
+    }
+    lines.push(std.text.join(blocks, if any_wrapped { "\n\n" } else { "\n" }))
+    lines.push("")
+}

@@ -1,0 +1,61 @@
+namespace bskills.commands
+
+priv fn parse(args: Vec<str>) -> ParsedArgs {
+    parse_args(args, [
+        switch_option("global", "g"),
+        switch_option("yes", "y"),
+        list_option("agent", "a", "an agent name"),
+        value_option("metadata", "", "a JSON value"),
+        single_value_option("source", "s", "a source"),
+    ])
+}
+
+priv fn messages(parsed: ParsedArgs) -> Vec<str> { [error.why.clone() for error in parsed.errors] }
+
+test "rejects values on boolean options" {
+    let parsed = parse(["--global=true", "src"])
+    assert !parsed.has("global")
+    assert parsed.positionals == ["src"]
+    assert messages(parsed) == ["--global does not take a value"]
+    assert messages(parse(["--no-color=1", "--color"])) == ["--no-color does not take a value"]
+}
+
+test "rejects prototype keys that are not in the spec" {
+    assert messages(parse(["--__proto__", "x"])) == ["Unknown option: --__proto__"]
+    assert messages(parse(["--toString=1"])) == ["Unknown option: --toString"]
+}
+
+test "enforces single-value string options and narrows the parsed value" {
+    let once = parse(["--source", "one"])
+    assert once.first("source") == .Some("one")
+    assert messages(once) == []
+    let repeated = parse(["-s", "one", "--source", "two", "--source", "three"])
+    assert repeated.all("source") == ["one"]
+    assert messages(repeated) == ["Only one --source value can be provided"]
+}
+
+test "a list takes words up to the next option, and one value after an equals sign" {
+    let spaced = parse(["-a", "codex", "", "cursor", "-y", "src", "--agent", "amp", "--", "-x"])
+    assert spaced.all("agent") == ["codex", "cursor", "amp"]
+    assert spaced.has("yes")
+    assert spaced.positionals == ["src", "-x"]
+    let joined = parse(["--agent=codex", "src", "-a=amp", "x"])
+    assert joined.all("agent") == ["codex", "amp"]
+    assert joined.positionals == ["src", "x"]
+}
+
+test "splits letters behind one dash" {
+    let parsed = parse(["-gya", "codex"])
+    assert parsed.has("global") && parsed.has("yes")
+    assert parsed.all("agent") == ["codex"]
+    assert parse(["-gsone"]).first("source") == .Some("one")
+    assert messages(parse(["-gxé"])) == ["Unknown option: -x", "Unknown option: -é"]
+    assert parse(["-"]).positionals == ["-"]
+}
+
+test "an option is no value for the option before it" {
+    assert messages(parse(["--agent", "-y"])) == ["--agent requires an agent name"]
+    assert messages(parse(["--metadata"])) == ["--metadata requires a JSON value"]
+    assert messages(parse(["-s="])) == ["-s requires a source"]
+    assert parse(["--metadata=-1"]).first("metadata") == .Some("-1")
+}

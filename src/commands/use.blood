@@ -1,0 +1,6 @@
+/// Prints a prompt for one skill without installing it: `skills use`.
+namespace bskills.commands
+
+pub fn run_use(mut _ctx: Context, _args: Vec<str>) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    fail not_ported("use")
+}
