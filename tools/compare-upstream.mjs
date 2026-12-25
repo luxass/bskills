@@ -193,6 +193,7 @@ const drop = (...paths) => (w) => { for (const p of paths) rmSync(join(w.project
 const S = ['sync', '-y', '-a', 'claude-code', '--no-frozen-lockfile'];
 const second = (w) => { put(w.repo, { 'skills/alpha/SKILL.md': skillMd('alpha') + 'new\n' }); commit(w, 'second'); };
 const editLock = (change) => (w) => { const p = join(w.project, 'skills-lock.json'); const lock = JSON.parse(readFileSync(p, 'utf8')); change(lock.skills, lock); writeFileSync(p, JSON.stringify(lock, null, 2) + '\n'); };
+const gone = (w) => { rmSync(join(w.repo, 'skills/beta'), { recursive: true }); commit(w, 'gone'); };
 const gitAdd = ['add', REMOTE, '-y', '-a', 'claude-code'];
 const remoteManifest = JSON.stringify({ name: 'p', skills: [{ source: REMOTE, skills: ['alpha'] }] });
 Object.assign(scenarios, {
@@ -242,6 +243,14 @@ Object.assign(scenarios, {
   'install v1 lock': [add('-a', 'claude-code'), editLock((s, lock) => { lock.version = 1; }), drop('.agents', '.claude'), ['install', '-a', 'claude-code'], ['install', '-a', 'claude-code', '--no-frozen-lockfile']],
   'experimental names': [project(DEP), ['experimental_sync', '-y', '-a', 'claude-code', '--no-frozen-lockfile'], drop('.agents', '.claude'), ['experimental_install', '-a', 'claude-code']],
   'ci and i': [gitAdd, drop('.agents', '.claude'), ['ci', '-a', 'claude-code'], drop('.agents', '.claude'), ['i', '-a', 'claude-code']],
+  'prune deleted skill': [gitAdd, gone, ['update', '-y', '-p', '--prune'], ['list', '--json']],
+  'prune deleted skill json': [gitAdd, gone, ['update', '-y', '-p', '--prune', '--json']],
+  'prune keeps an edited skill': [gitAdd, gone, project({ '.agents/skills/beta/SKILL.md': 'mine' }), ['update', '-y', '-p', '--prune']],
+  'prune copies': [[...gitAdd, '--copy'], gone, ['update', '-y', '-p', '--prune']],
+  'prune globally': [[...gitAdd, '-g'], gone, ['update', '-y', '-g', '--prune']],
+  'prune one name keeps the others': [gitAdd, (w) => { rmSync(join(w.repo, 'skills'), { recursive: true }); put(w.repo, { 'README.md': 'x' }); commit(w, 'gone'); }, ['update', 'alpha', '-y', '-p', '--prune']],
+  'prune with a broken source': [gitAdd, (w) => rmSync(w.repo, { recursive: true }), ['update', '-y', '-p', '--prune']],
+  'prune read-only agent folder': [gitAdd, gone, (w) => chmodSync(join(w.project, '.claude/skills'), 0o555), ['update', '-y', '-p', '--prune'], (w) => chmodSync(join(w.project, '.claude/skills'), 0o755), ['update', '-y', '-p', '--prune']],
 });
 
 const isJson = (args) => args.includes('--json');
