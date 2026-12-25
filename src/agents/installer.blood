@@ -289,7 +289,7 @@ priv fn create_symlink(target: str, link: str, host: Host) -> bool needs { std.s
 pub fn set_installed_skill_name(path: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let file = match entry_kind(path) {
         .None | .Some(.Symlink) => return,
-        .Some(.Dir) => find_skill_md_file(path) ?? return,
+        .Some(.Dir) => bskills.skills.find_skill_md_file(path) ?? return,
         .Some(_) => path.clone(),
     }
     if entry_kind(file) != .Some(.File) { return }

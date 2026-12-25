@@ -1,0 +1,182 @@
+namespace bskills.ui
+
+priv fn plain_console() -> Console { Console { palette: Palette { enabled: false }, unread: [] } }
+
+priv fn color_console() -> Console { Console { palette: Palette { enabled: true }, unread: [] } }
+
+priv fn scopes() -> Vec<Choice> {
+    [Choice { value: "project", label: "Project" }, Choice { value: "global", label: "Global" }]
+}
+
+test "configurePromptKeybindings: navigates Clack selects" {
+    let cases: Vec<(str, str, str)> = [
+        (KEY_CTRL_N, "project", "global"),
+        (KEY_CTRL_P, "global", "project"),
+        (KEY_DOWN, "project", "global"),
+        (KEY_UP, "global", "project"),
+    ]
+    for case in cases {
+        provide { std.sys.Stdio.Capture, FixedTty(80, 24) } {
+            std.sys.Stdio.Capture.feed_text("${case.0}${KEY_ENTER}")
+            let console = plain_console()
+            assert console.select("Installation scope", scopes(), case.1) == .Some(case.2.clone())
+        }
+    }
+}
+
+test "clack nostics rendering: routes warnings into the Clack rail on stderr" {
+    let d = bskills.core.Diag { code: "SKILLS_AUDIT_FLAGGED", why: "Security audits on skills.sh flag agent-browser: Snyk: medium risk", fix: "Review the findings before an agent uses it: https://skills.sh/a" }
+    provide { std.sys.Stdio.Capture } {
+        let console = plain_console()
+        console.rail_warnings = true
+        console.warn(d)
+        console.warn_detail("Snyk · 2 issues")
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let lines: Vec<str> = [line.clone() for line in std.sys.Stdio.Capture.stderr_text()?.split("\n") if line != ""]
+        assert lines == [
+            "│",
+            "▲  [SKILLS_AUDIT_FLAGGED] Security audits on skills.sh flag agent-browser: Snyk: medium risk",
+            "│  ╰▶ fix: Review the findings before an agent uses it: https://skills.sh/a",
+            "│",
+            "│  Snyk · 2 issues",
+        ]
+    }
+}
+
+test "clack nostics rendering: indents multiline diagnostics under └ in errorOutro and p.outro" {
+    let d = bskills.core.Diag { code: "SKILLS_INVALID_AGENTS", why: "Invalid agents: claud", fix: "Did you mean claude-code?\nValid agents: claude-code, codex" }
+    provide { std.sys.Stdio.Capture } {
+        let console = plain_console()
+        let text = console.palette.format_diag(d)
+        console.error_outro(text)
+        console.outro("Line one\nLine two")
+        assert std.sys.Stdio.Capture.stdout_text()? == "│\n└  [SKILLS_INVALID_AGENTS] Invalid agents: claud\n   ╰▶ fix: Did you mean claude-code?\n   Valid agents: claude-code, codex\n\n│\n└  Line one\n   Line two\n\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        console.quiet = true
+        console.error_outro(text)
+        assert std.sys.Stdio.Capture.stderr_text()? == "${text}\n"
+    }
+}
+
+test "a diagnostic looks like upstream's in colour" {
+    let d = bskills.core.Diag { code: "SKILLS_X", why: "Bad", fix: "Mend" }
+    assert Palette { enabled: true }.format_diag(d) == "\x1b[1m\x1b[31m[SKILLS_X]\x1b[39m\x1b[22m Bad\n\x1b[2m╰▶\x1b[22m \x1b[2mfix:\x1b[22m Mend"
+}
+
+test "quiet output keeps results, warnings and errors" {
+    provide { std.sys.Stdio.Capture, FixedTty(80, 24) } {
+        let console = plain_console()
+        console.quiet = true
+        console.intro("a")
+        console.log_info("b")
+        console.log_step("c")
+        console.note("d", "e")
+        console.print_line("f")
+        console.confirmation_note("g", "h", false)
+        let spinner = console.spinner()
+        spinner.start("i")
+        spinner.stop("j")
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        console.log_warn("careful")
+        console.security_note("risk", "Title")
+        console.print_result("{}")?
+        assert std.sys.Stdio.Capture.stdout_text()? == "{}\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "│\n▲  careful\n│\n◇  Title\n│    risk\n"
+    }
+}
+
+test "JSON output keeps everything else off standard output" {
+    provide { std.sys.Stdio.Capture, FixedTty(80, 24) } {
+        let console = plain_console()
+        console.json = true
+        console.intro("a")
+        console.log_success("b")
+        let spinner = console.spinner()
+        spinner.start("c")
+        spinner.stop("d")
+        console.print_result("[]")?
+        assert std.sys.Stdio.Capture.stdout_text()? == "[]\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "┌  a\n│\n◆  b\n│\n◇  d\n"
+    }
+}
+
+test "a note is a box around its lines" {
+    let lines = note_lines(Palette { enabled: true }, "body\nlonger body", "Title", 80)
+    assert lines == [
+        "\x1b[90m│\x1b[39m",
+        "\x1b[32m◇\x1b[39m  \x1b[0mTitle\x1b[0m \x1b[90m───────╮\x1b[39m",
+        "\x1b[90m│\x1b[39m               \x1b[90m│\x1b[39m",
+        "\x1b[90m│\x1b[39m  body         \x1b[90m│\x1b[39m",
+        "\x1b[90m│\x1b[39m  longer body  \x1b[90m│\x1b[39m",
+        "\x1b[90m│\x1b[39m               \x1b[90m│\x1b[39m",
+        "\x1b[90m├───────────────╯\x1b[39m",
+    ]
+}
+
+test "a select draws Clack's lines" {
+    let choices: Vec<Choice> = [Choice { value: "a", label: "Alpha", hint: "h" }, Choice { value: "b", label: "Beta", hint: "g" }]
+    let prompt = new_select("Pick", choices, "")
+    let palette = Palette { enabled: true }
+    assert list_frame(prompt, palette, ScreenSize {}) == [
+        "\x1b[36m◆\x1b[39m  Pick",
+        "\x1b[36m│\x1b[39m  \x1b[32m●\x1b[39m Alpha \x1b[2m(h)\x1b[22m",
+        "\x1b[36m│\x1b[39m  \x1b[2m○\x1b[22m \x1b[2mBeta\x1b[22m",
+        "\x1b[36m│\x1b[39m  \x1b[2m↑/↓\x1b[22m to navigate • \x1b[2mEnter:\x1b[22m confirm",
+        "\x1b[36m└\x1b[39m",
+    ]
+    let cancelled = new_select("Pick", choices, "")
+    assert press_list_key(mut cancelled, .Ctrl { letter: "c" })
+    assert list_frame(cancelled, palette, ScreenSize {}) == ["\x1b[31m■\x1b[39m  Pick", "\x1b[90m│\x1b[39m  \x1b[9m\x1b[2mAlpha\x1b[22m\x1b[29m", "\x1b[90m│\x1b[39m"]
+    assert press_list_key(mut prompt, .Up)
+    assert press_list_key(mut prompt, .Enter)
+    assert list_frame(prompt, palette, ScreenSize {}) == ["\x1b[32m◇\x1b[39m  Pick", "\x1b[90m│\x1b[39m  \x1b[2mBeta\x1b[22m"]
+}
+
+test "a required multiselect refuses an empty answer" {
+    let prompt = new_multiselect("Many", scopes(), [], true)
+    let palette = Palette { enabled: false }
+    assert press_list_key(mut prompt, .Enter)
+    assert prompt.status is .Active
+    assert std.text.join(list_frame(prompt, palette, ScreenSize {}), "\n").contains("└  Please select at least one option.")
+    assert press_list_key(mut prompt, .Space)
+    assert list_frame(prompt, palette, ScreenSize {})[1] == "│  ◼ Project"
+    assert press_list_key(mut prompt, .Text { text: "i" })
+    assert prompt.ticked == ["global"]
+    assert press_list_key(mut prompt, .Text { text: "a" })
+    assert prompt.ticked == ["project", "global"]
+    assert press_list_key(mut prompt, .Text { text: "a" })
+    assert prompt.ticked == []
+}
+
+test "a long list shows the rows around the cursor" {
+    assert list_window(0, 20, 10) == ListWindow { start: 0, end: 9, above: false, below: true }
+    assert list_window(10, 20, 10) == ListWindow { start: 4, end: 12, above: true, below: true }
+    assert list_window(19, 20, 10) == ListWindow { start: 11, end: 20, above: true, below: false }
+    assert list_window(3, 4, 1) == ListWindow { start: 0, end: 4, above: false, below: false }
+}
+
+test "one input answers several prompts in turn" {
+    provide { std.sys.Stdio.Capture, FixedTty(80, 24) } {
+        std.sys.Stdio.Capture.feed_text("${KEY_DOWN}${KEY_ENTER}y${KEY_LEFT}${KEY_ENTER} ${KEY_ENTER}x")
+        let console = color_console()
+        assert console.select("Scope", scopes()) == .Some("global")
+        assert console.confirm("Sure?", false) == .Some(true)
+        assert console.confirm("Really?") == .Some(false)
+        assert console.multiselect("Which?", scopes()) == .Some(["project"])
+        // The input ends here, which cancels.
+        assert console.confirm("More?") == .None
+        assert console.select("More?", scopes()) == .None
+        assert console.search_multiselect(SearchOptions { message: "More?", items: [] }) == .None
+    }
+}
+
+test "a spinner on a terminal is replaced by its last message" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(true)
+        let spinner = plain_console().spinner()
+        spinner.start("Loading...")
+        spinner.message("Still loading")
+        spinner.stop("Done")
+        assert std.sys.Stdio.Capture.stdout_text()? == "│\n\r\x1b[K◒  Loading\r\x1b[K◒  Still loading\r\x1b[K◇  Done\n"
+    }
+}

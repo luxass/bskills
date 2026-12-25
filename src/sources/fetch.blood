@@ -1,0 +1,45 @@
+/// Plain HTTP GET for source downloads. No function here adds credentials.
+namespace bskills.sources
+
+/// What JavaScript's `fetch` follows before it gives up.
+priv const MAX_REDIRECTS: u32 = 20
+
+/// GETs `url` and follows redirects, buffering at most `max_bytes` of body. A redirect to another
+/// origin loses sensitive headers, and one from HTTPS to HTTP fails.
+pub fn fetch_url(url: str, headers: [(str, str)], timeout_ms: u64, max_bytes: u64) -> http.ClientResponse needs { http.Client } fails { http.ClientError } {
+    let request = http.ClientRequest.new(.Get, url)
+    request.timeout = http.ClientTimeout { connect_ms: timeout_ms, headers_ms: timeout_ms, total_ms: timeout_ms, idle_ms: timeout_ms }
+    request.max_response_bytes = max_bytes
+    for header in headers {
+        try { request.headers.set(header.0, header.1)? } catch {
+            _ => fail http.ClientError.Request {
+                method: .Get,
+                url: url.clone(),
+                kind: .Transport { detail: "invalid header ${header.0}" },
+            },
+        }
+    }
+    http.execute_with_redirects(request, http.RedirectConfig { max_redirects: MAX_REDIRECTS })?
+}
+
+/// The declared body size, or `None` when the header is missing or no number.
+priv fn declared_length(response: http.ClientResponse) -> Option<u64> {
+    match response.headers.get("content-length") {
+        .Some(text) => bskills.utils.parse_positive_integer(text.trim()),
+        .None => .None,
+    }
+}
+
+/// Why a request failed, in words. The client's own text can repeat the whole URL, so it is left out.
+priv fn request_failure(kind: http.RequestError) -> str {
+    match kind {
+        .Timeout { .. } => "the request timed out",
+        .Dns { .. } => "the host name could not be resolved",
+        .Connect { .. } => "the connection failed",
+        .Tls { .. } => "the TLS connection failed",
+        .Downgrade { .. } => "it redirects from HTTPS to HTTP",
+        .TooManyRedirects { .. } => "too many redirects",
+        .InvalidUrl { .. } => "the URL is invalid",
+        _ => "the request failed",
+    }
+}

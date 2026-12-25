@@ -1,0 +1,146 @@
+/// Changes config files for `skills config`.
+namespace bskills.config
+
+/// Fails when `skills config` does not know `key`.
+pub fn assert_config_key(key: str) fails { bskills.core.Diag } {
+    if !config_key_paths().contains(key) { fail unknown_set_key(key) }
+}
+
+priv fn single_value(key: str, values: Vec<str>) -> str fails { bskills.core.Diag } {
+    if values.len() != 1 { fail invalid_option(key, "a single value") }
+    values[0].clone()
+}
+
+priv fn one_of(key: str, value: str, allowed: Vec<str>, expected: str) -> std.json.Value fails { bskills.core.Diag } {
+    if !allowed.contains(value) { fail invalid_option(key, expected) }
+    bskills.lock.json_text(value)
+}
+
+priv fn boolean_option(key: str, value: str) -> std.json.Value fails { bskills.core.Diag } {
+    match std.text.ascii_lower_str(std.text.trim(value)) {
+        "true" | "1" | "yes" => .Bool { value: true },
+        "false" | "0" | "no" => .Bool { value: false },
+        _ => fail invalid_option(key, "'true' or 'false'"),
+    }
+}
+
+priv fn list_option(key: str, items: Vec<str>, expected: str) -> std.json.Value fails { bskills.core.Diag } {
+    let kept: Vec<str> = []
+    for item in items {
+        if !kept.contains(item) { kept.push(item.clone()) }
+    }
+    if kept.len() == 0 { fail invalid_option(key, expected) }
+    texts_value(.Some(kept)) ?? .Null
+}
+
+priv fn comma_separated(values: Vec<str>) -> Vec<str> {
+    let items: Vec<str> = []
+    for value in values {
+        for part in value.split(",") {
+            if std.text.trim(part) != "" { items.push(std.text.trim(part).clone()) }
+        }
+    }
+    items
+}
+
+priv fn is_digits(text: str) -> bool { text != "" && digits_from(text, 0) == text.len() }
+
+/// The value that the command-line words `values` stand for as the setting `key`.
+pub fn parse_config_set_value(key: str, values: Vec<str>, agent_ids: Vec<str>) -> std.json.Value fails { bskills.core.Diag } {
+    assert_config_key(key)?
+    if values.len() == 0 { fail bskills.core.diag("SKILLS_OPTION_REQUIRES_VALUE", "${key} requires a value") }
+    match key {
+        "scope" => one_of(key, single_value(key, values)?, ["project", "global"], "'project' or 'global'")?,
+        "mode" => one_of(key, single_value(key, values)?, ["auto", "symlink", "copy"], "'auto', 'symlink', or 'copy'")?,
+        "gitignore" => match std.text.ascii_lower_str(std.text.trim(single_value(key, values)?)) {
+            "auto" | "true" => bskills.lock.json_text("auto"),
+            "always" => bskills.lock.json_text("always"),
+            "false" | "never" => .Bool { value: false },
+            _ => fail invalid_option(key, "'auto', 'always', true, or false"),
+        },
+        "duplicates" => one_of(key, single_value(key, values)?, ["first", "error"], "'first' or 'error'")?,
+        "symlinks" => one_of(key, single_value(key, values)?, ["follow", "reject"], "'follow' or 'reject'")?,
+        "git.submodules" => one_of(key, single_value(key, values)?, ["same-host", "all"], "'same-host' or 'all'")?,
+        "git.minimumAge" => {
+            let text = std.text.trim(single_value(key, values)?).clone()
+            if is_digits(text) && whole_minutes(text) is .Some(minutes) { return json_number("${minutes}") }
+            fail invalid_option(key, "a non-negative integer in minutes")
+        },
+        "audit.exclude" => list_option(key, comma_separated(values), "one or more owner/repo or owner/repo@skill entries")?,
+        "exclude" => {
+            let patterns: Vec<str> = []
+            for value in values {
+                for pattern in split_exclude_patterns(value) { patterns.push(pattern.clone()) }
+            }
+            list_option(key, patterns, "one or more skill names or glob patterns")?
+        },
+        "agents.include" | "agents.exclude" | "agents.default" => {
+            let ids = comma_separated(values)
+            let list = list_option(key, ids, "one or more valid agent IDs")?
+            let invalid: Vec<str> = [id.clone() for id in ids if !agent_ids.contains(id)]
+            if invalid.len() > 0 { fail invalid_agents(invalid, agent_ids) }
+            list
+        },
+        "wellKnown.maxIndexSize" => {
+            let text = std.text.trim(single_value(key, values)?).clone()
+            let .Some(bytes) = parse_well_known_max_index_bytes(bskills.lock.json_text(text)) else { fail invalid_option(key, MAX_INDEX_SIZE_EXPECTED) }
+            if is_digits(text) { json_number("${bytes}") } else { bskills.lock.json_text(text) }
+        },
+        _ => boolean_option(key, single_value(key, values)?)?,
+    }
+}
+
+/// Runs `f` on the file that a write to the config file `path` changes, while holding its mutex.
+priv fn with_config_lock<R>(path: str, scope: Scope, f: |str| -> R from {} fails E) -> R from {}
+    needs { std.sys.Fs, std.sys.Clock } fails { bskills.core.Diag, std.sys.IoError, E } {
+    let parent = std.path.parent(path) ?? "."
+    let target = path.clone()
+    if std.sys.Fs.exists(path)? {
+        target = if scope is .Project { real_path_in_project(path, parent)? } else { std.sys.Fs.resolve(path)? }
+    }
+    std.sys.Fs.make_dir_all(std.path.parent(target) ?? ".")?
+    bskills.lock.with_file_lock(target, { mutex => config_lock_busy(mutex) }) { => f(target)? }?
+}
+
+priv fn existing_config_text(path: str) -> Option<str> needs { std.sys.Fs } fails { bskills.core.Diag, std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { .Some(read_config_text(path)?) } else { .None }
+}
+
+/// Sets `key` in the config file `path`, creating the file when needed, and answers the value.
+pub fn set_config_value(path: str, key: str, values: Vec<str>, scope: Scope, agent_ids: Vec<str>) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Clock } fails { bskills.core.Diag, std.sys.IoError } {
+    assert_config_key(key)?
+    if scope is .Project && is_global_only_key(key) { fail key_is_global_only(key) }
+    let value = parse_config_set_value(key, values, agent_ids)?
+    let parts: Vec<str> = [part.clone() for part in key.split(".")]
+    with_config_lock(path, scope) { target =>
+        let content = existing_config_text(target)? ?? "${schema_line()}\n{}\n"
+        let edited = edit_yaml(target, content, parts, .Some(value.clone()))? ?? content
+        bskills.lock.write_file_atomic(target, edited, 0o600)?
+    }?
+    value
+}
+
+/// Removes `key` from the config file `path`; answers whether it was there.
+pub fn unset_config_value(path: str, key: str, scope: Scope) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { bskills.core.Diag, std.sys.IoError } {
+    assert_config_key(key)?
+    if !(std.sys.Fs.exists(path)?) { return false }
+    let parts: Vec<str> = [part.clone() for part in key.split(".")]
+    with_config_lock(path, scope) { target =>
+        let content = existing_config_text(target)? ?? ""
+        let edited = edit_yaml(target, content, parts, .None)?
+        if edited is .Some(text) { bskills.lock.write_file_atomic(target, text, 0o600)? }
+        edited is .Some(_)
+    }?
+}
+
+/// Writes a starter config file to `path`. Fails when a file is there, unless `force` is set.
+pub fn init_config_file(path: str, scope: Scope, force: bool)
+    needs { std.sys.Fs, std.sys.Clock } fails { bskills.core.Diag, std.sys.IoError } {
+    if !force && std.sys.Fs.exists(path)? { fail config_file_exists(path) }
+    with_config_lock(path, scope) { target =>
+        if !force && std.sys.Fs.exists(target)? { fail config_file_exists(path) }
+        bskills.lock.write_file_atomic(target, starter_config(scope), 0o600)?
+    }?
+}

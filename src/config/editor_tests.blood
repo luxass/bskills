@@ -1,0 +1,84 @@
+namespace bskills.config
+
+/// The file after setting `key` to `value`, or removing it when `value` is "".
+priv fn edited(content: str, key: str, value: str) -> str fails { bskills.core.Diag } {
+    let parts: Vec<str> = [part.clone() for part in key.split(".")]
+    let next: Option<std.json.Value> = if value == "" { .None } else { .Some(parse_config_set_value(key, [value.clone()], ["codex", "cursor"])?) }
+    edit_yaml("f", content, parts, next)? ?? content
+}
+
+test "keeps upstream's one-line style, and spreads it over lines when it grows" {
+    assert edited("# s\n{}\n", "mode", "copy")? == "# s\n{ mode: copy }\n"
+    assert edited("# s\n{ mode: copy }\n", "mode", "")? == "# s\n{}\n"
+    let long = edited("{ mode: copy, exclude: [ aaaaaaaaaaaaaaaaaaaa, bbbbbbbbbbbbbbbbbbbb ] }\n", "agents.default", "codex")?
+    assert long == "{\n  mode: copy,\n  exclude: [ aaaaaaaaaaaaaaaaaaaa, bbbbbbbbbbbbbbbbbbbb ],\n  agents: { default: [ codex ] }\n}\n"
+}
+
+test "changes one entry of a block mapping and leaves every other byte" {
+    let file = "# a\nexclude:\n- x   # odd\n\n\n# m\nmode: 'copy' # why\n# end\n"
+    assert edited(file, "mode", "auto")? == file.replace("'copy'", "'auto'")
+    assert edited(file, "lockfile", "false")? == file.replace("# why\n", "# why\nlockfile: false\n")
+    assert edited(file, "exclude", "y")? == "# a\nexclude:\n  - y\n\n\n# m\nmode: 'copy' # why\n# end\n"
+}
+
+test "adds a setting below a file of comments" {
+    assert edited("# s\n# mode: auto\n", "mode", "copy")? == "# s\n# mode: auto\n\nmode: copy\n"
+}
+
+test "reads back a starter file with no settings and no warnings" {
+    for scope in [Scope.Project, Scope.Global] {
+        assert parse_yaml_value("f", starter_config(scope))? is .Null
+        assert edited(starter_config(scope), "mode", "copy")?.ends_with("\nmode: copy\n")
+    }
+}
+
+test "refuses to rewrite a file whose comments it would lose" {
+    let refused = edited("{\n  mode: copy, # why\n}\n", "mode", "auto") catch { bskills.core.Diag { code, .. } => code.clone() }
+    assert refused == "SKILLS_CONFIG_PARSE_ERROR"
+}
+
+test "quotes a text that YAML would read as something else" {
+    for text in ["true", "12", "null", "*", "a: b", "a #b", "- x", "", "~", "0x1f", "[a]", "@x", "it's", "a\"b"] {
+        let entry = block_entry("exclude", .List { items: { let one: buf<std.json.Value> = std.buf.new(); one.push(bskills.lock.json_text(text)); one } }, 0)
+        assert validate_raw_config(parse_yaml_value("f", entry)?, "f", .Local, [])?.config.exclude == (if text == "" { .None } else { .Some([text.clone()]) })
+    }
+}
+
+test "splits exclude patterns only at commas outside of glob groups" {
+    assert split_exclude_patterns("a, b,,c") == ["a", "b", "c"]
+    assert split_exclude_patterns("draft-{one,two},x") == ["draft-{one,two}", "x"]
+    assert split_exclude_patterns("@(a,b),[,],c\\,d") == ["@(a,b)", "[,]", "c\\,d"]
+    assert split_exclude_patterns("{a,b") == ["{a", "b"]
+}
+
+test "rejects a local config that links out of the project" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("skills-config-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let project = std.path.join(dir.path(), "project")
+        std.sys.Fs.make_dir_all(project)?
+        let outside = std.path.join(dir.path(), "secret.yaml")
+        std.sys.write_text(outside, "mode: copy\n")?
+        std.sys.Fs.symlink(outside, local_config_path(project))?
+        for write in [false, true] {
+            let code = try {
+                if write { let _ = set_config_value(local_config_path(project), "mode", ["auto"], .Project, [])? } else { let _ = read_config_file(local_config_path(project), .Local, project, [])? }
+                "accepted"
+            } catch {
+                bskills.core.Diag { code, .. } => code.clone(),
+                _ => ?,
+            }
+            assert code == "SKILLS_CONFIG_PARSE_ERROR"
+        }
+        assert std.sys.Fs.read_text(outside)? == "mode: copy\n"
+    }
+}
+
+test "keeps audits on when only telemetry is off, and lets a flag win" {
+    let quiet = SkillsConfig { telemetry: .Some(false) }
+    assert runtime_policy(quiet, false, .None).audit_enabled == .Some(true)
+    assert runtime_policy(SkillsConfig { }, false, .None).audit_enabled is .None
+    assert runtime_policy(SkillsConfig { }, true, .None).telemetry == .Some(false)
+    assert runtime_policy(quiet, false, .Some(false)).audit_enabled == .Some(false)
+    assert runtime_policy(quiet, false, .Some(true)).audit_forced
+}

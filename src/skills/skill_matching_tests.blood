@@ -1,0 +1,67 @@
+/// Tests for choosing skills by name and for reading `SKILL.md`.
+namespace bskills.skills
+
+priv fn named_skills(names: Vec<str>) -> Vec<bskills.core.Skill> {
+    [bskills.core.Skill { name: name.clone(), description: "desc", path: "/tmp/skill" } for name in names]
+}
+
+test "matches quoted multi-word name case insensitive" {
+    let skills = named_skills(["convex-best-practices", "Convex Best Practices", "simple-skill", "foo", "bar"])
+    assert skill_names(filter_skills(skills, ["convex best practices"])) == ["Convex Best Practices"]
+    assert skill_names(filter_skills(skills, ["simple_skill"])) == ["simple-skill"]
+}
+
+test "returns empty array for empty input" {
+    assert filter_skills(named_skills(["foo", "bar"]), []) == []
+}
+
+test "warns when SKILL.md cannot be read" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let warnings: Vec<bskills.core.Diag> = []
+        assert parse_skill_md("/t/does-not-exist/SKILL.md", false, mut warnings) is .None
+        assert warnings.len() == 1
+        assert warnings[0].why.contains("failed to read file")
+        let silent: Vec<bskills.core.Diag> = []
+        assert read_skill_md("/t/does-not-exist/SKILL.md", true, mut silent) is .None
+        assert silent == []
+    }
+}
+
+test "omits scalar, array and null metadata" {
+    for metadata in ["private", "\n  - private\n  - generated", "null"] {
+        provide { std.sys.MemFs } {
+            write_text("/t/SKILL.md", "---\nname: metadata-skill\ndescription: A skill with metadata\nmetadata: ${metadata}\n---\n\n# Metadata Skill\n")?
+            let warnings: Vec<bskills.core.Diag> = []
+            let .Some(skill) = read_skill_md("/t/SKILL.md", false, mut warnings) else { assert false; return }
+            assert skill.metadata is .None
+        }
+    }
+}
+
+test "uses patterns only for selectors that are no skill name" {
+    provide { std.sys.Env.Test } {
+        let skills = named_skills(["web-a", "web-b", "docs"])
+        assert skill_names(filter_skills_for_add(skills, ["WEB-*"])) == ["web-a", "web-b"]
+        assert skill_names(filter_skills_for_add(skills, ["{docs,web-b}"])) == ["web-b", "docs"]
+        skills[0].internal = true
+        assert skill_names(filter_skills_for_add(skills, ["web-*"])) == ["web-b"]
+        assert skill_names(filter_skills_for_add(skills, ["web-a"])) == ["web-a"]
+    }
+}
+
+test "excludes by name, slug and pattern, internal skills too" {
+    let skills: Vec<SelectableSkill> = [
+        SelectableSkill { names: ["a,b"] },
+        SelectableSkill { names: ["renamed", "My Skill"] },
+        SelectableSkill { names: ["web-x"], internal: true },
+    ]
+    assert match_skill_exclusions(skills, ["a\\,b"]) == [0]
+    assert match_skill_exclusions(skills, ["my-skill", "web-*"]) == [1, 2]
+    assert match_skill_exclusions(skills, ["*"]) == [0, 1, 2]
+    assert match_skill_exclusions(skills, ["nothing"]) == []
+}
+
+test "splits exclusions at commas outside patterns" {
+    assert split_exclude_patterns("a, b,,{c,d},@(e,f)") == ["a", "b", "{c,d}", "@(e,f)"]
+    assert split_exclude_patterns("[a,b],c\\,d,{e,f") == ["[a,b]", "c\\,d", "{e", "f"]
+}

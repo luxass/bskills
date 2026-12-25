@@ -1,0 +1,143 @@
+namespace bskills.security
+
+/// Answers `GET url` with `body` and `status`.
+priv fn answering(move config: http.ClientStubConfig, url: str, status: u16, body: str) -> http.ClientStubConfig {
+    http.ClientStubConfig.with_route(move config, http.StubRoute.text(.Get, .Url { url: url.clone() }, status, body))
+}
+
+priv fn policy(enabled: Option<bool>, exclude: [str]) -> bskills.config.RuntimePolicy {
+    bskills.config.RuntimePolicy { audit_enabled: enabled, audit_exclude: [entry.clone() for entry in exclude] }
+}
+
+priv fn telemetry_set(configured: Option<bool>) -> bskills.utils.Telemetry { bskills.utils.Telemetry.new("", false, .None, configured) }
+
+priv fn skill(name: str, renamed_from: Option<str>) -> bskills.core.Skill {
+    bskills.core.Skill { name: name.clone(), description: name.clone(), path: "/skills/$name", renamed_from: renamed_from.clone() }
+}
+
+priv fn risk(risk: str, risk_level: Option<str>) -> PartnerAudit { PartnerAudit { risk: risk.clone(), risk_level: risk_level.clone() } }
+
+test "enriches only flagged skills and deduplicates slugs" {
+    // A request that has no route fails, so an extra lookup for `safe` would show up below.
+    let config = answering(http.ClientStubConfig.empty(), "https://www.skills.sh/tele/audit?source=owner%2Frepo&skills=warned%2Csafe", 200, "{\"warned\":{\"socket\":{\"risk\":\"medium\",\"alerts\":1,\"analyzedAt\":\"2026-08-31T00:00:00Z\"}},\"safe\":{\"socket\":{\"risk\":\"safe\",\"alerts\":0,\"analyzedAt\":\"2026-08-31T00:00:00Z\"}}}")
+    config = answering(move config, "https://skills.sh/api/v1/skills/audit/owner%2Frepo/warned", 200, "{\"audits\":[{\"provider\":\"Socket\",\"slug\":\"socket\",\"status\":\"warn\",\"summary\":\"One actionable warning.\",\"auditedAt\":\"2026-08-31T00:00:00Z\",\"riskLevel\":\"MEDIUM\"}]}")
+    provide { std.sys.Env.Empty, http.Client.Stub(move config), std.tasks.PoolTasks } {
+        let data = fetch_audit_data("owner/repo", ["warned", "safe", "warned"], policy(.None, []), telemetry_set(.None), 3000) ?? Map.new()
+        assert data.get_str("warned")?.get_str("socket")? == PartnerAudit {
+            risk: "medium",
+            alerts: .Some(1),
+            provider: .Some("Socket"),
+            status: .Some("warn"),
+            summary: .Some("One actionable warning."),
+            risk_level: .Some("MEDIUM"),
+        }
+        assert data.get_str("safe")?.get_str("socket")?.summary == .None
+    }
+}
+
+test "skips critical skills excluded by audit.exclude" {
+    let config = http.ClientStubConfig.empty().with_route(http.StubRoute.text(.Get, .Any, 200, "{\"excluded-skill\":{}}"))
+    provide { std.sys.Env.Empty, http.Client.Stub(move config), std.tasks.PoolTasks } {
+        assert fetch_audit_data("owner/repo", ["excluded-skill"], policy(.Some(true), ["owner/repo@excluded-skill"]), telemetry_set(.None), 3000) is .None
+        assert fetch_audit_data("owner/repo", ["excluded-skill"], policy(.Some(true), []), telemetry_set(.None), 3000) is .Some(_)
+    }
+}
+
+test "opt-out variables turn audits off for every setting but --audit" {
+    for name in ["DO_NOT_TRACK", "DISABLE_TELEMETRY"] {
+        for value in ["1", "true"] {
+            let config = http.ClientStubConfig.empty().with_route(http.StubRoute.text(.Get, .Any, 200, "{}"))
+            provide { std.sys.Env.Fixed(std.sys.EnvMap.from([(name.clone(), value.clone())])?), http.Client.Stub(move config), std.tasks.PoolTasks } {
+                let telemetry = telemetry_set(.None)
+                assert fetch_audit_data("a/b", ["c"], policy(.None, []), telemetry, 3000) is .None
+                assert fetch_audit_data("a/b", ["c"], policy(.Some(true), []), telemetry, 3000) is .None
+                assert is_audit_enabled(bskills.config.RuntimePolicy { audit_enabled: .Some(false), audit_forced: true }, telemetry)
+            }
+        }
+    }
+    provide { std.sys.Env.Empty } {
+        assert !is_audit_enabled(policy(.Some(false), []), telemetry_set(.None))
+        assert !is_audit_enabled(policy(.None, []), telemetry_set(.Some(false)))
+        assert is_audit_enabled(policy(.Some(true), []), telemetry_set(.Some(false)))
+    }
+}
+
+test "classifies critical audits via risk or riskLevel while keeping medium/high non-critical" {
+    let critical_by_risk = risk("critical", .None)
+    let critical_by_level = risk("high", .Some("CRITICAL"))
+    let high_only = risk("high", .Some("HIGH"))
+    let medium_only = risk("medium", .None)
+    assert is_critical_audit(critical_by_risk)
+    assert is_critical_audit(critical_by_level)
+    assert is_flagged_audit(critical_by_level)
+    assert !is_critical_audit(high_only)
+    assert !is_critical_audit(medium_only)
+
+    let data: Map<str, Map<str, PartnerAudit>> = Map.new()
+    data.put("a", one_audit("snyk", critical_by_risk))
+    data.put("b", one_audit("snyk", high_only))
+    data.put("c", one_audit("snyk", medium_only))
+    assert has_critical_audits(data, ["a", "b"])
+    assert !has_critical_audits(data, ["b", "c"])
+
+    // A critical summary stays critical when the details name a lower level.
+    let findings = extract_skill_findings(one_audit("snyk", risk("critical", .Some("HIGH"))), .Some("owner/repo"), "alpha")
+    assert has_critical_findings(findings)
+}
+
+priv fn one_audit(key: str, audit: PartnerAudit) -> Map<str, PartnerAudit> {
+    let audits: Map<str, PartnerAudit> = Map.new()
+    audits.put(key.clone(), audit.clone())
+    audits
+}
+
+/// What skills.sh and GitHub answered, for [[find_flagged_audits]].
+priv fn repo_info(private: Option<bool>) -> Option<bskills.sources.GitHubRepoInfo> {
+    .Some(bskills.sources.GitHubRepoInfo { private })
+}
+
+test "warns about skills the audits flag, with findings and links" {
+    let config = answering(http.ClientStubConfig.empty(), "https://www.skills.sh/tele/audit?source=acme%2Fskills&skills=alpha%2Cbeta%2Cgamma", 200, "{\"alpha\":{\"ath\":{\"risk\":\"high\"},\"socket\":{\"risk\":\"safe\",\"alerts\":2},\"snyk\":{\"risk\":\"low\"}},\"beta\":{\"ath\":{\"risk\":\"safe\"},\"socket\":{\"risk\":\"safe\",\"alerts\":0},\"snyk\":{\"risk\":\"low\"}},\"gamma\":{\"snyk\":{\"risk\":\"medium\"}}}")
+    config = answering(move config, "https://skills.sh/api/v1/skills/audit/acme%2Fskills/alpha", 200, "{\"audits\":[{\"provider\":\"Socket\",\"slug\":\"socket\",\"status\":\"warn\",\"summary\":\"Broad permissions detected.\",\"riskLevel\":\"HIGH\",\"categories\":[\"ANOMALY\"]}]}")
+    config = answering(move config, "https://skills.sh/api/v1/skills/audit/acme%2Fskills/gamma", 404, "")
+    provide { std.sys.Env.Empty, http.Client.Stub(move config), std.tasks.PoolTasks } {
+        let targets = [
+            AuditTarget { repo: "acme/skills", skills: [skill("alpha", .None), skill("beta", .None)] },
+            // A renamed skill is looked up under its original name.
+            AuditTarget { repo: "acme/skills", skills: [skill("mine", .Some("gamma"))] },
+        ]
+        let found = find_flagged_audits(targets, policy(.None, []), telemetry_set(.None), { _repo => repo_info(.Some(false)) })
+        assert found.warnings == []
+        assert found.flagged.len() == 2
+        let alpha = found.flagged[0]
+        assert alpha.diagnostic == bskills.core.Diag {
+            code: "SKILLS_AUDIT_FLAGGED",
+            why: "Security audits on skills.sh flag alpha: Gen: high risk, Socket: 2 alerts",
+            fix: "Review the findings before an agent uses it: https://skills.sh/acme/skills/alpha",
+        }
+        assert alpha.findings[1].provider == "Socket"
+        assert alpha.findings[1].summary == "Broad permissions detected."
+        assert alpha.findings[1].review_url == "https://skills.sh/acme/skills/alpha/security/socket"
+        let gamma = found.flagged[1]
+        assert gamma.diagnostic.why == "Security audits on skills.sh flag mine: Snyk: medium risk"
+        assert gamma.url == "https://skills.sh/acme/skills/gamma"
+    }
+}
+
+test "warns only when GitHub cannot confirm a repository is public" {
+    // Any request would be answered with a critical audit, so an empty result proves none was sent.
+    let config = http.ClientStubConfig.empty().with_route(http.StubRoute.text(.Get, .Any, 200, "{\"alpha\":{\"snyk\":{\"risk\":\"critical\"}}}"))
+    provide { std.sys.Env.Empty, http.Client.Stub(move config), std.tasks.PoolTasks } {
+        let targets = [AuditTarget { repo: "acme/$name", skills: [skill("alpha", .None)] } for name in ["unknown", "private", "hidden"]]
+        let found = find_flagged_audits(targets, policy(.None, []), telemetry_set(.None), { repo => match repo {
+            "acme/unknown" => repo_info(.None),
+            "acme/private" => repo_info(.Some(true)),
+            _ => .None,
+        } })
+        assert found.flagged == []
+        assert found.warnings.len() == 1
+        assert found.warnings[0].why.starts_with("Skipped security assessments for acme/unknown")
+        let public = find_flagged_audits([targets[0].clone()], policy(.None, []), telemetry_set(.None), { _repo => repo_info(.Some(false)) })
+        assert public.flagged.len() == 1
+    }
+}

@@ -1,0 +1,284 @@
+/// Finds and reads skills in a repository tree from the GitHub API. Mirrors that part of upstream's
+/// `src/sources/blob.ts`. It must find the same skills as discovery does in a clone.
+namespace bskills.sources
+
+/// How many `SKILL.md` files are read through the API, where every read counts against a limit.
+pub const MAX_TREE_SKILL_API_FALLBACKS: u64 = 8
+
+/// How many folders deep a skill can be below a folder of skills.
+priv const SKILL_CONTAINER_DEPTH: u64 = 3
+
+/// The deepest path that the search of the whole tree takes.
+priv const MAX_FALLBACK_PARTS: u64 = 6
+
+/// A `SKILL.md` in a repository tree.
+@derive(Eq, Show)
+pub struct TreeSkillCandidate {
+    pub path: str,
+    pub blob_sha: str,
+}
+
+/// What the frontmatter of a `SKILL.md` in a repository tree says.
+@derive(Eq)
+pub struct TreeSkillFrontmatter {
+    pub name: str,
+    /// `Null` when there is none.
+    pub metadata: std.json.Value,
+}
+
+/// The folder of a `SKILL.md`, or empty for the root.
+priv fn skill_folder(skill_md_path: str) -> str { parent_dir(skill_md_path) }
+
+/// Whether the last part of `path` is `SKILL.md`, in any case.
+priv fn is_skill_md_path(path: str) -> bool { std.text.ascii_lower_str(file_name(path)) == "skill.md" }
+
+/// The prefixes where skills are looked for, best first.
+priv fn priority_prefixes() -> Vec<str> {
+    let prefixes: Vec<str> = ["", "skills/", "skills/.curated/", "skills/.experimental/", "skills/.system/"]
+    for dir in bskills.agents.agent_project_skill_dirs() { prefixes.push("$dir/") }
+    prefixes
+}
+
+/// The `SKILL.md` paths in `tree` below `subpath`, best first. `extra_containers` are the folders that
+/// `skills.sh.json` lists.
+pub fn find_skill_md_paths(tree: RepoTree, subpath: str, extra_containers: [str]) -> Vec<str> {
+    let base: str = if subpath == "" || subpath.ends_with("/") { subpath.clone() } else { "$subpath/" }
+    let paths: Vec<str> = [entry.path.clone() for entry in tree.entries if entry.kind is .Blob && entry.path.starts_with(base) && is_skill_md_path(entry.path)]
+    if paths.len() == 0 { return [] }
+
+    let skill_folders: Map<str, bool> = Map.new()
+    for path in paths { skill_folders.insert(skill_folder(path), true) }
+    let prefixes: Vec<str> = priority_prefixes()
+    let known: u64 = prefixes.len()
+    for dir in extra_containers {
+        if !prefixes.contains("$dir/") { prefixes.push("$dir/") }
+    }
+    // A folder named `skills` holds skills, unless it holds another `skills`.
+    let is_base_container: bool = (base == "skills/" || base.ends_with("/skills/")) && !(tree.entries.any({ entry => entry.path.starts_with("${base}skills/") }))
+
+    let found: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    for i in 0..prefixes.len() {
+        let prefix: str = "$base${prefixes[i]}"
+        let is_container: bool = i > 0 || is_base_container
+        for path in paths {
+            if !path.starts_with(prefix) || seen.contains(path) { continue }
+            let parts: Vec<str> = path[prefix.len..path.len].clone().split("/")
+            let is_found: bool = match parts.len() {
+                1 => i < known,
+                2 => true,
+                count => is_container && count <= SKILL_CONTAINER_DEPTH + 1 && is_open_catalog_path(parts, prefix, skill_folders),
+            }
+            if is_found {
+                seen.insert(path.clone(), true)
+                found.push(path.clone())
+            }
+        }
+    }
+    if found.len() > 0 { return found }
+    [path.clone() for path in paths if is_fallback_path(path[base.len..path.len])]
+}
+
+priv fn is_one_of(names: [str], name: str) -> bool {
+    for known in names { if known == name { return true } }
+    false
+}
+
+/// Whether no folder on the way to a skill is skipped, or is a skill that hides the ones inside.
+priv fn is_open_catalog_path(parts: Vec<str>, prefix: str, skill_folders: Map<str, bool>) -> bool {
+    let folder: str = prefix.clone()
+    for i in 0..parts.len() - 1 {
+        if is_one_of(bskills.skills.CONTAINER_SKIP_DIRS, parts[i]) { return false }
+        folder.push(parts[i])
+        if i + 2 < parts.len() && skill_folders.contains(folder) { return false }
+        folder.push("/")
+    }
+    true
+}
+
+priv fn is_fallback_path(path: str) -> bool {
+    let parts: Vec<str> = path.split("/")
+    parts.len() <= MAX_FALLBACK_PARTS && !(parts.any({ part => is_one_of(bskills.skills.FALLBACK_SKIP_DIRS, part) }))
+}
+
+priv fn file_name(path: str) -> str {
+    let at: u64 = path.rfind("/") ?? return path.clone()
+    path[at + 1..path.len].clone()
+}
+
+/// The Git hash of the folder of `skill_path`, or `None` when `tree` does not have it. Old lock files
+/// can have the wrong case, so a single match without case counts.
+pub fn skill_folder_hash_from_tree(tree: RepoTree, skill_path: str) -> Option<str> {
+    let folder: str = skill_path.replace("\\", "/")
+    if is_skill_md_path(folder) { folder = parent_dir(folder) }
+    folder = without_final_slash(folder)
+    if folder == "" { return .Some(tree.sha.clone()) }
+    let lower: str = std.text.lower(folder)
+    let matches: Vec<str> = []
+    for entry in tree.entries {
+        if !(entry.kind is .Tree) { continue }
+        if entry.path == folder { return .Some(entry.sha.clone()) }
+        if std.text.lower(entry.path) == lower { matches.push(entry.sha.clone()) }
+    }
+    if matches.len() == 1 { .Some(matches[0].clone()) } else { .None }
+}
+
+/// The hash that Git gives a file with `contents`.
+priv fn git_blob_sha(contents: str) -> str {
+    let hasher = std.crypto.Sha1.new()
+    hasher.update("blob ${contents.len}\0")
+    hasher.update(contents)
+    std.text.to_hex(hasher.finish().to_vec())
+}
+
+priv fn encoded_path(path: str) -> str { std.text.join([encoded_component(part) for part in path.split("/")], "/") }
+
+/// The text of a file in a public GitHub.com repository. This request never carries a token.
+priv fn fetch_raw_content(owner_repo: str, branch: str, path: str) -> Option<str> needs { http.Client } {
+    if !is_github_full_name(owner_repo) { return .None }
+    let url: str = "https://raw.githubusercontent.com/$owner_repo/${encoded_path(branch)}/${encoded_path(path)}"
+    let response: http.ClientResponse = fetch_url(url, [], GITHUB_FETCH_TIMEOUT_MS, MAX_GITHUB_RESPONSE_BYTES) ?? return .None
+    if response.is_ok() { .Some(decode_text(response.body.view_of())) } else { .None }
+}
+
+/// The text in the answer to a `git/blobs` request.
+priv fn parse_blob_content(body: [u8]) -> Option<str> {
+    let data: std.json.Value = parse_api_json(body)
+    let content: str = match last_member(data, "content") {
+        .Some(.Str { value }) => value,
+        _ => return .None,
+    }
+    if text_member(data, "encoding") != "base64" { return .Some(content) }
+    // GitHub breaks the text into lines.
+    let packed: str = std.text.replace(std.text.replace(content, "\n", ""), "\r", "")
+    let bytes: Vec<u8> = std.enc.base64_decode_vec(std.bytes.of_str(packed).view_of(), .Standard) ?? return .None
+    .Some(std.text.from_utf8_lossy(bytes.view_of()))
+}
+
+/// The frontmatter of a valid `SKILL.md`, or `None`.
+priv fn parse_tree_skill(content: str) -> Option<TreeSkillFrontmatter> {
+    let front: bskills.skills.Frontmatter = bskills.skills.parse_frontmatter(content) ?? return .None
+    let name: str = bskills.skills.sanitize_metadata(front.text("name") ?? "")
+    let description: str = bskills.skills.sanitize_metadata(front.text("description") ?? "")
+    if name == "" || description == "" { return .None }
+    .Some(TreeSkillFrontmatter { name, metadata: last_member(front.data, "metadata") ?? .Null })
+}
+
+/// The frontmatter of the `SKILL.md` with the hash `blob_sha`, so of the same commit as its tree.
+pub fn GitHubApi.fetch_tree_skill_frontmatter(mut api: GitHubApi, owner_repo: str, blob_sha: str, host: str) -> Option<TreeSkillFrontmatter> needs { http.Client, std.sys.Env, std.sys.Process } {
+    if !is_git_sha(blob_sha) { return .None }
+    let lookup: ApiLookup<str> = get_first_endpoint(mut api, owner_repo, ["repos/$owner_repo/git/blobs/$blob_sha"], host, { body, _ => parse_blob_content(body) })
+    parse_tree_skill(found_value(move lookup) ?? return .None)
+}
+
+/// What an anonymous read of a public file gave.
+priv enum RawSkill {
+    Read { skill: Option<TreeSkillFrontmatter> },
+    /// The branch moved on, so the file is not the one in the tree.
+    Stale,
+    Unavailable,
+}
+
+priv fn fetch_raw_skill(owner_repo: str, branch: str, candidate: TreeSkillCandidate) -> RawSkill needs { http.Client } {
+    let content: str = fetch_raw_content(owner_repo, branch, candidate.path) ?? return .Unavailable
+    if git_blob_sha(content) != std.text.ascii_lower_str(candidate.blob_sha) { return .Stale }
+    .Read { skill: parse_tree_skill(content) }
+}
+
+/// How a blob could be read, and so how the next ones are read.
+@derive(Copy)
+priv enum BlobAccess { Anonymous, Token, Gh }
+
+/// Reads the first blob. `None` when no access works.
+priv fn GitHubApi.probe_blob(mut api: GitHubApi, host: str, endpoint: str) -> Option<(str, BlobAccess)> needs { http.Client, std.sys.Env, std.sys.Process } {
+    if !api.is_rate_limited {
+        match send_github_request(host, endpoint, .None) {
+            .Body { bytes } => return .Some((parse_blob_content(bytes.view_of()) ?? return .None, .Anonymous)),
+            .RateLimited => { api.is_rate_limited = true },
+            .NeedsAuth => (),
+            .Failed => return .None,
+        }
+    }
+    if api.token is .Some(_) {
+        match send_github_request(host, endpoint, api.token) {
+            .Body { bytes } => {
+                if parse_blob_content(bytes.view_of()) is .Some(content) { return .Some((content, .Token)) }
+            },
+            .RateLimited => return .None,
+            _ => (),
+        }
+    }
+    let output: Vec<u8> = run_gh_api(mut api, host, endpoint) ?? return .None
+    .Some((parse_blob_content(output.view_of()) ?? return .None, .Gh))
+}
+
+/// The frontmatter of each candidate, in order. `None` for one that is not valid or cannot be read.
+/// Public files on GitHub.com are read without the API and never with a token. For other
+/// repositories, only the first `max_api_reads` candidates are read.
+pub fn GitHubApi.fetch_tree_skill_frontmatters(
+    mut api: GitHubApi, owner_repo: str, branch: str, candidates: [TreeSkillCandidate], host: str, max_api_reads: u64 = MAX_TREE_SKILL_API_FALLBACKS,
+) -> Vec<Option<TreeSkillFrontmatter>> needs { http.Client, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
+    let results: Vec<Option<TreeSkillFrontmatter>> = [.None for _ in candidates]
+    if !is_github_full_name(owner_repo) { return results }
+    let places: Vec<u64> = [i for i in 0..candidates.len() if is_git_sha(candidates[i].blob_sha)]
+    if places.len() == 0 { return results }
+    let concurrency: u64 = bskills.utils.http_concurrency()
+    let first: u64 = places[0]
+
+    if host == "github.com" {
+        let is_public: bool = match fetch_raw_skill(owner_repo, branch, candidates[first]) {
+            .Read { skill } => {
+                results[first] = skill.clone()
+                true
+            },
+            .Stale => true,
+            .Unavailable => false,
+        }
+        if is_public {
+            let rest: Vec<u64> = [i for i in places if i != first]
+            let skills: Vec<Option<TreeSkillFrontmatter>> = bskills.utils.map_concurrent(rest, concurrency, { i: u64 =>
+                match fetch_raw_skill(owner_repo, branch, candidates[i]) {
+                    .Read { skill } => skill.clone(),
+                    _ => .None,
+                }
+            })
+            for i in 0..rest.len() { results[rest[i]] = skills[i].clone() }
+            return results
+        }
+    }
+
+    if max_api_reads == 0 { return results }
+    let (content, access) = api.probe_blob(host, "repos/$owner_repo/git/blobs/${candidates[first].blob_sha}") ?? return results
+    results[first] = parse_tree_skill(content)
+    let rest: Vec<u64> = [places[i] for i in 1..(if places.len() < max_api_reads { places.len() } else { max_api_reads })]
+    if access is .Gh {
+        for i in rest {
+            let output: Vec<u8> = run_gh_api(mut api, host, "repos/$owner_repo/git/blobs/${candidates[i].blob_sha}") ?? break
+            results[i] = parse_tree_skill(parse_blob_content(output.view_of()) ?? break)
+        }
+        return results
+    }
+
+    let token: Option<str> = if access is .Token { api.token.clone() } else { .None }
+    let has_stopped = std.sync.Atomic.new(false)
+    let has_hit_limit = std.sync.Atomic.new(false)
+    let skills: Vec<Option<TreeSkillFrontmatter>> = bskills.utils.map_concurrent(rest, concurrency, { i: u64 =>
+        if has_stopped.load(.SeqCst) { return .None }
+        match send_github_request(host, "repos/$owner_repo/git/blobs/${candidates[i].blob_sha}", token) {
+            .Body { bytes } => parse_tree_skill(parse_blob_content(bytes.view_of()) ?? return .None),
+            .RateLimited => {
+                has_hit_limit.store(true, .SeqCst)
+                has_stopped.store(true, .SeqCst)
+                .None
+            },
+            .NeedsAuth => {
+                has_stopped.store(true, .SeqCst)
+                .None
+            },
+            .Failed => .None,
+        }
+    })
+    for i in 0..rest.len() { results[rest[i]] = skills[i].clone() }
+    if access is .Anonymous && has_hit_limit.load(.SeqCst) { api.is_rate_limited = true }
+    results
+}

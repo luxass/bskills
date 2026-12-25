@@ -1,0 +1,205 @@
+/// Downloads a skill from a plain URL that serves a SKILL.md, a tar (plain or gzip) or a zip.
+/// Mirrors upstream's `src/sources/download.ts`.
+namespace bskills.sources
+
+priv const DEFAULT_DOWNLOAD_MAX_BYTES: u64 = 10_485_760
+priv const DEFAULT_EXTRACT_MAX_BYTES: u64 = 26_214_400
+priv const DEFAULT_EXTRACT_MAX_FILES: u64 = 1000
+priv const FETCH_TIMEOUT_MS: u64 = 30_000
+
+/// What a downloaded URL turned out to hold.
+@derive(Eq, Show, Copy)
+pub enum DownloadKind { SkillMd, Archive }
+
+/// A download on disk. The caller removes `temp_dir` when it is done.
+@derive(Eq, Show)
+pub struct DownloadedSource {
+    pub root_dir: str,
+    pub temp_dir: str,
+    pub kind: DownloadKind,
+}
+
+/// Limits that a provider sets. The `SKILLS_*_MAX_*` environment variables win over them.
+@derive(Eq, Show, Copy)
+pub struct DownloadSourceOptions {
+    pub download_max_bytes: Option<u64> = .None,
+    pub extract_max_bytes: Option<u64> = .None,
+    pub extract_max_files: Option<u64> = .None,
+}
+
+priv fn resolve_limit(env_name: str, option: Option<u64>, fallback: u64) -> u64 needs { std.sys.Env } {
+    let default_value: u64 = match option {
+        .Some(value) => if value > 0 { value } else { fallback },
+        .None => fallback,
+    }
+    bskills.utils.positive_integer_env(env_name) ?? default_value
+}
+
+priv fn download_too_large(max_bytes: u64) -> bskills.core.Diag {
+    bskills.core.diag("SKILLS_DOWNLOAD_TOO_LARGE", "Download is larger than $max_bytes bytes. Set SKILLS_DOWNLOAD_MAX_BYTES to override.")
+}
+
+priv fn download_http_error(status: u16) -> bskills.core.Diag {
+    bskills.core.diag("SKILLS_DOWNLOAD_HTTP_ERROR", "Download failed with HTTP $status")
+}
+
+/// `url` without credentials, query and fragment, which may be secret.
+priv fn printable_url(url: str) -> str {
+    let parsed: std.url.Url = std.url.parse(url) ?? return "the URL"
+    let port: str = match parsed.port {
+        .Some(number) => ":$number",
+        .None => "",
+    }
+    bskills.skills.sanitize_metadata("${parsed.scheme}://${parsed.host}$port${parsed.path}")
+}
+
+/// The failure to reach `url`.
+priv fn source_fetch_failed(url: str, kind: http.RequestError) -> bskills.core.Diag {
+    bskills.core.diag("SKILLS_SOURCE_FETCH_FAILED", "Could not fetch ${printable_url(url)}: ${request_failure(kind)}")
+}
+
+/// The body at `url`, refused when it is larger than `max_bytes`.
+priv fn download_bytes(url: str, max_bytes: u64) -> Vec<u8> needs { http.Client } fails { bskills.core.Diag } {
+    let response: http.ClientResponse = try { fetch_url(url, [], FETCH_TIMEOUT_MS, max_bytes)? } catch {
+        http.ClientError.Request { kind, .. } => fail source_fetch_failed(url, kind),
+        http.ClientError.Response { status, kind, .. } => {
+            if status < 200 || status > 299 { fail download_http_error(status) }
+            if kind is .BodyTooLarge { .. } { fail download_too_large(max_bytes) }
+            fail source_fetch_failed(url, .Transport { detail: "" })
+        },
+    }
+    if !response.is_ok() { fail download_http_error(response.status) }
+    if (declared_length(response) ?? 0) > max_bytes || response.body.len() > max_bytes {
+        fail download_too_large(max_bytes)
+    }
+    if response.status == 204 || response.status == 205 {
+        fail bskills.core.diag("SKILLS_DOWNLOAD_NO_BODY", "Download response has no body")
+    }
+    if response.body.len() == 0 { fail bskills.core.diag("SKILLS_DOWNLOAD_EMPTY", "Downloaded URL is empty") }
+    response.body
+}
+
+/// Writes `contents` with the permissions `mode`, as the umask allows.
+priv fn write_file_mode(path: str, contents: [u8], mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, mode)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, contents)?
+}
+
+priv fn parent_dir(path: str) -> str {
+    let at: u64 = path.rfind("/") ?? return ""
+    path[0..at].clone()
+}
+
+/// Unpacks `data` below `extract_dir`. `false` means that it is no archive that can be read.
+priv fn extract_archive(data: [u8], extract_dir: str, limits: ArchiveLimits) -> bool needs { std.sys.Fs } fails { bskills.core.Diag } {
+    try {
+        if data.len >= 2 && data[0] == 'P' && data[1] == 'K' {
+            for file in read_zip_archive(data, limits)? {
+                let target: str = "$extract_dir/${file.path}"
+                std.sys.Fs.make_dir_all(parent_dir(target))?
+                write_file_mode(target, file.contents.view_of(), if file.executable { 0o755 } else { 0o644 })?
+            }
+        } else {
+            let contents: TarContents = read_tar_archive(data, limits, .Download)?
+            for dir in contents.dirs { std.sys.Fs.make_dir_all("$extract_dir/$dir")? }
+            for file in contents.files {
+                let target: str = "$extract_dir/${file.path}"
+                std.sys.Fs.make_dir_all(parent_dir(target))?
+                // Setuid, setgid and sticky never come from an archive, and the owner can always read.
+                write_file_mode(target, file.contents.view_of(), (file.mode & 0o777) | 0o600)?
+            }
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        d => {
+            if is_rejected_archive(d) { fail d }
+            false
+        },
+    }
+}
+
+/// The only folder in `dir`, not counting `__MACOSX`, or `None`.
+priv fn single_top_level_directory(dir: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let only: Option<str> = .None
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.name == "__MACOSX" { continue }
+        if only is .Some(_) || !(entry.kind is .Dir) { return .None }
+        only = .Some("$dir/${entry.name}")
+    }
+    only
+}
+
+priv fn temp_root() -> str needs { std.sys.Env } {
+    for name in ["TMPDIR", "TMP", "TEMP"] {
+        let dir: str = std.sys.Env.var(name) ?? ""
+        if dir == "" { continue }
+        return if dir.len > 1 && dir.ends_with("/") { dir[0..dir.len - 1].clone() } else { dir }
+    }
+    "/tmp"
+}
+
+priv fn file_failure(kind: std.sys.IoKind) -> bskills.core.Diag {
+    bskills.core.diag("SKILLS_SOURCE_FETCH_FAILED", "Could not fetch the download: $kind")
+}
+
+/// Makes a new folder that only this user can open.
+priv fn make_temp_dir(prefix: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { bskills.core.Diag } {
+    let random: Vec<u8> = try { std.sys.Random.bytes(8)? } catch {
+        std.os.Errno { .. } => fail bskills.core.diag("SKILLS_SOURCE_FETCH_FAILED", "Could not fetch the download: no random bytes"),
+    }
+    let dir: str = "${temp_root()}/$prefix${std.enc.hex_str(random.view_of())}"
+    try { std.sys.Fs.create_dir_mode(dir, 0o700)? } catch { e => fail file_failure(e.kind) }
+    dir
+}
+
+/// `text` has frontmatter with the name and description that every skill needs, both as text.
+priv fn is_skill_md(text: str) -> bool {
+    let frontmatter: bskills.skills.Frontmatter = bskills.skills.parse_frontmatter(text) ?? return false
+    let has_name: bool = frontmatter.text("name") is .Some(_)
+    has_name && frontmatter.text("description") is .Some(_)
+}
+
+priv fn unpack_download(data: [u8], temp_dir: str, limits: ArchiveLimits) -> DownloadedSource needs { std.sys.Fs } fails { bskills.core.Diag, std.sys.IoError } {
+    let text: str = std.text.from_utf8_lossy(data)
+    if is_skill_md(text) {
+        let root_dir: str = "$temp_dir/skill"
+        std.sys.Fs.create_dir(root_dir)?
+        write_file_mode("$root_dir/SKILL.md", data, 0o644)?
+        return DownloadedSource { root_dir, temp_dir: temp_dir.clone(), kind: .SkillMd }
+    }
+    let extract_dir: str = "$temp_dir/extract"
+    std.sys.Fs.create_dir(extract_dir)?
+    if !extract_archive(data, extract_dir, limits)? {
+        fail bskills.core.diag("SKILLS_DOWNLOAD_NOT_A_SKILL", "Downloaded URL is not a valid SKILL.md file or supported archive")
+    }
+    let root_dir: str = single_top_level_directory(extract_dir)? ?? extract_dir
+    DownloadedSource { root_dir, temp_dir: temp_dir.clone(), kind: .Archive }
+}
+
+/// Removes `dir`. A leftover folder must not hide the failure that is being reported.
+priv fn remove_temp_dir(dir: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree(dir) ?? ()
+}
+
+/// Downloads `url` into a new temporary folder and unpacks it. Leaves nothing behind on failure.
+pub fn download_source(url: str, options: DownloadSourceOptions) -> DownloadedSource needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Random } fails { bskills.core.Diag } {
+    let limits = ArchiveLimits {
+        max_extracted_bytes: resolve_limit("SKILLS_EXTRACT_MAX_BYTES", options.extract_max_bytes, DEFAULT_EXTRACT_MAX_BYTES),
+        max_entries: resolve_limit("SKILLS_EXTRACT_MAX_FILES", options.extract_max_files, DEFAULT_EXTRACT_MAX_FILES),
+    }
+    let max_bytes: u64 = resolve_limit("SKILLS_DOWNLOAD_MAX_BYTES", options.download_max_bytes, DEFAULT_DOWNLOAD_MAX_BYTES)
+    let data: Vec<u8> = download_bytes(url, max_bytes)?
+    let temp_dir: str = make_temp_dir("skills-download-")?
+    try { unpack_download(data.view_of(), temp_dir, limits)? } catch {
+        std.sys.IoError { kind, .. } => {
+            remove_temp_dir(temp_dir)
+            fail file_failure(kind)
+        },
+        d => {
+            remove_temp_dir(temp_dir)
+            fail d
+        },
+    }
+}

@@ -1,0 +1,162 @@
+namespace bskills.sources
+
+test "recognizes the configured GitHub Enterprise host" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("GH_HOST", "github.example.com")
+        let url = "https://github.example.com/acme/agent-skills.git"
+        let remote = GitHubRemote { host: "github.example.com", owner: "acme", repo: "agent-skills" }
+        assert parse_github_repo_url(url) == .Some(remote.clone())
+        assert remote.slug() == "acme/agent-skills"
+        assert remote.ssh_url() == "git@github.example.com:acme/agent-skills.git"
+        assert is_github_https_clone_url(url)
+    }
+}
+
+test "only enables automatic auth fallback for GitHub HTTPS clone URLs" {
+    provide { std.sys.Env.Empty } {
+        assert is_github_https_clone_url("https://github.com/Giphy/giphy-codex-skills.git")
+        assert !is_github_https_clone_url("http://github.com/Giphy/giphy-codex-skills.git")
+        assert !is_github_https_clone_url("git@github.com:Giphy/giphy-codex-skills.git")
+        assert !is_github_https_clone_url("https://gitlab.com/Giphy/giphy-codex-skills.git")
+    }
+}
+
+test "a GitHub URL names a repository only when owner and repo are plain names" {
+    provide { std.sys.Env.Empty } {
+        for url in [
+            "https://github.com/acme/skills", "https://github.com/acme/skills.git/", "git@github.com:acme/skills.git",
+            "GIT@github.com:acme/skills.GIT",
+        ] {
+            assert parse_github_repo_url(url) is .Some(remote) && remote.slug() == "acme/skills"
+        }
+        for url in [
+            "https://github.com/-oacme/skills", "git@github.com:-oacme/skills", "https://github.com/acme/skills/tree/main",
+            "git@github.com:acme/..", "https://github.com/acme", "git@example.com:acme/skills", "acme/skills",
+        ] {
+            assert parse_github_repo_url(url) is .None
+        }
+    }
+}
+
+test "reads the host of %j" {
+    let cases: Vec<(str, Option<str>)> = [
+        ("https://github.com/acme/skills.git", .Some("github.com")),
+        ("https://GitHub.com./acme/skills", .Some("github.com")),
+        ("https://example.com:8443/acme/skills.git", .Some("example.com")),
+        ("http://10.0.0.5/repo.git", .Some("10.0.0.5")),
+        ("ssh://git@gitlab.example.com:2222/acme/skills.git", .Some("gitlab.example.com")),
+        ("ssh://git@[0:0:0:0:0:0:0:1]:22/acme/skills.git", .Some("[::1]")),
+        ("git://example.org/skills.git", .Some("example.org")),
+        ("git@github.com:acme/skills.git", .Some("github.com")),
+        ("git@GitHub.com.:acme/skills.git", .Some("github.com")),
+        ("github.com:acme/skills.git", .Some("github.com")),
+        ("git@[::1]:acme/skills.git", .Some("[::1]")),
+        ("git@[0:0:0:0:0:0:0:1]:acme/skills.git", .Some("[::1]")),
+        ("file:///srv/git/skills.git", .Some("")),
+        ("file://localhost/srv/git/skills.git", .Some("")),
+        ("/srv/git/skills.git", .Some("")),
+        ("../skills.git", .Some("")),
+        ("C:\\repos\\skills", .Some("")),
+        ("file://github.com/srv/git/skills.git", .None),
+        ("ssh:///local/path", .None),
+        ("github.com::https://attacker.example/x.git", .None),
+        ("ext::sh -c id", .None),
+        ("-oProxyCommand=evil@github.com:acme/skills.git", .None),
+        ("git@[invalid]:acme/skills.git", .None),
+        ("git@:acme/skills.git", .None),
+        ("a@b@github.com:acme/skills.git", .None),
+        ("https://[invalid", .None),
+        ("https://github.com\\@attacker.example/x.git", .None),
+        ("ssh://github.com\\@attacker.example/x.git", .None),
+        ("https://attacker.example\t@github.com/x.git", .None),
+        (" https://github.com/acme/skills.git", .None),
+        ("https://github.com/acme/skills.git\n", .None),
+        ("git@git hub.com:acme/skills.git", .None),
+        ("", .None),
+    ]
+    for (url, host) in cases { assert git_remote_host(url) == host }
+}
+
+test "accepts the repository host in any URL form or port" {
+    assert is_same_host_submodule_url("git@github.com:acme/lib.git", .Some("github.com"))
+    assert is_same_host_submodule_url("https://github.com/acme/lib", .Some("github.com"))
+    assert is_same_host_submodule_url("https://example.com:8443/acme/lib", .Some("example.com"))
+    assert is_same_host_submodule_url("ssh://git@example.com:22/acme/lib.git", .Some("example.com"))
+    assert is_same_host_submodule_url("git@[0:0:0:0:0:0:0:1]:acme/lib.git", .Some("[::1]"))
+}
+
+test "rejects other hosts and unreadable URLs" {
+    for url in [
+        "ssh://attacker.example/x", "https://github.com.attacker.example/x", "file://github.com/share/repo", "/etc/repo",
+        "https://[invalid",
+    ] {
+        assert !is_same_host_submodule_url(url, .Some("github.com"))
+    }
+    assert !is_same_host_submodule_url("https://github.com/acme/lib", .None)
+    assert !is_same_host_submodule_url("https://[invalid", .None)
+}
+
+test "redacts credentials and sanitizes %j -> %j" {
+    for (url, shown) in [
+        ("https://user:SECRET@host.example/org/repo.git", "https://host.example/org/repo.git"),
+        ("https://token@host.example/org/repo.git", "https://host.example/org/repo.git"),
+        ("http://user:p@ss@host.example/org/repo.git", "http://host.example/org/repo.git"),
+        ("https://user:p@ss@host.example/org/repo@v2", "https://host.example/org/repo@v2"),
+        ("https://host.example/org/repo@v2", "https://host.example/org/repo@v2"),
+        ("https://user:SECRET@host.example:8443/org/repo.git", "https://host.example:8443/org/repo.git"),
+        ("https://user:SECRET@[::1]:8443/org/repo.git", "https://[::1]:8443/org/repo.git"),
+        ("https://user:SECRET@host.example/a b.git", "https://host.example/a b.git"),
+        ("https://user:SEC RET@host.example/repo.git", "https://host.example/repo.git"),
+        ("https://user:SECRET\\@attacker.example/x.git", "https://attacker.example/x.git"),
+        ("https://user:SECRET\t@attacker.example/x.git", "https://attacker.example/x.git"),
+        ("https://user:SECRET@host.example?foo=bar", "https://host.example?foo=bar"),
+        ("https://user:SECRET@host.example#frag", "https://host.example#frag"),
+        ("ssh://git:SECRET@attacker.example/x.git", "ssh://attacker.example/x.git"),
+        ("file://user:SECRET@attacker.example/share/repo.git", "file://attacker.example/share/repo.git"),
+        ("file:///srv/git/user@host/repo.git", "file:///srv/git/user@host/repo.git"),
+        ("user:SECRET@attacker.example:org/repo.git", "attacker.example:org/repo.git"),
+        ("token@attacker.example:org/repo.git", "attacker.example:org/repo.git"),
+        ("user:p@ss@attacker.example:org/repo.git", "attacker.example:org/repo.git"),
+        ("user:SECRET@attacker.example:org/a b.git", "attacker.example:org/a b.git"),
+        ("user:SECRET@[::1]:org/repo.git", "[::1]:org/repo.git"),
+        ("user:SECRET@attacker.example:repo@v2.git", "attacker.example:repo@v2.git"),
+        ("attacker.example:repo@v2.git", "attacker.example:repo@v2.git"),
+        ("helper::https://user:SECRET@attacker.example/x.git", "helper::https://attacker.example/x.git"),
+        ("helper::user:SECRET@attacker.example:x.git", "helper::attacker.example:x.git"),
+        ("../org/repo@v2", "../org/repo@v2"),
+        ("/srv/git/user@host/repo:1", "/srv/git/user@host/repo:1"),
+        ("C:\\repos\\user@corp\\repo", "C:\\repos\\user@corp\\repo"),
+        ("\u{1b}[31mhttps://user:SECRET@attacker.example/evil.git", "https://attacker.example/evil.git"),
+        ("https://user:SECRET\u{1b}[0m@attacker.example/evil.git", "https://attacker.example/evil.git"),
+        ("https://user:SECRET\u{1b}]0;a/b\u{7}@attacker.example/evil.git", "https://attacker.example/evil.git"),
+        ("user:SECRET\u{1b}]0;a/b\u{7}@attacker.example:evil.git", "attacker.example:evil.git"),
+    ] {
+        assert format_submodule_warning_url(url) == shown
+    }
+}
+
+test "redacts userinfo longer than the warning URL length bound before truncating" {
+    let secret = std.text.repeat("S", 1000)
+    assert format_submodule_warning_url("https://user:$secret@attacker.example/repo.git") == "https://attacker.example/repo.git"
+    assert format_submodule_warning_url("user:$secret@attacker.example:org/repo.git") == "attacker.example:org/repo.git"
+
+    let long = format_submodule_warning_url("https://user:SECRET@attacker.example/${std.text.repeat("a", 1000)}")
+    assert long.starts_with("https://attacker.example/a")
+    assert long.ends_with("a...")
+    assert long.len == 515
+}
+
+test "a shortened warning URL never splits a character" {
+    let start = "https://attacker.example/"
+    // The emoji would take UTF-16 units 512 and 513.
+    let filler = std.text.repeat("a", 511 - start.len)
+    assert format_submodule_warning_url("$start$filler😀 tail") == "$start$filler..."
+}
+
+// Upstream limits the time to 100 ms. These inputs would take minutes in quadratic time.
+test "redacts pathological inputs in linear time" {
+    let host = "attacker.example/repo.git"
+    assert format_submodule_warning_url("https://${std.text.repeat("@", 50_000)}$host") == "https://$host"
+    assert format_submodule_warning_url("https://user:${std.text.repeat("a", 50_000)}@$host") == "https://$host"
+    assert format_submodule_warning_url("${std.text.repeat("a::", 20_000)}https://user:SECRET@$host").ends_with("...")
+}

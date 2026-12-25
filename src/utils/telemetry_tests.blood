@@ -1,0 +1,74 @@
+namespace bskills.utils
+
+/// An install event with only the fields it must have.
+priv fn install_event() -> TelemetryEvent {
+    .Install {
+        source: "mattpocock/skills",
+        skills: "ask-matt",
+        agents: "claude-code",
+        global: false,
+        skill_files: .None,
+        install_url: .None,
+        metadata: .None,
+        source_type: .None,
+    }
+}
+
+/// How many events wait after one is tracked with `env` set.
+priv fn tracked_count(env: [(str, str)], configured: Option<bool>) -> u64 fails { std.Malformed } {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from(env)?) } {
+        let telemetry = Telemetry { configured }
+        telemetry.track(install_event())
+        telemetry.pending.len()
+    }
+}
+
+test "opt-out variables turn events off, and win over the setting" {
+    for name in ["DO_NOT_TRACK", "DISABLE_TELEMETRY"] {
+        for value in ["1", "true", "yes", " TRUE "] {
+            assert tracked_count([(name.clone(), value.clone())], .None)? == 0
+            assert tracked_count([(name.clone(), value.clone())], .Some(true))? == 0
+        }
+        for value in ["", "0", "false", " False "] {
+            assert tracked_count([(name.clone(), value.clone())], .None)? == 1
+        }
+    }
+    assert tracked_count([], .Some(false))? == 0
+}
+
+test "events carry upstream's parameter names" {
+    let telemetry = Telemetry { version: "1.12.2", is_ci: true, agent: .Some("claude-code") }
+    let install: TelemetryEvent = .Install {
+        source: "a/b",
+        skills: "x,y z",
+        agents: "codex",
+        global: true,
+        skill_files: .Some("{}"),
+        install_url: .None,
+        metadata: .None,
+        source_type: .Some("github"),
+    }
+    assert telemetry_query(telemetry, install) == "v=1.12.2&ci=1&agent=claude-code&event=install&source=a%2Fb&skills=x%2Cy+z&agents=codex&global=1&skillFiles=%7B%7D&sourceType=github"
+    let none = Telemetry {}
+    assert telemetry_query(none, .Find { query: "next", result_count: 3, interactive: true }) == "event=find&query=next&resultCount=3&interactive=1"
+    assert telemetry_query(none, .Update { scope: .None, skill_count: 3, success_count: 2, fail_count: 1 }) == "event=update&skillCount=3&successCount=2&failCount=1"
+    assert telemetry_query(none, .ExperimentalSync { skill_count: 1, success_count: 1, agents: "codex" }) == "event=experimental_sync&skillCount=1&successCount=1&agents=codex"
+    assert telemetry_query(none, .Remove { source: .None, skills: "x", agents: "codex", global: false, source_type: .None }) == "event=remove&skills=x&agents=codex"
+}
+
+test "every request gives up at the flush timeout, and a failure breaks nothing" {
+    let failing = http.ClientStubConfig.empty().with_route(http.StubRoute.err(.Get, .Any, .Transport { detail: "down" }))
+    provide { std.sys.Env.Empty, http.Client.Stub(move failing) } {
+        let telemetry = Telemetry {}
+        telemetry.track(install_event())
+        telemetry.track(install_event())
+        let requests = telemetry_requests(telemetry, 10)
+        assert requests.len() == 2
+        for request in requests {
+            assert request.timeout.total_ms == 10
+            assert request.url.starts_with("https://www.skills.sh/tele/t?event=install&")
+        }
+        telemetry.flush(10)
+        assert telemetry.pending.len() == 0
+    }
+}

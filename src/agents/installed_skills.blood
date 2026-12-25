@@ -249,8 +249,11 @@ priv fn ScanCache.list(mut cache: ScanCache, dir: str) -> Option<Vec<std.sys.Dir
 priv fn ScanCache.load(mut cache: ScanCache, entry: std.sys.DirEntry, path: str) -> Option<SkillInfo> needs { std.sys.Fs } {
     let dir = if entry.kind == .Symlink { bskills.utils.real_path(path) catch { std.sys.IoError { .. } => path.clone() } } else { path.clone() }
     if cache.skills.get_view(dir) is .Some(known) { return known.to_owned() }
-    let info: Option<SkillInfo> = match find_skill_md_file(dir) {
-        .Some(file) => read_skill_info(file, mut cache.warnings),
+    let info: Option<SkillInfo> = match bskills.skills.find_skill_md_file(dir) {
+        .Some(file) => match bskills.skills.read_skill_md(file, true, mut cache.warnings) {
+            .Some(skill) => .Some(SkillInfo { name: skill.name.clone(), description: skill.description.clone(), metadata: skill.metadata.clone() }),
+            .None => .None,
+        },
         .None => .None,
     }
     std.Map.insert(mut cache.skills, dir.clone(), info.clone())
@@ -287,59 +290,6 @@ priv fn legacy_folder_name(name: str) -> str {
         if !space && c != '/' && c != '\\' && c != ':' && c != 0 { std.text.push_scalar(mut out, c) }
     }
     out
-}
-
-/// Reads name, description and metadata. A file that is no valid skill gives a warning.
-// TODO(merge): use the SKILL.md reader of discovery in bskills.skills.
-priv fn read_skill_info(file: str, mut warnings: Vec<bskills.core.Diag>) -> Option<SkillInfo> needs { std.sys.Fs } {
-    let reason = ""
-    let parsed = try { bskills.skills.parse_frontmatter(std.sys.Fs.read_text(file)?)? } catch {
-        std.sys.IoError { kind, .. } => {
-            if kind == .NotFound || kind == .NotDir { return .None }
-            warnings.push(skill_skipped(file, "failed to read file: $kind"))
-            return .None
-        },
-        std.Malformed { .. } => {
-            warnings.push(skill_skipped(file, "failed to read file: not valid UTF-8"))
-            return .None
-        },
-        yaml.Error { .. } => {
-            warnings.push(skill_skipped(file, "YAML parse error"))
-            return .None
-        },
-    }
-    let values: Vec<str> = []
-    let missing: Vec<str> = []
-    let empty: Vec<str> = []
-    for key in ["name", "description"] {
-        match parsed.data.get_view(key) {
-            .None | .Some(.Null) => missing.push(key.clone()),
-            .Some(.Str { value }) => {
-                let text = bskills.skills.sanitize_metadata(value)
-                if value == "" { missing.push(key.clone()) } else if text == "" { empty.push(key.clone()) }
-                values.push(text)
-            },
-            .Some(_) => reason = "frontmatter \"name\" and \"description\" must be strings",
-        }
-    }
-    if missing.len() > 0 {
-        reason = "missing required frontmatter field(s): ${std.text.join(missing, ", ")}"
-    } else if reason == "" && empty.len() > 0 {
-        reason = "empty required frontmatter field(s): ${std.text.join(empty, ", ")}"
-    }
-    if reason != "" {
-        warnings.push(skill_skipped(file, reason))
-        return .None
-    }
-    let metadata: Option<std.json.Value> = match parsed.data.get_view("metadata") {
-        .Some(value) => if value is .Object { .. } { .Some(value.to_owned()) } else { .None },
-        .None => .None,
-    }
-    .Some(SkillInfo { name: values[0].clone(), description: values[1].clone(), metadata })
-}
-
-priv fn skill_skipped(file: str, reason: str) -> bskills.core.Diag {
-    bskills.core.diag("SKILLS_SKILL_SKIPPED", "⚠ Skipped ${bskills.skills.sanitize_metadata(file)} — $reason")
 }
 
 /// Whether the agent's folder is the shared folder through a symlink in its path.
