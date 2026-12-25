@@ -187,7 +187,7 @@ priv fn LoadedConfig.merge(mut loaded: LoadedConfig, next: SkillsConfig, source:
         })
     }
     if next.git is .Some(git) {
-        let before = old.git.clone() ?? GitConfig { }
+        let before = old.git ?? GitConfig { }
         loaded.config.git = .Some(GitConfig {
             submodules: loaded.pick("git.submodules", before.submodules, git.submodules, source),
             minimum_age: loaded.pick("git.minimumAge", before.minimum_age, git.minimum_age, source),
@@ -207,7 +207,7 @@ priv fn LoadedConfig.merge(mut loaded: LoadedConfig, next: SkillsConfig, source:
 /// The value of the key path `key` as set, for printing; `.None` when it is not set.
 pub fn raw_config_value(config: SkillsConfig, key: str) -> Option<std.json.Value> {
     let audit = config.audit.clone() ?? AuditConfig { }
-    let git = config.git.clone() ?? GitConfig { }
+    let git = config.git ?? GitConfig { }
     let agents = config.agents.clone() ?? AgentsConfig { }
     match key {
         "scope" => if config.scope is .Some(scope) { .Some(bskills.lock.json_text(match scope { .Project => "project", .Global => "global" })) } else { .None },
@@ -240,7 +240,7 @@ pub fn raw_config_value(config: SkillsConfig, key: str) -> Option<std.json.Value
 
 /// The value of the key path `key`, or its default; `.None` for an unknown key.
 pub fn effective_config_value(config: SkillsConfig, key: str) -> Option<std.json.Value> {
-    if key == "git.verifiedOnly" { return .Some(.Bool { value: requires_verified_commit(config.git.clone() ?? GitConfig { }) }) }
+    if key == "git.verifiedOnly" { return .Some(.Bool { value: requires_verified_commit(config.git ?? GitConfig { }) }) }
     if key == "audit" {
         let audit = config.audit.clone() ?? AuditConfig { }
         audit.enabled = .Some(audit.enabled ?? true)

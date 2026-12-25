@@ -1,0 +1,96 @@
+/// Prints a prompt for one skill without installing it, or starts an agent with it: `skills use`.
+/// Mirrors upstream's `src/commands/use.ts`.
+namespace bskills.commands
+
+pub fn run_use(mut ctx: Context, args: Vec<str>) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    use_with_spawner(mut ctx, args, spawn_on_terminal)?
+}
+
+/// [[run_use]] with `spawn` to start the agent.
+priv fn use_with_spawner(mut ctx: Context, args: Vec<str>, spawn: |Vec<str>| -> Result<std.sys.Exit, std.sys.IoError> from {}) -> u8
+    needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    let options = parse_use_options(args)
+    ctx.load_config(args, options.audit)?
+    if options.errors.len() > 0 {
+        for error in options.errors { print_error(ctx.console.palette, error) }
+        return 1
+    }
+    if options.sources.len() == 0 {
+        print_error(ctx.console.palette, bskills.core.diag("SKILLS_MISSING_ARGUMENT", "Missing required argument: source"))
+        std.sys.Stdio.eprintln("\n${use_help()}\n")
+        return 1
+    }
+    if options.sources.len() > 1 {
+        fail bskills.core.diag("SKILLS_MULTIPLE_SOURCES", "Expected one source, received ${options.sources.len()}: ${std.text.join(options.sources, ", ")}")
+    }
+    let agent: Option<bskills.agents.AgentSpec> = match options.agent {
+        .Some(id) => bskills.agents.get_agent(id),
+        .None => .None,
+    }
+    if agent is .Some(spec) && spec.use_command is .None { fail agent_unsupported(spec) }
+
+    let source = UseSource { clones: bskills.sources.GitClones.new() }
+    source.clones.submodules = ctx.policy.submodules
+    let prepared: Option<MaterializedUseSkill> = try { ctx.prepare_use_skill(mut source, options, agent)? } catch {
+        bskills.core.Diag { code, why, fix } => {
+            source.cleanup()
+            fail bskills.core.Diag { code, why, fix }
+        },
+        std.sys.IoError { kind, path } => {
+            source.cleanup()
+            fail std.sys.IoError { kind, path }
+        },
+    }
+    // The agent may run for hours, so the clone goes before it starts.
+    source.cleanup()
+    let .Some(skill) = prepared else { return 0 }
+    let prompt = build_use_prompt(skill)
+    let .Some(spec) = agent else {
+        std.sys.Stdio.write_out(prompt)?
+        return 0
+    }
+    launch_agent(spec, prompt, spawn)?
+}
+
+/// Finds the skill and copies it to its own temp folder. `.None` means that the user declined it.
+priv fn Context.prepare_use_skill(mut ctx: Context, mut source: UseSource, options: UseOptions, agent: Option<bskills.agents.AgentSpec>) -> Option<MaterializedUseSkill>
+    needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    let .Some(skill) = ctx.resolve_use_skill(mut source, options, agent)? else { return .None }
+    let warnings: Vec<bskills.core.Diag> = []
+    let materialized = try materialize_use_skill(skill, ctx.host, source.clones.roots, mut warnings)
+    for warning in warnings { ctx.console.warn(warning) }
+    .Some(materialized?)
+}
+
+priv fn agent_unsupported(spec: bskills.agents.AgentSpec) -> bskills.core.Diag {
+    bskills.core.Diag {
+        code: "SKILLS_USE_AGENT_UNSUPPORTED",
+        why: "Running ${spec.display_name} is not supported yet.",
+        fix: "Supported agents for skills use --agent: ${std.text.join(bskills.agents.get_use_supported_agents(), ", ")}",
+    }
+}
+
+/// Runs the program of `spec` with `prompt` as its only argument and answers its exit status. The
+/// prompt holds text of the skill's author, so it never goes through a shell.
+priv fn launch_agent(spec: bskills.agents.AgentSpec, prompt: str, spawn: |Vec<str>| -> Result<std.sys.Exit, std.sys.IoError> from {}) -> u8
+    from {} fails { bskills.core.Diag, std.sys.IoError } {
+    let .Some(command) = spec.use_command else { fail agent_unsupported(spec) }
+    match spawn([command.clone(), prompt.clone()]) {
+        .Ok(.Code { code }) => code,
+        // An agent that a signal ended has no status; upstream reports 1.
+        .Ok(_) => 1,
+        .Err(e) => {
+            if e.kind != .NotFound { fail e.clone() }
+            fail bskills.core.diag("SKILLS_USE_AGENT_COMMAND_NOT_FOUND", "Could not launch ${spec.display_name}: command not found: ${command}")
+        },
+    }
+}
+
+/// Runs `argv` on the terminal of this process and waits for its end.
+priv fn spawn_on_terminal(argv: Vec<str>) -> Result<std.sys.Exit, std.sys.IoError> needs { std.sys.Process } {
+    let words: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str(word)) for word in argv]
+    try std.sys.run_raw_inherit(
+        std.sys.RawCommand { argv: words, cwd: "" },
+        std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true },
+    )
+}

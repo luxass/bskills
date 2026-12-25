@@ -55,7 +55,7 @@ priv fn tree_file_paths(tree: bskills.sources.RepoTree) -> Vec<str> { [entry.pat
 
 pub fn SourceFetcher.clone_group(mut f: SourceFetcher, group: GitGroup, url: str, git: bskills.config.GitConfig) -> Option<str> needs { CommandServices } {
     let parsed = bskills.core.ParsedSource { kind: .Git, url: url.clone(), git_ref: group.items[0].source.git_ref.clone() }
-    try f.clone_source(parsed, ResolveOptions { git: git.clone() })
+    try f.clone_source(parsed, ResolveOptions { git: git })
 }
 
 pub fn SourceFetcher.checkout_clone(mut f: SourceFetcher, group: GitGroup, url: str, git: bskills.config.GitConfig, note: str) -> SourceCheckout needs { CommandServices } {
@@ -104,7 +104,7 @@ pub fn Context.fetch_checkouts(mut ctx: Context, groups: Vec<GitGroup>, global: 
     let base = ctx.new_fetcher()
     base.in_background = true
     let env = environment_copy()
-    let git = ctx.policy.git.clone()
+    let git = ctx.policy.git
     let places: Vec<u64> = [i for i in 0..groups.len() if !unchanged.contains(i)]
     let limit = if groups.any({ group => !group.uses_tree_api }) { bskills.utils.fetch_concurrency() } else { bskills.utils.http_concurrency() }
     let fetched = bskills.utils.map_concurrent(places, limit, { i: u64 => checkout_with_env(env, base, groups[i], git, global) })

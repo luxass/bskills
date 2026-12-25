@@ -1,0 +1,152 @@
+/// Installs the skills that the project's npm packages ship or ask for, and removes those that no
+/// package provides any more: `skills sync`. Mirrors upstream's `src/commands/sync.ts`.
+namespace bskills.commands
+
+pub fn run_sync(mut ctx: Context, args: Vec<str>) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    let options = parse_sync_options(args)?
+    ctx.load_config(args)?
+    ctx.print_logo()
+    ctx.sync_skills(options)?
+}
+
+pub fn Context.warn_skipped_skill(ctx: Context, name: str, reason: str, package: str = "") needs { std.sys.Stdio } {
+    let palette = ctx.console.palette
+    let from = if package == "" { "" } else { " ${palette.dim("from ${bskills.skills.sanitize_metadata(package)}")}" }
+    ctx.console.log_warn("Skipped ${palette.cyan(bskills.skills.sanitize_metadata(name))}${from}: ${reason}")
+}
+
+/// Whether a frozen sync must stop because of `changes`, which it then prints.
+pub fn Context.refuses_changes(ctx: Context, changes: Vec<str>) -> bool needs { std.sys.Stdio } {
+    if changes.len() == 0 { return false }
+    ctx.console.log_error(bskills.skills.strip_terminal_escapes(bskills.lock.frozen_lockfile_error(changes)))
+    true
+}
+
+/// Syncs the project. The config must be loaded. Answers the exit status.
+pub fn Context.sync_skills(mut ctx: Context, asked: SyncOptions) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    let options = asked.clone()
+    let had_rail_warnings = ctx.console.rail_warnings
+    ctx.console.rail_warnings = true
+    defer { ctx.console.rail_warnings = had_rail_warnings }
+    let console = ctx.console.clone()
+    if ctx.running_agent is .Some(_) { options.yes = true }
+    let plan = ctx.plan_sync(options) catch { SyncEnded { status } => return status, _ => ? }
+
+    if options.dry_run {
+        ctx.sync_gitignore(plan.gitignore, plan.frozen, plan.lock, ctx.dry_run_gitignore(plan)?)
+        console.outro(console.palette.dim("Dry run — nothing changed."))
+        return 0
+    }
+    if !options.yes && ctx.console.confirm("Proceed with sync?") != .Some(true) {
+        console.cancel("Sync cancelled")
+        return 0
+    }
+    ctx.apply_sync(plan, options)?
+}
+
+/// What a dry run would change in `.gitignore`.
+priv fn Context.dry_run_gitignore(ctx: Context, plan: SyncPlan) -> GitignorePlan needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
+    let cwd = ctx.host.cwd.clone()
+    let planned: Vec<bskills.utils.SyncedSkillPath> = []
+    let names: Vec<str> = []
+    for item in plan.skills {
+        names.push(item.skill.name.clone())
+        for id in plan.agents {
+            let .Some(spec) = bskills.agents.get_agent(id) else { continue }
+            let is_copy = plan.is_copy || spec.rewrites_skill_md
+            if !is_copy { plan_path(mut planned, cwd, bskills.agents.get_canonical_path(item.skill.name, false, ctx.host)?, false) }
+            if !bskills.agents.should_skip_project_agent_dir(spec, cwd, bskills.agents.InstallOptions { create_missing_agent_root: is_copy }) {
+                plan_path(mut planned, cwd, bskills.agents.get_install_path(item.skill.name, spec, false, ctx.host)?, is_copy)
+            }
+        }
+    }
+    for item in plan.cached {
+        names.push(item.skill.name.clone())
+        for id in item.agents {
+            let .Some(spec) = bskills.agents.get_agent(id) else { continue }
+            plan_path(mut planned, cwd, bskills.agents.get_install_path(item.skill.name, spec, false, ctx.host)?, plan.is_copy)
+        }
+    }
+    GitignorePlan {
+        dry_run: true, active: names, pruned: [item.name.clone() for item in plan.stale],
+        pruned_paths: ctx.stale_paths(plan.stale, plan.lock)?, planned_paths: planned,
+    }
+}
+
+priv fn plan_path(mut planned: Vec<bskills.utils.SyncedSkillPath>, cwd: str, path: str, is_dir: bool) needs { std.sys.Fs } {
+    if !bskills.utils.has_symlink_parent_dir(path, cwd) { record_skill_path(mut planned, std.path.relative(cwd, path), is_dir) }
+}
+
+/// Carries out the plan and reports it.
+pub fn Context.apply_sync(mut ctx: Context, plan: SyncPlan, options: SyncOptions) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    let console = ctx.console.clone()
+    let palette = console.palette
+    let changed_meanwhile = ctx.remove_stale_skills(plan.stale, plan.lock)?
+    if !plan.has_installs() {
+        ctx.sync_gitignore(plan.gitignore, plan.frozen, plan.lock, GitignorePlan { })
+        console.outro(palette.green("Done!"))
+        return 0
+    }
+
+    // Another process may have installed one of the skills while the user was asked.
+    let lock = bskills.lock.read_local_lock(ctx.host.cwd)?
+    let cached: Vec<CachedSkill> = []
+    for item in plan.cached {
+        let folder = bskills.skills.sanitize_name(item.skill.name)
+        if ctx.blocked_reason(folder, item.agents, locked_entry_of_folder(lock, folder))? is .Some(reason) { ctx.warn_skipped_skill(item.skill.name, reason) } else { cached.push(item.clone()) }
+    }
+    let skills: Vec<PackageSkill> = []
+    for item in plan.skills {
+        let folder = bskills.skills.sanitize_name(item.skill.name)
+        if ctx.blocked_reason(folder, plan.agents, locked_entry_of_folder(lock, folder))? is .Some(reason) { ctx.warn_skipped_skill(item.skill.name, reason, item.package) } else { skills.push(item.clone()) }
+    }
+
+    let spinner = console.spinner()
+    spinner.start("Syncing skills…")
+    let results: Vec<SyncResult> = []
+    for item in cached {
+        for id in item.agents {
+            let _ = ctx.sync_to_agent(mut results, item.skill, item.source, id, bskills.agents.InstallOptions {
+                mode: if plan.is_copy { .Copy } else { .Symlink }, create_missing_agent_root: true,
+            })
+        }
+    }
+    for item in skills { ctx.sync_package_skill(mut results, item, plan.agents, plan.is_copy) }
+    spinner.stop("Sync complete")
+    if !plan.frozen { ctx.lock_package_skills(skills, results) }
+
+    let run = DeclaredInstall {
+        agents: plan.agents.clone(), is_copy: plan.is_copy, frozen: plan.frozen, lock: lock.clone(), options: options.clone(),
+        claimed: plan.provided.clone(), changed_meanwhile,
+    }
+    ctx.install_declared(mut run, plan.sources)
+
+    let synced: Vec<str> = []
+    for r in results { if r.result.success { add_name(mut synced, r.skill) } }
+    let active = synced.clone()
+    for name in run.installed { active.push(name.clone()) }
+    ctx.sync_gitignore(plan.gitignore, plan.frozen, lock, GitignorePlan { active })
+    ctx.report_sync(results, synced)
+    ctx.telemetry.track(.ExperimentalSync { skill_count: skills.len() + cached.len(), success_count: synced.len(), agents: std.text.join(plan.agents, ",") })
+    console.print_line()
+    ctx.print_done()
+    if run.has_errors || (results.any({ r => !r.result.success })) { 1 } else { 0 }
+}
+
+priv fn Context.report_sync(ctx: Context, results: Vec<SyncResult>, synced: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Tty } {
+    let console = ctx.console.clone()
+    let palette = console.palette
+    console.print_line()
+    let lines: Vec<str> = []
+    for name in synced {
+        let .Some(at) = results.find_index({ r => r.result.success && r.skill == name }) else { continue }
+        lines.push("${palette.green("✓")} ${name} ${palette.dim("← ${bskills.skills.sanitize_metadata(results[at].origin)}")}")
+        if results[at].result.canonical_path is .Some(path) { lines.push("  ${palette.dim(bskills.ui.shorten_path(path, ctx.host.cwd))}") }
+    }
+    if lines.len() > 0 { console.note(std.text.join(lines, "\n"), palette.green("Synced ${bskills.ui.pluralize(synced.len(), "skill")}")) }
+    let failed: Vec<SyncResult> = [r.clone() for r in results if !r.result.success]
+    if failed.len() == 0 { return }
+    console.print_line()
+    console.log_error(palette.red("Failed to install ${failed.len()}"))
+    for r in failed { console.log_message("  ${palette.red("✗")} ${r.skill} → ${agent_display_name(r.agent)}: ${palette.dim(r.result.error ?? "Unknown error")}") }
+}

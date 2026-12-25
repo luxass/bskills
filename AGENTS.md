@@ -11,6 +11,11 @@ One namespace per folder: `src/<area>/` is `namespace bskills.<area>`, and `src/
 `bskills`. Areas mirror upstream: `core`, `skills`, `agents`, `sources`, `security`, `lock`,
 `config`, `ui`, `utils`, `commands`. Tests sit beside the code as `*_tests.blood`.
 
+A large command has its own folder, `src/commands/<command>/`, and a small one its own file. What
+several commands share to fetch, install and lock skills is in `src/commands/pipeline/`. All of it
+is `namespace bskills.commands`: a `priv` function is visible in every one of these files, a `priv`
+method only in its own.
+
 ## Rules
 
 - User-facing failures are `bskills.core.Diag`. Build each in the area that raises it.

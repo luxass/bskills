@@ -127,7 +127,7 @@ priv fn Context.update_with_text(mut ctx: Context, asked: UpdateOptions, check_o
 }
 
 /// `--json`: asks nothing and prints one row for each selected skill, also after a failure.
-priv fn Context.update_as_json(mut ctx: Context, asked: UpdateOptions, check_only: bool) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+priv fn Context.update_as_json(mut ctx: Context, asked: UpdateOptions, check_only: bool) -> u8 needs { CommandServices } fails { std.sys.IoError } {
     ctx.console.json = true
     let rows: Vec<std.json.Value> = []
     let status: u8 = 1

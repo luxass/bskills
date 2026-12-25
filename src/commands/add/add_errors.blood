@@ -1,0 +1,107 @@
+/// How `add` ends early and what it prints then. Part of upstream's `src/commands/add/add.ts`.
+namespace bskills.commands
+
+/// Ends `add` with `status`. What went wrong is already printed.
+@derive(Copy)
+pub struct AddEnded {
+    priv status: u8,
+}
+
+/// Adds the error row of `--json`, and prints it to standard error.
+priv fn AddRun.add_error_row(mut run: AddRun, text: str) needs { std.sys.Stdio } {
+    if !run.options.json { return }
+    std.sys.Stdio.eprintln(text)
+    let row = bskills.lock.empty_object()
+    bskills.lock.set_member(mut row, "status", bskills.lock.json_text("failed"))
+    bskills.lock.set_member(mut row, "error", bskills.lock.json_text(text))
+    run.rows.push(row)
+}
+
+/// Prints `error` and ends the run with status 1.
+pub fn Context.end_with_error(ctx: Context, mut run: AddRun, error: bskills.core.Diag, as_outro: bool = false) -> AddEnded needs { std.sys.Stdio } {
+    let text = ctx.console.palette.format_diag(error)
+    if as_outro { ctx.console.error_outro(ctx.console.palette.red(text)) } else { ctx.console.log_error(text) }
+    run.add_error_row(error.why)
+    AddEnded { status: 1 }
+}
+
+/// Ends the run with status 1 after a message that has no code.
+pub fn AddRun.end_with_text(mut run: AddRun, text: str) -> AddEnded needs { std.sys.Stdio } {
+    run.add_error_row(text)
+    AddEnded { status: 1 }
+}
+
+priv fn is_git_clone_error(error: bskills.core.Diag) -> bool {
+    ["SKILLS_UNSUPPORTED_GIT_TRANSPORT", "SKILLS_GIT_CLONE_TIMEOUT", "SKILLS_GIT_AUTH_FAILED", "SKILLS_GIT_SAML_SSO_BLOCKED", "SKILLS_GIT_CLONE_FAILED"].any({ code => error.code == code })
+}
+
+/// What may be wrong with the ref in `source`, or `""`.
+priv fn missing_ref_hint(source: str, error: bskills.core.Diag) -> str needs { std.sys.Env, std.sys.Fs } {
+    if error.code != "SKILLS_GIT_CLONE_FAILED" || !bskills.sources.is_missing_ref_error(error.why) { return "" }
+    if bskills.sources.has_github_root_fragment_ref(source) {
+        return "The URL fragment was treated as a Git ref. If you copied a README link, remove the #... part."
+    }
+    let has_slash: Option<bool> = try bskills.sources.may_have_unencoded_ref_slash(source)
+    if has_slash ?? false {
+        return "Only the first path segment after /tree/ was treated as the Git ref. If the branch or tag name contains slashes, write each one as %2F, for example /tree/feature%2Flogin."
+    }
+    ""
+}
+
+/// Reports an error that stopped the run after it started.
+pub fn Context.report_failed_add(ctx: Context, mut run: AddRun, source: str, error: bskills.core.Diag) -> AddOutcome needs { CommandServices } {
+    let palette = ctx.console.palette
+    let text = palette.format_diag(error)
+    let row = error.why.clone()
+    if is_git_clone_error(error) {
+        let hint = missing_ref_hint(source, error)
+        ctx.console.log_error(palette.red("Failed to clone repository"))
+        let lines: Vec<str> = [palette.dim(line) for line in text.split("\n")]
+        if hint != "" { lines.push(palette.dim(hint)) }
+        ctx.console.diagnostic_detail(std.text.join(lines, "\n"))
+        row = "Failed to clone repository\n${error.why}"
+        if hint != "" { row.push("\n${hint}") }
+    } else { ctx.console.log_error(text) }
+    ctx.show_non_interactive_tip(mut run)
+    ctx.console.outro(palette.red("Installation failed"))
+    run.add_error_row(row)
+    AddOutcome { status: 1 }
+}
+
+pub fn Context.report_missing_source(ctx: Context, mut run: AddRun) -> AddEnded needs { std.sys.Stdio } {
+    let palette = ctx.console.palette
+    if ctx.console.quiet {
+        let error = missing_argument("source")
+        if !run.options.json { ctx.console.log_error(palette.format_diag(error)) }
+        return run.end_with_text(palette.format_diag(error))
+    }
+    let banner = palette.bg_red(palette.white(palette.bold(" ERROR ")))
+    for line in [
+        "", "${banner} ${palette.red("Missing required argument: source")}", "",
+        palette.dim("  Usage:"),
+        "    ${palette.cyan("npx skills add")} ${palette.yellow("<source>")} ${palette.dim("[options]")}", "",
+        palette.dim("  Example:"),
+        "    ${palette.cyan("npx skills add")} ${palette.yellow("vercel-labs/agent-skills")}", "",
+    ] { ctx.console.print_line(line) }
+    run.end_with_text("Missing required argument: source")
+}
+
+pub fn Context.end_all_excluded(ctx: Context, what: str) -> AddEnded needs { std.sys.Stdio } {
+    ctx.console.outro("${what} skills were excluded; nothing was installed.")
+    AddEnded { status: 0 }
+}
+
+priv fn no_matching_skills(requested: Vec<str>, available: Vec<str>) -> bskills.core.Diag {
+    let fix: str = ""
+    if available.len() > 0 {
+        fix = "Available skills:"
+        for name in available { fix.push("\n  - ${name}") }
+    }
+    bskills.core.Diag { code: "SKILLS_NO_MATCHING_SKILLS", why: "No matching skills found for: ${std.text.join(requested, ", ")}", fix }
+}
+
+pub fn Context.show_non_interactive_tip(ctx: Context, mut run: AddRun) needs { std.sys.Stdio } {
+    if run.shown_tip { return }
+    ctx.console.log_message(ctx.console.palette.dim("Tip: use the --yes (-y) and --global (-g) flags to install without prompts."))
+    run.shown_tip = true
+}

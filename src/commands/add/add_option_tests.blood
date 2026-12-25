@@ -27,9 +27,9 @@ test "reports a rename failure after selecting $selectors" {
             for arg in ["--rename", "renamed", "-a", "universal", "-y", "--json"] { args.push(arg.clone()) }
             let r = run_cli(args)?
             assert r.status == 1
-            let skipped = if with_excluded { "${excluded},${missing}" } else { missing.clone() }
+            let skipped = if with_excluded { "${excluded}," } else { "" }
             let shown = compact(r.out)?
-            assert shown.starts_with("[${skipped},{\"status\":\"failed\",\"error\":\"")
+            assert shown.starts_with("[${skipped}${missing},{\"status\":\"failed\",\"error\":\"")
             assert shown.contains("--rename installs one skill")
             // The skipped skills and one failure, and no other row.
             assert std.text.split(shown, "\"status\":").len() == (if with_excluded { 4 } else { 3 })

@@ -1,0 +1,192 @@
+/// Deletes installed skills: the agent folders first, then the shared copy and the lock entry. Part
+/// of upstream's `src/commands/remove.ts`.
+namespace bskills.commands
+
+@derive(Eq, Show)
+pub struct RemoveSkillResult {
+    pub skill: str,
+    /// Where the lock says the skill came from.
+    pub source: str = "",
+    pub source_type: str = "",
+    /// The source's name for the skill when it was installed with `--rename`.
+    pub skill_name: Option<str> = .None,
+    /// The names of the agents that still use the shared copy.
+    pub kept_by_agents: Vec<str> = [],
+    /// Why the removal failed.
+    pub error: Option<str> = .None,
+}
+
+@derive(Eq, Show)
+pub struct RemoveSkillsOptions {
+    pub global: bool,
+    pub target_agents: Vec<str>,
+    /// Whether to remove the lock entry too.
+    pub lockfile: bool = true,
+    /// A folder that cannot be removed fails the skill instead of giving a warning.
+    pub fail_on_agent_error: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct RemoveSkillsOutcome {
+    pub results: Vec<RemoveSkillResult> = [],
+    pub warnings: Vec<bskills.core.Diag> = [],
+    /// Agent folders that could not be cleaned, as messages.
+    pub agent_errors: Vec<str> = [],
+}
+
+/// Whether the project folder `path` may be the user's own work. Agents with plain folders, such as
+/// `skills` or `data/skills`, share them with sources. Only an unchanged copy from a locked source
+/// elsewhere is ours.
+priv fn is_unmanaged_project_dir(path: str, host: bskills.agents.Host, entry: Option<bskills.lock.LocalLockEntry>) -> bool needs { std.sys.Fs } {
+    if std.path.relative(host.cwd, path).starts_with(".") { return false }
+    let .Some(locked) = entry else { return true }
+    if locked.source_type == "local" && host.paths_overlap(locked.source, path) { return true }
+    let hash = bskills.skills.compute_skill_folder_hash(path, bskills.sources.CloneRoots.new()) catch { std.sys.IoError { .. } => return true }
+    hash != locked.computed_hash
+}
+
+/// Removes the entry `path` of one agent. Leaves it when it is the shared copy itself, reached
+/// through a linked folder, or when it may be the user's own work.
+priv fn clean_agent_path(path: str, canonical: str, host: bskills.agents.Host, project_lock: Option<bskills.lock.LockDocument>, skill: str, mut warnings: Vec<bskills.core.Diag>)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(stat) = lstat_or_none(path) else { return }
+    if stat.kind == .Symlink {
+        if bskills.agents.resolve_parent_symlinks(path) == bskills.agents.resolve_parent_symlinks(canonical) { return }
+    } else {
+        if is_same_path(path, canonical) { return }
+        if project_lock is .Some(lock) && is_unmanaged_project_dir(path, host, lock.local_entry(skill)) {
+            warnings.push(remove_unmanaged_dir_kept(path))
+            return
+        }
+    }
+    remove_whole(path)?
+}
+
+/// Removes `path` with its contents. Unlinks a symlink and never follows one. When the parent folder
+/// cannot be written to, fails before anything inside is lost.
+priv fn remove_whole(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { std.sys.Fs.remove(path)? } catch {
+        std.sys.IoError { kind, path: at } => match kind {
+            .NotFound => {},
+            .NotEmpty => std.sys.Fs.remove_tree(path)?,
+            _ => fail std.sys.IoError { kind, path: at },
+        },
+    }
+}
+
+/// Whether the agent's `path` leads to a folder through the shared entry `canonical`. Two links to
+/// one other folder do not count.
+priv fn uses_canonical_entry(path: str, canonical: str) -> bool needs { std.sys.Fs } {
+    if !leads_to_dir(path) { return false }
+    let wanted = bskills.agents.resolve_parent_symlinks(canonical)
+    let current = bskills.agents.resolve_parent_symlinks(path)
+    let seen: Vec<str> = []
+    while current != wanted {
+        if seen.contains(current) { return false }
+        seen.push(current.clone())
+        let target = try { std.sys.Fs.read_link(current)? } catch { std.sys.IoError { .. } => return false }
+        // The text is not normalized: the system follows a symlink before it applies `..`.
+        let next = if std.path.is_abs(target) { target } else { "${std.path.parent(current) ?? "/"}/${target}" }
+        let cut = std.text.rfind(next, "/") ?? 0
+        let .Some(parent) = real_path_or_none(if cut == 0 { "/" } else { next[0..cut].clone() }) else { return false }
+        current = bskills.agents.join_path(parent, next[cut + 1..next.len()].clone())
+    }
+    true
+}
+
+/// Removes `skills` from the target agents. The shared copy and the lock entry go too when no other
+/// agent uses them. A skill that fails does not stop the others.
+pub fn remove_installed_skills(skills: Vec<str>, host: bskills.agents.Host, options: RemoveSkillsOptions) -> RemoveSkillsOutcome
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bskills.core.Diag, std.sys.IoError } {
+    let targets: Vec<bskills.agents.AgentSpec> = []
+    let others: Vec<bskills.agents.AgentSpec> = []
+    for id in bskills.agents.get_agent_ids() {
+        let .Some(spec) = bskills.agents.get_agent(id) else { continue }
+        if options.global && !spec.supports_global_install() { continue }
+        if options.target_agents.contains(id) { targets.push(spec) } else { others.push(spec) }
+    }
+    if targets.len() == 0 { fail remove_no_target_agents() }
+    let project_lock: Option<bskills.lock.LockDocument> = if options.global { .None } else { .Some(bskills.lock.read_local_lock(host.cwd)?) }
+
+    let outcome = RemoveSkillsOutcome {}
+    for skill in skills {
+        let result = try { remove_one_skill(skill, host, targets, others, project_lock, options, mut outcome)? } catch {
+            bskills.core.Diag { why, .. } => RemoveSkillResult { skill: skill.clone(), error: .Some(why) },
+            std.sys.IoError { kind, path } => RemoveSkillResult { skill: skill.clone(), error: .Some(io_problem(std.sys.IoError { kind, path })) },
+        }
+        outcome.results.push(result)
+    }
+    outcome
+}
+
+priv fn remove_one_skill(
+    skill: str,
+    host: bskills.agents.Host,
+    targets: Vec<bskills.agents.AgentSpec>,
+    others: Vec<bskills.agents.AgentSpec>,
+    project_lock: Option<bskills.lock.LockDocument>,
+    options: RemoveSkillsOptions,
+    mut outcome: RemoveSkillsOutcome,
+) -> RemoveSkillResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bskills.core.Diag, std.sys.IoError } {
+    let global = options.global
+    let canonical = bskills.agents.get_canonical_path(skill, global, host)?
+    let folder = bskills.skills.sanitize_name(skill)
+    let targets_canonical = false
+    for spec in targets {
+        let install_path = bskills.agents.get_install_path(skill, spec, global, host)?
+        if install_path == canonical { targets_canonical = true }
+        // Agents that read the shared folder may still have an entry in their own one.
+        let paths: Vec<str> = [install_path]
+        let own_dir: Option<str> = if global { spec.global_dir(host) } else { .Some(bskills.agents.join_path(host.cwd, spec.skills_dir)) }
+        if own_dir is .Some(dir) { add_name(mut paths, bskills.agents.join_path(dir, folder)) }
+        if !global && spec.has_subagents {
+            for subagent in bskills.agents.get_eve_subagents(host.cwd) {
+                add_name(mut paths, bskills.agents.join_path(bskills.agents.get_eve_subagent_skills_dir(subagent, host.cwd), folder))
+            }
+        }
+        for path in paths {
+            // The shared copy waits until the other agents are checked.
+            if path == canonical { continue }
+            try { clean_agent_path(path, canonical, host, project_lock, skill, mut outcome.warnings)? } catch {
+                std.sys.IoError { kind, path: at } => {
+                    let e = std.sys.IoError { kind, path: at }
+                    if options.fail_on_agent_error { fail e }
+                    outcome.agent_errors.push("Could not remove skill from ${spec.display_name}: ${io_problem(e)}")
+                },
+            }
+        }
+    }
+
+    let detected = bskills.agents.detect_installed_agents(host)
+    let kept_by: Vec<str> = []
+    for spec in others {
+        let path = bskills.agents.get_install_path(skill, spec, global, host)?
+        let is_detected = detected.contains(spec.id)
+        // Agents that share the folder do not keep it once one of them is a target.
+        if path == canonical && (targets_canonical || !is_detected) { continue }
+        let uses = if is_detected { lstat_or_none(path) is .Some(_) } else { uses_canonical_entry(path, canonical) }
+        if uses { kept_by.push(spec.display_name.clone()) }
+    }
+
+    let lock = if global { bskills.lock.read_global_lock()? } else { bskills.lock.read_local_lock(host.cwd)? }
+    if kept_by.len() == 0 {
+        if targets_canonical {
+            let _ = cleanup_legacy_skill_dirs(host, [skill.clone()], global)?
+        }
+        remove_whole(canonical)?
+        // Last: when a removal above fails, the skill stays locked.
+        if options.lockfile {
+            let _ = if global { bskills.lock.remove_from_global_lock(skill)? } else { bskills.lock.remove_from_local_lock(host.cwd, skill)? }
+        }
+    }
+    let source = lock_text(lock, skill, "source")
+    let source_type = lock_text(lock, skill, "sourceType")
+    let skill_name = lock_text(lock, skill, "skillName")
+    RemoveSkillResult {
+        skill: skill.clone(),
+        source: if source == "" { "local" } else { source },
+        source_type: if source_type == "" { "local" } else { source_type },
+        skill_name: if skill_name == "" { .None } else { .Some(skill_name) },
+        kept_by_agents: kept_by,
+    }
+}

@@ -70,7 +70,7 @@ priv fn slug_repository(slug: str) -> str {
 }
 
 /// The skills that skills.sh finds for `query`, only from `owner` when it is given.
-pub fn fetch_search_matches(query: str, owner: Option<str>) -> Vec<SearchSkill> needs { http.Client, std.sys.Env } fails { bskills.core.Diag } {
+priv fn fetch_search_matches(query: str, owner: Option<str>) -> Vec<SearchSkill> needs { http.Client, std.sys.Env } fails { bskills.core.Diag } {
     fetch_matches_from(search_api_base(), query, owner)?
 }
 

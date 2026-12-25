@@ -1,184 +1,8 @@
-/// Which agents, scope and install mode a command uses. Mirrors upstream's
-/// `src/commands/add/targets.ts`.
-///
-/// Upstream ends the process when the user cancels a prompt. Here every function that asks fails
-/// with [[InstallCancelled]] instead, after it told the user; the command returns its `status`.
+/// Settles the agents, the scope and the mode of an installation, and asks for what the command line
+/// leaves open. The choosing part of upstream's `src/commands/add/targets.ts`.
 namespace bskills.commands
 
-/// One place to install to: an agent, or one of Eve's subagents.
-@derive(Eq, Show)
-pub struct InstallTarget {
-    pub agent: str,
-    /// `.None` is the root agent.
-    pub subagent: Option<str> = .None,
-}
-
-@derive(Eq, Show, Copy)
-pub enum AutomaticChoice { All, Detected }
-
-/// The chosen agents, before the scope is certain.
-@derive(Eq, Show)
-pub struct TargetAgentSelection {
-    pub agents: Vec<str>,
-    /// Whether to install globally; `.None` when nobody said.
-    pub global: Option<bool> = .None,
-    /// The user picked the agents in a prompt.
-    pub explicit: bool = false,
-    /// Why nobody had to choose, if so.
-    pub automatic: Option<AutomaticChoice> = .None,
-}
-
-/// Where a command installs.
-@derive(Eq, Show)
-pub struct FinalTargets {
-    pub agents: Vec<str>,
-    pub targets: Vec<InstallTarget>,
-    pub global: bool,
-}
-
-/// How a command installs.
-@derive(Eq, Show, Copy)
-pub struct ResolvedInstallMode {
-    pub mode: bskills.agents.InstallMode,
-    /// The lock file must say that the skill was copied, because copying is not the default here.
-    pub lock_as_copied: bool,
-}
-
-/// The user stopped the command. The message is already printed.
-@derive(Eq, Show, Copy)
-pub struct InstallCancelled {
-    /// The exit status: 1 when there was no terminal to answer on.
-    pub status: u8,
-}
-
 priv const AGENT_SELECT_MESSAGE: str = "Which agents do you want to install to?"
-
-pub fn no_target_agents() -> bskills.core.Diag {
-    bskills.core.Diag {
-        code: "SKILLS_NO_TARGET_AGENTS",
-        why: "No allowed agents to target.",
-        fix: "Name agents that config.agents allows, or widen config.agents.include.",
-    }
-}
-
-pub fn prompt_requires_tty() -> bskills.core.Diag {
-    bskills.core.diag("SKILLS_PROMPT_REQUIRES_TTY", "Interactive prompt required but stdin is not a TTY. Nothing was installed. Use --agent <name> (or --agent '*') and -y to run non-interactively.")
-}
-
-/// The agent `id`, or an error for a name that no agent has.
-priv fn known_agent(id: str) -> bskills.agents.AgentSpec fails { bskills.core.Diag } {
-    bskills.agents.get_agent(id) ?? fail bskills.config.invalid_agents([id.clone()], bskills.agents.get_agent_ids())
-}
-
-priv fn agent_has(id: str, holds: |bskills.agents.AgentSpec| -> bool from {}) -> bool {
-    if bskills.agents.get_agent(id) is .Some(spec) { holds(spec) } else { false }
-}
-
-priv fn agent_display_name(id: str) -> str {
-    if bskills.agents.get_agent(id) is .Some(spec) { spec.display_name.clone() } else { id.clone() }
-}
-
-priv fn supports_global(id: str) -> bool { agent_has(id, { spec => spec.supports_global_install() }) }
-
-/// `first` and then what `second` adds, each once.
-priv fn union_of(first: Vec<str>, second: Vec<str>) -> Vec<str> {
-    let all: Vec<str> = []
-    for text in first { if !all.contains(text) { all.push(text.clone()) } }
-    for text in second { if !all.contains(text) { all.push(text.clone()) } }
-    all
-}
-
-pub fn InstallTarget.display_name(target: InstallTarget) -> str {
-    let name = agent_display_name(target.agent)
-    let subagent = target.subagent ?? ""
-    if subagent == "" { name } else { "${name} (${bskills.skills.strip_terminal_escapes(subagent)})" }
-}
-
-/// Names the target within one run.
-pub fn InstallTarget.key(target: InstallTarget) -> str {
-    let subagent = target.subagent ?? ""
-    if subagent == "" { target.agent.clone() } else { "${target.agent}:${subagent}" }
-}
-
-/// The places to install to. `subagents` counts only for agents that have them; `.None` in it is
-/// the root agent.
-pub fn build_install_targets(agents: Vec<str>, subagents: Vec<Option<str>>) -> Vec<InstallTarget> {
-    let targets: Vec<InstallTarget> = []
-    for agent in agents {
-        if agent_has(agent, { spec => spec.has_subagents }) {
-            for subagent in subagents { targets.push(InstallTarget { agent: agent.clone(), subagent: subagent.clone() }) }
-        } else {
-            targets.push(InstallTarget { agent: agent.clone() })
-        }
-    }
-    targets
-}
-
-/// `agents` and the universal agents that read the shared global folder. Universal agents with a
-/// global folder of their own, such as Antigravity, are left out.
-pub fn ensure_universal_agents(agents: Vec<str>) -> Vec<str> {
-    let shared: Vec<str> = [id.clone() for id in bskills.agents.get_universal_agents() if agent_has(id, { spec => spec.reads_canonical_globally() })]
-    union_of(agents, shared)
-}
-
-/// Links only when the targets are in more than one folder; otherwise a plain copy.
-pub fn default_install_mode(targets: Vec<InstallTarget>, global: bool, host: bskills.agents.Host) -> bskills.agents.InstallMode
-    needs { std.sys.Env, std.sys.Fs } {
-    let folders: Vec<str> = []
-    let each_owns_its_copy = true
-    for target in targets {
-        let .Some(spec) = bskills.agents.get_agent(target.agent) else { continue }
-        let folder = spec.base_dir(global, host, target.subagent)
-        if !folders.contains(folder) { folders.push(folder) }
-        if !spec.owns_canonical_dir { each_owns_its_copy = false }
-    }
-    if folders.len() <= 1 || each_owns_its_copy { .Copy } else { .Symlink }
-}
-
-/// Whether `agents.include` and `agents.exclude` of the config allow the agent.
-pub fn Context.is_agent_allowed(ctx: Context, id: str) -> bool {
-    let .Some(rules) = ctx.config.agents else { return true }
-    if rules.include is .Some(include) { if !include.contains(id) { return false } }
-    if rules.exclude is .Some(exclude) { if exclude.contains(id) { return false } }
-    true
-}
-
-pub fn Context.allowed_agents(ctx: Context, agents: Vec<str>) -> Vec<str> {
-    [id.clone() for id in agents if ctx.is_agent_allowed(id)]
-}
-
-/// Fails for an unknown agent, or one that the config forbids.
-pub fn Context.validate_requested_agents(ctx: Context, requested: Vec<str>) fails { bskills.core.Diag } {
-    let known = bskills.agents.get_agent_ids()
-    let invalid: Vec<str> = [id.clone() for id in requested if !known.contains(id)]
-    if invalid.len() > 0 { fail bskills.config.invalid_agents(invalid, known) }
-    let refused: Vec<str> = [id.clone() for id in requested if !ctx.is_agent_allowed(id)]
-    if refused.len() > 0 {
-        fail bskills.core.diag("SKILLS_AGENT_NOT_ALLOWED", "Not allowed by config.agents: ${std.text.join(refused, ", ")}")
-    }
-}
-
-/// The agents that the config allows, chosen without a question: the running agent, else the only
-/// agent of the project, else the detected ones, else all. The first and third come with the
-/// universal agents.
-pub fn Context.non_interactive_target_agents(ctx: Context, prefer_project_exclusive: bool) -> Vec<str>
-    needs { std.sys.Env, std.sys.Fs } {
-    if bskills.agents.agent_id_of_running_agent(ctx.running_agent ?? "") is .Some(running) {
-        let targets = ctx.allowed_agents(ensure_universal_agents([running]))
-        if targets.len() > 0 { return targets }
-    }
-    let installed = bskills.agents.detect_installed_agents(ctx.host)
-    if prefer_project_exclusive {
-        for id in installed {
-            if ctx.is_agent_allowed(id) && agent_has(id, { spec => spec.project_exclusive }) { return [id.clone()] }
-        }
-    }
-    if installed.len() > 0 {
-        let detected = ctx.allowed_agents(ensure_universal_agents(installed))
-        if detected.len() > 0 { return detected }
-    }
-    ctx.allowed_agents(bskills.agents.get_agent_ids())
-}
 
 /// Tells the user that the installation stops, and gives the failure for it.
 pub fn cancel_installation(console: bskills.ui.Console) -> InstallCancelled needs { std.sys.Stdio } {
@@ -186,21 +10,6 @@ pub fn cancel_installation(console: bskills.ui.Console) -> InstallCancelled need
     if std.sys.Stdio.is_tty(0) { return InstallCancelled { status: 0 } }
     std.sys.Stdio.eprintln(console.palette.format_diag(prompt_requires_tty()))
     InstallCancelled { status: 1 }
-}
-
-/// Leaves out agents without a global folder on a global install. Keeps those in `named`, so that
-/// they give an error, and keeps all when none has such a folder.
-pub fn skip_agents_without_global_dir(console: bskills.ui.Console, agents: Vec<str>, global: bool, named: Vec<str> = []) -> Vec<str>
-    needs { std.sys.Stdio } {
-    if !global { return agents.clone() }
-    let kept: Vec<str> = []
-    let skipped: Vec<str> = []
-    for id in agents {
-        if supports_global(id) || named.contains(id) { kept.push(id.clone()) } else { skipped.push(agent_display_name(id)) }
-    }
-    if skipped.len() == 0 || !(agents.any({ id => supports_global(id) })) { return agents.clone() }
-    console.log_info("Skipping ${bskills.ui.format_list(skipped)}: no global skills directory")
-    kept
 }
 
 priv fn agent_items(agents: Vec<str>) -> Vec<bskills.ui.SearchItem> {
@@ -305,6 +114,43 @@ pub fn Context.prompt_for_install_mode(mut ctx: Context) -> bskills.agents.Insta
     if mode == "copy" { .Copy } else { .Symlink }
 }
 
+/// Asks whether to go on.
+pub fn Context.confirm_proceed(mut ctx: Context, message: str = "Proceed with installation?", initial: bool = true)
+    needs { CommandServices } fails { InstallCancelled } {
+    if ctx.console.confirm(message, initial) != .Some(true) { fail cancel_installation(ctx.console) }
+}
+
+/// Asks for the scope, unless given, and the agents.
+priv fn Context.pick_agents(mut ctx: Context, scope: Option<bool>, installed: Vec<str>) -> TargetAgentSelection
+    needs { CommandServices } fails { InstallCancelled } {
+    let global = scope ?? ctx.prompt_for_install_scope()?
+    let agents = ctx.select_agents_interactive(global, installed) ?? fail cancel_installation(ctx.console)
+    TargetAgentSelection { agents, global: .Some(global), explicit: true }
+}
+
+/// The subagents to install to; `.None` is the root agent.
+priv fn Context.select_subagent_targets(mut ctx: Context, spec: bskills.agents.AgentSpec, named: Vec<str>, yes: bool, global: bool) -> Vec<Option<str>>
+    needs { CommandServices } fails { InstallCancelled } {
+    if named.len() > 0 {
+        let chosen: Vec<Option<str>> = []
+        for name in named {
+            let subagent: Option<str> = if name == "root" || name == "." { .None } else { .Some(name.clone()) }
+            if !chosen.contains(subagent) { chosen.push(subagent) }
+        }
+        return chosen
+    }
+    if global || yes { return [.None] }
+    let available = bskills.agents.get_eve_subagents(ctx.host.cwd)
+    if available.len() == 0 { return [.None] }
+    let choices: Vec<bskills.ui.Choice> = [bskills.ui.Choice { value: "", label: "Root agent", hint: spec.skills_dir.clone() }]
+    for name in available {
+        let safe = bskills.skills.strip_terminal_escapes(name)
+        choices.push(bskills.ui.Choice { value: name.clone(), label: safe.clone(), hint: "${bskills.agents.EVE_SUBAGENTS_DIR}/${safe}/skills" })
+    }
+    let answer = ctx.console.multiselect(bskills.agents.EVE_SUBAGENT_PROMPT, choices, [""], true) ?? fail cancel_installation(ctx.console)
+    [if name == "" { Option<str>.None } else { Option.Some(name.clone()) } for name in answer]
+}
+
 /// The install mode: from the flags, else the config, else a question when linking makes sense.
 pub fn Context.resolve_install_mode(
     mut ctx: Context, chosen: FinalTargets, requested: Option<bskills.agents.InstallMode>, yes: bool,
@@ -316,12 +162,6 @@ pub fn Context.resolve_install_mode(
     let mode = named ?? inferred
     if named is .None && !yes && mode == .Symlink { mode = ctx.prompt_for_install_mode()? }
     ResolvedInstallMode { mode, lock_as_copied: mode == .Copy && (named == .Some(.Copy) || inferred == .Symlink) }
-}
-
-/// Asks whether to go on.
-pub fn Context.confirm_proceed(mut ctx: Context, message: str = "Proceed with installation?", initial: bool = true)
-    needs { CommandServices } fails { InstallCancelled } {
-    if ctx.console.confirm(message, initial) != .Some(true) { fail cancel_installation(ctx.console) }
 }
 
 pub fn Context.detect_agents_with_spinner(ctx: Context) -> Vec<str> needs { CommandServices } {
@@ -380,37 +220,6 @@ pub fn Context.choose_target_agents(mut ctx: Context, request: AgentRequest) -> 
         return TargetAgentSelection { agents: ctx.allowed_agents(ensure_universal_agents(installed)), global, automatic: .Some(.Detected) }
     }
     ctx.pick_agents(global, installed)?
-}
-
-/// Asks for the scope, unless given, and the agents.
-priv fn Context.pick_agents(mut ctx: Context, scope: Option<bool>, installed: Vec<str>) -> TargetAgentSelection
-    needs { CommandServices } fails { InstallCancelled } {
-    let global = scope ?? ctx.prompt_for_install_scope()?
-    let agents = ctx.select_agents_interactive(global, installed) ?? fail cancel_installation(ctx.console)
-    TargetAgentSelection { agents, global: .Some(global), explicit: true }
-}
-
-/// The subagents to install to; `.None` is the root agent.
-priv fn Context.select_subagent_targets(mut ctx: Context, spec: bskills.agents.AgentSpec, named: Vec<str>, yes: bool, global: bool) -> Vec<Option<str>>
-    needs { CommandServices } fails { InstallCancelled } {
-    if named.len() > 0 {
-        let chosen: Vec<Option<str>> = []
-        for name in named {
-            let subagent: Option<str> = if name == "root" || name == "." { .None } else { .Some(name.clone()) }
-            if !chosen.contains(subagent) { chosen.push(subagent) }
-        }
-        return chosen
-    }
-    if global || yes { return [.None] }
-    let available = bskills.agents.get_eve_subagents(ctx.host.cwd)
-    if available.len() == 0 { return [.None] }
-    let choices: Vec<bskills.ui.Choice> = [bskills.ui.Choice { value: "", label: "Root agent", hint: spec.skills_dir.clone() }]
-    for name in available {
-        let safe = bskills.skills.strip_terminal_escapes(name)
-        choices.push(bskills.ui.Choice { value: name.clone(), label: safe.clone(), hint: "${bskills.agents.EVE_SUBAGENTS_DIR}/${safe}/skills" })
-    }
-    let answer = ctx.console.multiselect(bskills.agents.EVE_SUBAGENT_PROMPT, choices, [""], true) ?? fail cancel_installation(ctx.console)
-    [if name == "" { Option<str>.None } else { Option.Some(name.clone()) } for name in answer]
 }
 
 /// Settles the scope and the subagents. `named` holds the agents that the user asked for by name.

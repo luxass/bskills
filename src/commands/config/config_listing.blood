@@ -1,0 +1,213 @@
+/// Shows config values: `config list` and `config get`. Part of upstream's `src/commands/config.ts`.
+namespace bskills.commands
+
+/// The keys that `config list` shows. `audit` shows as its two parts.
+priv fn shown_config_keys() -> Vec<str> { [key.clone() for key in bskills.config.config_key_paths() if key != "audit"] }
+
+/// `value` as plain text without terminal escapes.
+priv fn plain_config_text(value: std.json.Value) -> str {
+    bskills.skills.sanitize_metadata(match value {
+        .Str { value: text } => text.clone(),
+        .Number { value: number } => bskills.lock.js_number_text(number.text),
+        _ => std.json.encode(value),
+    })
+}
+
+priv fn plain_config_items(items: buf<std.json.Value>) -> Vec<str> { [plain_config_text(items[i]) for i in 0..items.len()] }
+
+/// `value` on one line, without colours.
+priv fn config_value_line(value: std.json.Value) -> str {
+    match value {
+        .List { items } => if items.len() == 0 { "[]" } else { std.text.join(plain_config_items(items), ", ") },
+        _ => plain_config_text(value),
+    }
+}
+
+priv fn pad_end(text: str, width: u64) -> str {
+    let out = text.clone()
+    while bskills.ui.text_width(out) < width { out = "${out} " }
+    out
+}
+
+priv fn longest(texts: Vec<str>) -> u64 {
+    let width: u64 = 0
+    for text in texts { width = std.num.max(width, bskills.ui.text_width(text)) }
+    width
+}
+
+/// `config` as the object that a config file would hold.
+priv fn config_object(config: bskills.config.SkillsConfig) -> std.json.Value {
+    let object = bskills.lock.empty_object()
+    for key in shown_config_keys() {
+        let at = std.bytes.find_byte(key, 0, key.len(), '.')
+        let top = key[0..at].clone()
+        if top == "audit" {
+            // A boolean when only `enabled` is set.
+            if bskills.config.raw_config_value(config, "audit") is .Some(audit) { bskills.lock.set_member(mut object, "audit", audit.clone()) }
+            continue
+        }
+        let .Some(value) = bskills.config.raw_config_value(config, key) else { continue }
+        if at == key.len() {
+            bskills.lock.set_member(mut object, key, value.clone())
+            continue
+        }
+        let group = bskills.lock.member(object, top) ?? bskills.lock.empty_object()
+        bskills.lock.set_member(mut group, key[at + 1..key.len()].clone(), value.clone())
+        bskills.lock.set_member(mut object, top, move group)
+    }
+    object
+}
+
+/// The merged settings. With `quiet`, warnings are not printed.
+priv fn Context.merged_config(ctx: Context, quiet: bool) -> bskills.config.LoadedConfig
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { bskills.core.Diag, std.sys.IoError } {
+    let loaded = bskills.config.load_config_layers(bskills.config.LoadConfigOptions { cwd: ctx.host.cwd.clone(), agent_ids: bskills.agents.get_agent_ids() })?
+    if !quiet {
+        for warning in loaded.warnings { ctx.console.warn(warning) }
+    }
+    loaded
+}
+
+pub fn Context.read_target(ctx: Context, target: ConfigTarget, path: str) -> bskills.config.ParsedConfig
+    needs { std.sys.Fs } fails { bskills.core.Diag, std.sys.IoError } {
+    bskills.config.read_config_file(path, target.layer(), ctx.host.cwd, bskills.agents.get_agent_ids())?
+}
+
+pub fn Context.config_list(ctx: Context, target: ConfigTarget, json: bool) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { bskills.core.Diag, std.sys.IoError } {
+    ctx.console.print_result(if target.is_explicit { ctx.config_file_listing(target, json)? } else { ctx.merged_config_listing(json)? })?
+    0
+}
+
+/// The settings of one config file.
+priv fn Context.config_file_listing(ctx: Context, target: ConfigTarget, json: bool) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { bskills.core.Diag, std.sys.IoError } {
+    let palette = ctx.console.palette
+    let dim = palette.start_dim()
+    let reset = palette.reset()
+    let path = target.default_path(ctx.host.cwd)
+    let config = bskills.config.SkillsConfig { }
+    let exists = false
+    if bskills.config.discover_config_file(path)? is .Some(found) {
+        exists = true
+        path = found.path.clone()
+        if !json && found.warning is .Some(warning) { ctx.console.warn(warning) }
+        let parsed = ctx.read_target(target, path)?
+        if !json {
+            for warning in parsed.warnings { ctx.console.warn(warning) }
+        }
+        config = parsed.config.clone()
+    }
+    if json {
+        let object = bskills.lock.empty_object()
+        bskills.lock.set_member(mut object, "scope", bskills.lock.json_text(target.id()))
+        bskills.lock.set_member(mut object, "path", bskills.lock.json_text(path))
+        bskills.lock.set_member(mut object, "exists", .Bool { value: exists })
+        bskills.lock.set_member(mut object, "config", config_object(config))
+        return std.json.encode_pretty(object)
+    }
+    if !exists { return "${dim}No ${target.id()} config file found at ${path}${reset}" }
+    let lines: Vec<str> = ["${palette.start_bold()}${target.id()} config${reset} ${dim}(${path})${reset}"]
+    let keys = shown_config_keys()
+    for key in keys {
+        if bskills.config.raw_config_value(config, key) is .Some(value) { lines.push("  ${pad_end(key, longest(keys))}  ${config_value_line(value)}") }
+    }
+    if lines.len() == 1 { lines.push("  ${dim}(empty)${reset}") }
+    std.text.join(lines, "\n")
+}
+
+/// Every setting with its value and where that comes from.
+priv fn Context.merged_config_listing(ctx: Context, json: bool) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { bskills.core.Diag, std.sys.IoError } {
+    let loaded = ctx.merged_config(json)?
+    // In the order of upstream's JSON for the files and of its text for people.
+    let files: [(str, Option<str>); 3] = [("file", loaded.explicit_file.clone()), ("local", loaded.local_file.clone()), ("global", loaded.global_file.clone())]
+    let keys = shown_config_keys()
+    if json {
+        let sources = bskills.lock.empty_object()
+        for (name, file) in files {
+            if file is .Some(path) { bskills.lock.set_member(mut sources, name, bskills.lock.json_text(path)) }
+        }
+        let effective = bskills.lock.empty_object()
+        for key in keys {
+            let row = bskills.lock.empty_object()
+            bskills.lock.set_member(mut row, "value", bskills.config.effective_config_value(loaded.config, key) ?? .Null)
+            bskills.lock.set_member(mut row, "source", bskills.lock.json_text(loaded.origin(key).id()))
+            bskills.lock.set_member(mut effective, key, move row)
+        }
+        let object = bskills.lock.empty_object()
+        bskills.lock.set_member(mut object, "sources", move sources)
+        bskills.lock.set_member(mut object, "config", config_object(loaded.config))
+        bskills.lock.set_member(mut object, "effective", move effective)
+        return std.json.encode_pretty(object)
+    }
+
+    let palette = ctx.console.palette
+    let dim = palette.start_dim()
+    let bold = palette.start_bold()
+    let reset = palette.reset()
+    let lines: Vec<str> = ["${bold}Effective config${reset}"]
+    for (name, file) in files {
+        if file is .Some(path) { lines.push("  ${dim}${name}: ${path}${reset}") }
+    }
+    if lines.len() == 1 { lines.push("  ${dim}(defaults)${reset}") }
+    lines.push("")
+    let values: Vec<str> = [config_value_line(bskills.config.effective_config_value(loaded.config, key) ?? .Null) for key in keys]
+    let value_width = std.num.min(longest(values), 32)
+    for i in 0..keys.len() {
+        let source = loaded.origin(keys[i])
+        let key = pad_end(keys[i], longest(keys))
+        let gap = pad_end("", std.num.max(value_width + 2, bskills.ui.text_width(values[i]) + 2) - bskills.ui.text_width(values[i]))
+        lines.push(if source == .Default {
+            "  ${dim}${key}${reset}  ${dim}${values[i]}${reset}${gap}${dim}default${reset}"
+        } else {
+            "  ${bold}${key}${reset}  ${values[i]}${gap}${origin_badge(palette, source)}"
+        })
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn origin_badge(palette: bskills.ui.Palette, source: bskills.config.ConfigSource) -> str {
+    match source {
+        .Default => "${palette.start_dim()}default${palette.reset()}",
+        .Global => palette.green("global"),
+        .Env => "${palette.start_yellow()}env${palette.reset()}",
+        .Local | .File => "${palette.start_cyan()}${source.id()}${palette.reset()}",
+    }
+}
+
+pub fn Context.config_get(ctx: Context, parsed: ParsedArgs, words: Vec<str>, json: bool) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { bskills.core.Diag, std.sys.IoError } {
+    let key = config_key(words, "config get", "a key name")?
+    bskills.config.assert_config_key(key)?
+    let target = config_target(parsed)?
+    let value: Option<std.json.Value> = .None
+    let source: Option<str> = .None
+    if target.is_explicit {
+        if bskills.config.discover_config_file(target.default_path(ctx.host.cwd))? is .Some(found) {
+            value = bskills.config.raw_config_value(ctx.read_target(target, found.path)?.config, key)
+        }
+        if value is .Some(_) { source = .Some(target.id()) }
+    } else {
+        let loaded = ctx.merged_config(json)?
+        value = bskills.config.effective_config_value(loaded.config, key)
+        source = .Some(loaded.origin(key).id())
+    }
+    if json {
+        let object = bskills.lock.empty_object()
+        bskills.lock.set_member(mut object, "key", bskills.lock.json_text(key))
+        bskills.lock.set_member(mut object, "value", value.clone() ?? .Null)
+        bskills.lock.set_member(mut object, "source", json_text_or_null(source))
+        ctx.console.print_result(std.json.encode(object))?
+        return 0
+    }
+    let .Some(found) = value else { return 1 }
+    match found {
+        .List { items } => {
+            for line in plain_config_items(items) { ctx.console.print_result(line)? }
+        },
+        .Object { .. } => ctx.console.print_result(if target.is_explicit { plain_config_text(found) } else { std.json.encode_pretty(found) })?,
+        _ => ctx.console.print_result(plain_config_text(found))?,
+    }
+    0
+}

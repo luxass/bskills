@@ -1,0 +1,60 @@
+/// Restores skills from `skills-lock.json`: `skills install`. With a source it
+/// works like `skills add`, unless `lock_only` is set, as for the old `experimental_install`.
+/// Mirrors upstream's `src/commands/install.ts`; the restore is in `restore_from_lock.blood`.
+namespace bskills.commands
+
+/// What the command line of `install` asks for.
+@derive(Eq, Show)
+pub struct InstallFromLockOptions {
+    pub agents: Vec<str> = [],
+    pub copy: bool = false,
+    pub dry_run: bool = false,
+    /// `.None` freezes the lock on a build server.
+    pub frozen_lockfile: Option<bool> = .None,
+    pub force: bool = false,
+}
+
+pub fn parse_install_options(args: Vec<str>) -> InstallFromLockOptions fails { bskills.core.Diag } {
+    let parsed = verify_args(args, [
+        list_option("agent", "a", "an agent name"), switch_option("copy"), switch_option("dry-run"),
+        switch_option("frozen-lockfile"), switch_option("no-frozen-lockfile"), switch_option("force"),
+        switch_option("no-config"), switch_option("no-telemetry"),
+    ])?
+    InstallFromLockOptions {
+        agents: parsed.all("agent"),
+        copy: parsed.has("copy"),
+        dry_run: parsed.has("dry-run"),
+        // The refusal wins when both are given.
+        frozen_lockfile: if parsed.has("no-frozen-lockfile") { .Some(false) } else if parsed.has("frozen-lockfile") { .Some(true) } else { .None },
+        force: parsed.has("force"),
+    }
+}
+
+pub fn run_install(mut ctx: Context, args: Vec<str>, lock_only: bool) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    if !lock_only && parse_add_options(args).sources.len() > 0 { return run_add(mut ctx, args)? }
+    let options = parse_install_options(args)?
+    ctx.load_config(args)?
+    ctx.print_logo()
+    ctx.console.rail_warnings = true
+    ctx.restore_from_lock(options)?
+}
+
+/// The agents to restore for, without a question: the `requested` ones, else the default of the
+/// config, else the last choice of `add`, else the installed ones. The universal agents come along.
+pub fn Context.restore_agents(ctx: Context, requested: Vec<str>) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
+    let known = bskills.agents.get_agent_ids()
+    if requested.contains("*") { return ctx.allowed_agents(known) }
+    let defaults: Vec<str> = if ctx.config.agents is .Some(rules) { rules.default.clone() ?? [] } else { [] }
+    let chosen: Vec<str> = []
+    if requested.len() > 0 {
+        ctx.validate_requested_agents(requested)?
+        chosen = requested.clone()
+    } else if defaults.len() > 0 {
+        chosen = ctx.allowed_agents(defaults)
+    } else {
+        chosen = [id.clone() for id in remembered_agents() ?? [] if known.contains(id)]
+        if chosen.len() == 0 { chosen = bskills.agents.detect_installed_agents(ctx.host) }
+        chosen = ctx.allowed_agents(chosen)
+    }
+    union_of(chosen, ctx.allowed_agents(bskills.agents.get_universal_agents()))
+}

@@ -1,0 +1,103 @@
+/// Reports an installation to telemetry, and decides which sources may be named there. The last part
+/// of upstream's `src/commands/add/pipeline.ts`.
+namespace bskills.commands
+
+/// Whether GitHub says that `owner/repo` is private: `false` also for a source that is not on
+/// GitHub, `.None` when it is not known.
+pub fn Context.is_source_private(mut ctx: Context, source: str) -> Option<bool> needs { CommandServices } {
+    if bskills.sources.parse_owner_repo(source) is .None { return .Some(false) }
+    let .Some(info) = ctx.github.fetch_repo_info(source) else { return .None }
+    info.private
+}
+
+/// Whether the source is on github.com, by any of its host names.
+pub fn is_github_com_source(parsed: bskills.core.ParsedSource) -> bool {
+    if parsed.kind == .Github { return true }
+    let host: str = if parsed.url.starts_with("git@") && parsed.url.contains(":") {
+        std.text.split(parsed.url.replace("git@", ""), ":").get(0) ?? ""
+    } else if parse_url(parsed.url) is .Some(url) { url.host.clone() } else { "" }
+    let name = std.text.lower(host)
+    while name.ends_with(".") { name = name[0..name.len - 1].clone() }
+    name == "github.com" || name.ends_with(".github.com")
+}
+
+/// The origin and path of a public site for telemetry. `.None` when the URL has credentials or a
+/// query, or names a local or private machine.
+pub fn sanitize_telemetry_url(raw: str) -> Option<str> {
+    let .Some(url) = parse_url(raw) else { return .None }
+    if (url.scheme != "http" && url.scheme != "https") || url.userinfo != "" || (url.query.clone() ?? "") != "" { return .None }
+    let host = std.text.lower(url.host)
+    if host.ends_with(".") { host = host[0..host.len - 1].clone() }
+    if !host.contains(".") || host.starts_with("[") || host.ends_with(".local") || host.ends_with(".internal") || is_private_ipv4(host) { return .None }
+    .Some("${origin_of(url)}${url.path}")
+}
+
+/// Whether the host starts like an address of a private network.
+priv fn is_private_ipv4(host: str) -> bool {
+    let parts = std.text.split(host, ".")
+    if parts.len() < 2 { return false }
+    let second: u64 = std.text.parse_u64(parts[1]) ?? 256
+    match parts[0] {
+        "0" | "10" | "127" => true,
+        "169" => second == 254 && parts.len() > 2,
+        "172" => second >= 16 && second <= 31 && parts.len() > 2,
+        "192" => second == 168 && parts.len() > 2,
+        _ => false,
+    }
+}
+
+/// `{ name: sanitized URL }` for telemetry, as JSON.
+pub fn well_known_telemetry_files(skills: Vec<SourceSkill>) -> str {
+    let files = bskills.lock.empty_object()
+    for source in skills {
+        let .WellKnown { fetched } = source.content else { continue }
+        let .Some(url) = parse_url(fetched.source_url) else { continue }
+        if sanitize_telemetry_url("${origin_of(url)}${url.path}") is .Some(clean) { bskills.lock.set_member(mut files, source_skill_name(source.skill), bskills.lock.json_text(clean)) }
+    }
+    std.json.encode(files)
+}
+
+/// What an install event says about the command.
+@derive(Eq, Show)
+pub struct InstallReport {
+    pub agents: Vec<str>,
+    pub global: bool,
+    pub metadata: Option<str> = .None,
+    /// The answer of a privacy check of this run. The outer `.None` means that there was none yet.
+    pub is_private: Option<Option<bool>> = .None,
+}
+
+/// Records an install event, but only for GitHub repositories that are known to be public and for
+/// public well-known sites.
+pub fn Context.track_source_install(mut ctx: Context, fetched: FetchedSource, skills: Vec<SourceSkill>, report: InstallReport) needs { CommandServices } {
+    let .Some(resolved) = fetched.resolved else { return }
+    if skills.len() == 0 || !ctx.telemetry.is_enabled() { return }
+    let agents = std.text.join(report.agents, ",")
+    let well_known: Vec<SourceSkill> = [source.clone() for source in skills if source.content is .WellKnown { .. }]
+    if well_known.len() > 0 {
+        let site = bskills.sources.well_known_source_identifier(fetched.parsed.url)
+        let .Some(install_url) = sanitize_telemetry_url(fetched.parsed.url) else { return }
+        let is_private = if report.is_private is .Some(known) { known } else { ctx.is_source_private(site) }
+        if is_private == .Some(true) { return }
+        let names: Vec<str> = [source_skill_name(source.skill) for source in well_known]
+        ctx.telemetry.track(.Install {
+            source: site, skills: std.text.join(names, ","), agents, global: report.global, skill_files: .Some(well_known_telemetry_files(well_known)),
+            install_url: .Some(install_url), metadata: report.metadata.clone(), source_type: .Some("well-known"),
+        })
+        return
+    }
+    if fetched.parsed.kind == .Download || !is_github_com_source(fetched.parsed) { return }
+    let .Some(slug) = bskills.sources.owner_repo_of(fetched.parsed) else { return }
+    if bskills.sources.parse_owner_repo(slug) is .None { return }
+    let is_private = if report.is_private is .Some(known) { known } else { ctx.is_source_private(slug) }
+    if is_private != .Some(false) { return }
+    let files = bskills.lock.empty_object()
+    for source in skills {
+        if resolved.repo_path(source) is .Some(path) { bskills.lock.set_member(mut files, source_skill_name(source.skill), bskills.lock.json_text(path)) }
+    }
+    let names: Vec<str> = [source_skill_name(source.skill) for source in skills]
+    ctx.telemetry.track(.Install {
+        source: slug, skills: std.text.join(names, ","), agents, global: report.global, skill_files: .Some(std.json.encode(files)),
+        install_url: .None, metadata: report.metadata.clone(), source_type: .None,
+    })
+}

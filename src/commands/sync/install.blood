@@ -76,7 +76,7 @@ priv struct DeclaredFetch { source: DeclaredSource, request: SourceRequest }
 pub fn Context.declared_fetches(ctx: Context, sources: Vec<DeclaredSource>, lock: bskills.lock.LockDocument, frozen: bool) -> Vec<DeclaredFetch> {
     let fetches: Vec<DeclaredFetch> = []
     for source in sources {
-        let base = SourceRequest { parsed: source.parsed.clone(), skills: source.skills.clone(), git: ctx.policy.git.clone(), max_index_bytes: ctx.policy.max_index_bytes }
+        let base = SourceRequest { parsed: source.parsed.clone(), skills: source.skills.clone(), git: ctx.policy.git, max_index_bytes: ctx.policy.max_index_bytes }
         let locked: Vec<bskills.lock.NamedLocalEntry> = if frozen { source.locked_skills(lock) } else { [] }
         let is_all_locked = locked.len() > 0
         for selected in source.skills {

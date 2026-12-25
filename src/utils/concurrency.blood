@@ -42,6 +42,7 @@ pub fn http_concurrency() -> u64 needs { std.sys.Env } {
 }
 
 /// One finished item and its place in the input.
+@derive(Copy)
 priv struct IndexedResult<U> {
     at: u64,
     value: U,

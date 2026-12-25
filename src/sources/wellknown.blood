@@ -568,7 +568,7 @@ priv fn named_well_known_skill(path: str) -> Option<str> {
 }
 
 /// The one skill that `url` stands for: the one it names, or the only one in the index.
-pub fn fetch_well_known_skill(url: str, options: WellKnownOptions) -> Option<WellKnownSkill> needs { http.Client, std.sys.Env, std.tasks.Tasks } fails { bskills.core.Diag } {
+priv fn fetch_well_known_skill(url: str, options: WellKnownOptions) -> Option<WellKnownSkill> needs { http.Client, std.sys.Env, std.tasks.Tasks } fails { bskills.core.Diag } {
     let page: WellKnownPage = well_known_page(url) ?? return .None
     let named: Option<str> = named_well_known_skill(page.path)
     if named == .Some("index.json") { named = .None }
@@ -622,7 +622,7 @@ pub fn fetch_all_well_known_skills(url: str, options: WellKnownOptions) -> Vec<W
 }
 
 /// Whether `url` can be a well-known source. Sites with their own kind of source cannot.
-pub fn is_well_known_url(url: str) -> bool {
+priv fn is_well_known_url(url: str) -> bool {
     if !url.starts_with("http://") && !url.starts_with("https://") { return false }
     let parsed: std.url.Url = std.url.parse(url) ?? return false
     parsed.host != "github.com" && parsed.host != "gitlab.com" && parsed.host != "huggingface.co"
@@ -635,7 +635,7 @@ pub fn well_known_source_identifier(url: str) -> str {
 }
 
 /// The URL of the `SKILL.md` or index that `url` stands for.
-pub fn well_known_raw_url(url: str) -> str {
+priv fn well_known_raw_url(url: str) -> str {
     if std.text.ascii_lower_str(url).ends_with("/skill.md") { return url.clone() }
     let parsed: std.url.Url = std.url.parse(url) ?? return url.clone()
     let path: str = without_final_slash(parsed.path)

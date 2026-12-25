@@ -4,7 +4,7 @@ namespace bskills.commands
 
 /// Downloads each URL once and installs what changed. Answers how many skills were up to date.
 pub fn Context.process_download_updates(mut ctx: Context, mut run: UpdateRun, items: Vec<LockedSkill>, lock: bskills.lock.LockDocument) -> u64
-    needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    needs { CommandServices } fails { bskills.core.Diag } {
     if items.len() == 0 { return 0 }
     let groups: Vec<Vec<LockedSkill>> = []
     for item in items {
@@ -14,7 +14,7 @@ pub fn Context.process_download_updates(mut ctx: Context, mut run: UpdateRun, it
     for group in groups {
         requests.push(SourceRequest {
             parsed: bskills.core.ParsedSource { kind: .Download, url: group[0].source.source_url.clone() },
-            skills: [item.source_name() for item in group], full_depth: true, git: ctx.policy.git.clone(), max_index_bytes: ctx.policy.max_index_bytes,
+            skills: [item.source_name() for item in group], full_depth: true, git: ctx.policy.git, max_index_bytes: ctx.policy.max_index_bytes,
         })
     }
     let fetched = ctx.fetch_sources(requests)

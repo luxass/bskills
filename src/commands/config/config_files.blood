@@ -1,0 +1,127 @@
+/// Shows, checks and opens config files: `config path`, `config validate` and `config edit`. Part of
+/// upstream's `src/commands/config.ts`.
+namespace bskills.commands
+
+priv fn path_status(path: str) -> std.json.Value needs { std.sys.Fs } {
+    let object = bskills.lock.empty_object()
+    bskills.lock.set_member(mut object, "path", bskills.lock.json_text(path))
+    bskills.lock.set_member(mut object, "exists", .Bool { value: bskills.agents.path_exists(path) })
+    object
+}
+
+pub fn Context.config_path(ctx: Context, target: ConfigTarget, json: bool) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if target.is_explicit {
+        let path = target.path(ctx.host.cwd)?
+        ctx.console.print_result(if json { std.json.encode(path_status(path)) } else { path })?
+        return 0
+    }
+    let local = ConfigTarget { global: false, is_explicit: true }.path(ctx.host.cwd)?
+    let global = ConfigTarget { global: true, is_explicit: true }.path(ctx.host.cwd)?
+    if json {
+        let object = bskills.lock.empty_object()
+        bskills.lock.set_member(mut object, "local", path_status(local))
+        bskills.lock.set_member(mut object, "global", path_status(global))
+        ctx.console.print_result(std.json.encode_pretty(object))?
+        return 0
+    }
+    ctx.console.print_result("local:  ${local} ${ctx.exists_label(local)}")?
+    ctx.console.print_result("global: ${global} ${ctx.exists_label(global)}")?
+    0
+}
+
+priv fn Context.exists_label(ctx: Context, path: str) -> str needs { std.sys.Fs } {
+    let palette = ctx.console.palette
+    if bskills.agents.path_exists(path) { palette.green("(exists)") } else { "${palette.start_dim()}(not created)${palette.reset()}" }
+}
+
+/// Something wrong with a config file.
+priv struct ConfigIssue {
+    scope: str,
+    path: str,
+    diag: bskills.core.Diag,
+}
+
+/// Checks the files, and answers status 1 when anything is wrong, also what other commands ignore.
+pub fn Context.config_validate(ctx: Context, target: ConfigTarget, json: bool) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let targets: Vec<ConfigTarget> = if target.is_explicit { [target] } else { [ConfigTarget { global: false, is_explicit: true }, ConfigTarget { global: true, is_explicit: true }] }
+    let checked: Vec<str> = []
+    let issues: Vec<ConfigIssue> = []
+    for one in targets {
+        let .Some(found) = bskills.config.discover_config_file(one.default_path(ctx.host.cwd))? else { continue }
+        checked.push(found.path.clone())
+        let wrong: Vec<bskills.core.Diag> = []
+        if found.warning is .Some(warning) { wrong.push(warning.clone()) }
+        try {
+            for warning in ctx.read_target(one, found.path)?.warnings { wrong.push(warning.clone()) }
+        } catch {
+            bskills.core.Diag { code, why, fix } => wrong.push(bskills.core.Diag { code, why, fix }),
+            _ => ?,
+        }
+        for diag in wrong { issues.push(ConfigIssue { scope: one.id(), path: found.path.clone(), diag: diag.clone() }) }
+    }
+
+    let palette = ctx.console.palette
+    if json {
+        ctx.console.print_result(validation_json(checked, issues))?
+    } else if checked.len() == 0 {
+        ctx.console.print_result("${palette.start_dim()}No config files found to validate.${palette.reset()}")?
+    } else if issues.len() == 0 {
+        ctx.console.print_result("${palette.green("Valid")} (${std.text.join(checked, ", ")})")?
+    } else {
+        for issue in issues { std.sys.Stdio.eprintln("${palette.start_yellow()}${issue.diag.code}${palette.reset()}: ${bskills.skills.strip_terminal_escapes(issue.diag.why)}") }
+    }
+    if issues.len() > 0 { 1 } else { 0 }
+}
+
+priv fn validation_json(checked: Vec<str>, issues: Vec<ConfigIssue>) -> str {
+    let rows: buf<std.json.Value> = std.buf.new()
+    for issue in issues {
+        let row = bskills.lock.empty_object()
+        bskills.lock.set_member(mut row, "scope", bskills.lock.json_text(issue.scope))
+        bskills.lock.set_member(mut row, "path", bskills.lock.json_text(issue.path))
+        bskills.lock.set_member(mut row, "code", bskills.lock.json_text(issue.diag.code))
+        bskills.lock.set_member(mut row, "message", bskills.lock.json_text(issue.diag.why))
+        rows.push(move row)
+    }
+    let object = bskills.lock.empty_object()
+    bskills.lock.set_member(mut object, "valid", .Bool { value: issues.len() == 0 })
+    bskills.lock.set_member(mut object, "checked", json_texts(checked))
+    bskills.lock.set_member(mut object, "issues", .List { items: move rows })
+    std.json.encode_pretty(object)
+}
+
+/// The words of the command that starts the user's editor.
+priv fn editor_command() -> Vec<str> needs { std.sys.Env } {
+    for name in ["VISUAL", "EDITOR"] {
+        let words: Vec<str> = [word.clone() for word in std.text.split_whitespace(std.sys.Env.var(name) ?? "")]
+        if words.len() > 0 { return words }
+    }
+    [if std.os.target() is .Windows { "notepad" } else { "vi" }]
+}
+
+/// Opens the file in the user's editor, and checks it afterwards. Creates it when it is missing.
+pub fn Context.config_edit(ctx: Context, target: ConfigTarget) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bskills.core.Diag, std.sys.IoError } {
+    let path = target.path(ctx.host.cwd)?
+    if !bskills.agents.path_exists(path) { bskills.config.init_config_file(path, target.scope(), false)? }
+    let argv: Vec<std.bytes.Bytes> = []
+    let words = editor_command()
+    words.push(path)
+    for word in words {
+        let arg = std.bytes.Bytes.new()
+        arg.push_str(word)
+        argv.push(move arg)
+    }
+    // The editor needs the terminal, so nothing is captured.
+    let ended = std.sys.run_raw_inherit(std.sys.RawCommand.new(move argv), std.sys.SpawnOptions {
+        stdin: .Inherit,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+    })?
+    if ended is .Code { code } && code != 0 { return code }
+    ctx.config_validate(ConfigTarget { global: target.global, is_explicit: true }, false)?
+}

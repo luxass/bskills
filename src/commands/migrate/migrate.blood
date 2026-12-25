@@ -1,0 +1,65 @@
+/// Copies legacy agent skills into `.agents/skills`: `skills migrate`. Mirrors upstream's
+/// `src/commands/migrate.ts`.
+///
+/// A plan is made first and then carried out. Nothing here deletes a folder: a legacy copy stays,
+/// and only a symlink that leads to the shared copy is unlinked. Every path is checked again right
+/// before it is used, because a folder may become a symlink after the plan was made.
+namespace bskills.commands
+
+pub fn run_migrate(mut ctx: Context, args: Vec<str>) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    ctx.load_config(args)?
+    let options = verify_args(args, [
+        switch_option("global", "g"),
+        switch_option("dry-run"),
+        switch_option("yes", "y"),
+        switch_option("all"),
+        switch_option("json"),
+    ])?
+    let json = options.has("json")
+    let dry_run = options.has("dry-run")
+    let global = options.has("global") || ctx.config.scope == .Some(.Global)
+    let palette = ctx.console.palette
+
+    let (locked_names, damage) = locked_skill_names(global, ctx.host.cwd)?
+    if damage is .Some(d) && !json {
+        std.sys.Stdio.eprintln("${palette.start_yellow()}Warning: ${palette.format_diag(d)}${palette.reset()}")
+    }
+    let plan = plan_legacy_migration(ctx.host, PlanMigrationOptions { global, all: options.has("all"), locked_names: .Some(locked_names) })?
+    if json {
+        let result = if dry_run { MigrationResult { skipped: plan.skipped.clone() } } else { execute_migration_plan(ctx.host, plan) }
+        ctx.console.print_result(migration_json(plan, result, dry_run))?
+        return if result.failed.len() > 0 { 1 } else { 0 }
+    }
+
+    let target = bskills.ui.shorten_path(plan.canonical_dir, ctx.host.cwd)
+    if plan.skipped_for(.UnsafeDestination).len() > 0 {
+        let scope = if global { "global" } else { "project" }
+        std.sys.Stdio.eprintln("${palette.start_yellow()}Skipped migration: ${bskills.skills.sanitize_metadata(target)} contains a symlink or resolves outside the ${scope} directory.${palette.reset()}")
+        return 1
+    }
+    ctx.print_plan(plan, target)
+    if plan.actions.len() == 0 { return 0 }
+    if dry_run {
+        ctx.print_dim("Dry run complete. No files were changed.")
+        return 0
+    }
+    if !options.has("yes") && !bskills.utils.is_ci() {
+        let answer = ctx.console.confirm("Apply ${bskills.ui.pluralize(plan.actions.len(), "migration action")}?")
+        if answer != .Some(true) {
+            ctx.console.cancel("Migration cancelled")
+            return 0
+        }
+    }
+
+    let result = execute_migration_plan(ctx.host, plan)
+    if result.applied.len() > 0 {
+        ctx.console.print_line("${palette.green("✓")} Migrated ${bskills.ui.pluralize(result.applied.len(), "legacy skill entry", "legacy skill entries")} into ${target}")
+        if result.applied.any({ action => action.kind == .Copy }) {
+            ctx.print_dim("Original legacy folders were kept in place and can be removed manually once verified.")
+        }
+    }
+    for failure in result.failed {
+        std.sys.Stdio.eprintln("  ${palette.start_yellow()}✗${palette.reset()} Failed ${ctx.shown_path(failure.action.from)}: ${bskills.skills.sanitize_metadata(failure.error)}")
+    }
+    if result.failed.len() > 0 { 1 } else { 0 }
+}

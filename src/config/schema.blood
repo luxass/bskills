@@ -32,7 +32,7 @@ pub struct AuditConfig {
     pub exclude: Option<Vec<str>> = .None,
 }
 
-@derive(Eq)
+@derive(Eq, Copy)
 pub struct GitConfig {
     pub submodules: Option<SubmodulesPolicy> = .None,
     /// The least age of a commit, in minutes.
