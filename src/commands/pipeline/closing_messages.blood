@@ -1,0 +1,28 @@
+/// What `add` and `sync` print about `.gitignore` and at the end.
+namespace bskills.commands
+
+/// The last line of a successful install.
+pub fn Context.print_done(ctx: Context) needs { std.sys.Stdio } {
+    let palette = ctx.console.palette
+    ctx.console.outro("${palette.green("Done!")}${palette.dim(" Review skills before use; they run with full agent permissions.")}")
+}
+
+/// Says what happened to `.gitignore`, if anything.
+pub fn log_gitignore_update(console: bskills.ui.Console, update: bskills.utils.GitignoreUpdate, dry_run: bool = false) needs { std.sys.Stdio } {
+    let file = console.palette.cyan(".gitignore")
+    match update.status {
+        .Malformed => console.log_warn("Skipped updating ${file}: found ${bskills.utils.GITIGNORE_START_MARKER} without matching ${bskills.utils.GITIGNORE_END_MARKER}"),
+        .Unsafe => console.log_warn("Skipped updating ${file}: target is a symlink or not a regular file"),
+        .Skipped => {},
+        .Unchanged => {},
+        .Created => console.log_info("${if dry_run { "Would create" } else { "Created" }} ${file}${gitignore_counts(console.palette, update)}"),
+        .Updated => console.log_info("${if dry_run { "Would update" } else { "Updated" }} ${file}${gitignore_counts(console.palette, update)}"),
+    }
+}
+
+priv fn gitignore_counts(palette: bskills.ui.Palette, update: bskills.utils.GitignoreUpdate) -> str {
+    let parts: Vec<str> = []
+    if update.added.len() > 0 { parts.push("+${update.added.len()}") }
+    if update.removed.len() > 0 { parts.push("-${update.removed.len()}") }
+    if parts.len() == 0 { "" } else { " ${palette.dim("(${std.text.join(parts, ", ")})")}" }
+}

@@ -1,0 +1,64 @@
+/// Writes the skill of `use` to a folder and builds the prompt that points to it. Part of upstream's
+/// `src/commands/use.ts`.
+namespace bskills.commands
+
+/// A skill in its own temp folder, which stays after exit: a piped agent (`| claude`) reads it later.
+priv struct MaterializedUseSkill {
+    skill_dir: str,
+    skill_md: str,
+    has_supporting_files: bool,
+}
+
+/// Copies the skill to a new temp folder. Files that would leave the skill's folder are left out.
+priv fn materialize_use_skill(skill: UseSkill, host: bskills.agents.Host, clones: bskills.sources.CloneRoots, mut warnings: Vec<bskills.core.Diag>) -> MaterializedUseSkill
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { bskills.core.Diag } {
+    try { copy_use_skill(skill, host, clones, mut warnings)? } catch {
+        std.sys.IoError { kind, path } => fail use_copy_failed("$kind: ${bskills.skills.sanitize_metadata(path)}"),
+        std.os.Errno { .. } => fail use_copy_failed("no random name for the temp folder"),
+        std.Malformed { .. } => fail use_copy_failed("SKILL.md is not valid UTF-8"),
+        yaml.Error { .. } => fail use_copy_failed("the frontmatter of SKILL.md is not valid YAML"),
+    }
+}
+
+priv fn use_copy_failed(detail: str) -> bskills.core.Diag {
+    bskills.core.diag("SKILLS_SOURCE_FETCH_FAILED", "Could not copy the skill to a temp folder: ${detail}")
+}
+
+priv fn copy_use_skill(skill: UseSkill, host: bskills.agents.Host, clones: bskills.sources.CloneRoots, mut warnings: Vec<bskills.core.Diag>) -> MaterializedUseSkill
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno, std.Malformed, yaml.Error } {
+    let suffix = std.enc.hex_str(std.sys.Random.bytes(8)?.view_of())
+    let root = std.path.join(std.sys.temp_dir(), "skills-use-${suffix}")
+    // Only this user may read it: the skill can come from a private repository.
+    std.sys.Fs.create_dir_mode(root, 0o700)?
+    let skill_dir = std.path.join(root, bskills.skills.sanitize_name(skill.name))
+    std.sys.Fs.make_dir_all(skill_dir)?
+    // No agent's own rules apply to the copy.
+    let plain = bskills.agents.AgentSpec { id: "", display_name: "", skills_dir: "", detect: .Never }
+    match skill.files {
+        .Folder(path) => bskills.agents.copy_directory(path, skill_dir, plain, clones, mut warnings)?,
+        .Files(files) => bskills.agents.write_skill_files(skill_dir, files, plain, host)?,
+    }
+    let skill_md = match skill.raw_content {
+        .Some(text) => text.clone(),
+        .None => std.sys.Fs.read_text(std.path.join(skill_dir, "SKILL.md"))?,
+    }
+    MaterializedUseSkill { has_supporting_files: has_supporting_files(skill_dir, true)?, skill_dir, skill_md }
+}
+
+/// Whether `dir` holds a file besides the `SKILL.md` at the top.
+priv fn has_supporting_files(dir: str, is_top: bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.kind == .Dir {
+            if has_supporting_files(std.path.join(dir, entry.name), false)? { return true }
+        } else if !is_top || std.text.lower(entry.name) != "skill.md" { return true }
+    }
+    false
+}
+
+priv fn build_use_prompt(skill: MaterializedUseSkill) -> str {
+    let prompt = "You are being given a Skill to execute for the user's next request.\n\nUse the following SKILL.md as your instructions:\n\n<SKILL.md>\n${skill.skill_md}\n</SKILL.md>\n"
+    if skill.has_supporting_files {
+        prompt.push("\nSupporting files for this skill were downloaded to:\n${skill.skill_dir}\n\nWhen the SKILL.md references relative paths, read them from that directory.\n")
+    }
+    prompt
+}

@@ -1,0 +1,120 @@
+/// Groups locked skills by what one fetch gives, and finds them again in the fetched source. Part of
+/// upstream's `src/commands/install.ts`.
+namespace bskills.commands
+
+/// The locked skills that one fetch restores: the same source, commit and placement.
+pub struct RestoreGroup {
+    priv key: str,
+    /// The source text, with the locked commit.
+    priv source: str,
+    /// The entries are pinned to a commit. The lock must keep `git_ref`, not the commit, as its ref.
+    priv pinned: bool,
+    priv git_ref: Option<str>,
+    priv mode: bskills.agents.InstallMode,
+    priv source_type: str,
+    priv subagents: Vec<str>,
+    priv entries: Vec<bskills.lock.NamedLocalEntry>,
+}
+
+/// The locked skills of a source, each bound to its name in the lock.
+priv struct LockedSelection {
+    priv selected: Vec<SourceSkill> = [],
+    priv missing: Vec<str> = [],
+    priv ambiguous: Vec<str> = [],
+    /// Skills that are now at another path.
+    priv moved: Vec<DiscoveredLocation> = [],
+}
+
+/// The name that the source gives a locked skill.
+priv fn locked_source_name(item: bskills.lock.NamedLocalEntry) -> str { (item.entry.skill_name ?? item.name).clone() }
+
+pub fn RestoreGroup.names(group: RestoreGroup) -> Vec<str> { [item.name.clone() for item in group.entries] }
+
+pub fn RestoreGroup.entry(group: RestoreGroup, name: str) -> Option<bskills.lock.LocalLockEntry> {
+    for item in group.entries { if item.name == name { return .Some(item.entry.clone()) } }
+    .None
+}
+
+/// The group for one entry, or `.None` when the lock does not say where to fetch it.
+priv fn restore_group_of(item: bskills.lock.NamedLocalEntry, override_mode: Option<bskills.agents.InstallMode>) -> Option<RestoreGroup> {
+    let entry = item.entry
+    let commit = entry.commit ?? ""
+    let is_download = entry.source_type == "download"
+    let source = if is_download { entry.source_url.clone() } else { UpdateSource.of_local(entry).local_clone_source() }
+    let address = source ?? ""
+    if address == "" { return .None }
+    if !is_download { address = format_source_input(address, if commit != "" { .Some(commit.clone()) } else { entry.git_ref.clone() }) }
+    let mode = override_mode ?? (if entry.copied { bskills.agents.InstallMode.Copy } else { bskills.agents.InstallMode.Symlink })
+    let pinned = !is_download && commit != ""
+    let subagents = entry.subagents.clone() ?? []
+    let ref_key = if !pinned { "" } else if entry.git_ref is .Some(git_ref) { "#${git_ref}" } else { "HEAD" }
+    .Some(RestoreGroup {
+        key: std.text.join([mode.id().clone(), entry.source_type.clone(), address.clone(), ref_key, std.text.join(subagents, "\u{1}")], "\u{0}"),
+        source: address, pinned, git_ref: entry.git_ref.clone(), mode, source_type: entry.source_type.clone(), subagents, entries: [item.clone()],
+    })
+}
+
+/// The locked `SKILL.md` paths, to read directly. Empty when an entry has none, so that the source
+/// must be searched.
+priv fn RestoreGroup.locked_paths(group: RestoreGroup) -> Vec<str> {
+    let paths: Vec<str> = []
+    if group.source_type == "well-known" { return paths }
+    for item in group.entries {
+        let path = (item.entry.skill_path ?? "").clone()
+        if path == "" { return [] }
+        if !paths.contains(path) { paths.push(path) }
+    }
+    paths
+}
+
+pub fn Context.restore_request(ctx: Context, group: RestoreGroup) -> SourceRequest needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
+    let is_download = group.source_type == "download"
+    let paths = group.locked_paths()
+    SourceRequest {
+        parsed: if is_download { bskills.core.ParsedSource { kind: .Download, url: group.source.clone() } } else { bskills.sources.parse_source(group.source)? },
+        skills: [locked_source_name(item) for item in group.entries],
+        include_internal: .Some(true),
+        full_depth: is_download && paths.len() == 0,
+        skill_paths: paths,
+        git: ctx.policy.git.clone(),
+        max_index_bytes: ctx.policy.max_index_bytes,
+    }
+}
+
+/// Finds the locked skills in what the source holds now: at the locked path, else by a name that
+/// only one skill has. Each gets its name in the lock, so that a source cannot replace another
+/// installed skill by changing a name.
+pub fn RestoreGroup.select(group: RestoreGroup, resolved: ResolvedSkills) -> LockedSelection {
+    let discovered: Vec<DiscoveredLocation> = []
+    let sources: Vec<SourceSkill> = []
+    for source in resolved.skills {
+        let path = resolved.source_path(source) ?? ""
+        if path == "" { continue }
+        discovered.push(DiscoveredLocation { name: source.skill.name.clone(), skill_path: normalize_skill_path(path) })
+        sources.push(source.clone())
+    }
+    let locations = resolve_skill_locations([LockedLocation {
+        name: item.name.clone(), skill_path: item.entry.skill_path.clone(), skill_name: item.entry.skill_name.clone(),
+    } for item in group.entries], discovered)
+    let found = LockedSelection { missing: locations.deleted.clone(), ambiguous: locations.ambiguous.clone() }
+    for location in locations.resolved {
+        let .Some(at) = discovered.find_index({ item => item.skill_path == location.skill_path }) else {
+            found.missing.push(location.name.clone())
+            continue
+        }
+        found.selected.push(sources[at].renamed(location.name))
+        let locked: str = if group.entry(location.name) is .Some(entry) { entry.skill_path ?? "" } else { "" }
+        if normalize_skill_path(locked) != location.skill_path { found.moved.push(location.clone()) }
+    }
+    // Local, well-known and older entries have no path.
+    let plain = plain_skills(resolved.skills)
+    for item in group.entries {
+        if (item.entry.skill_path ?? "") != "" { continue }
+        let wanted = locked_source_name(item)
+        let matches = with_content(resolved.skills, bskills.skills.filter_skills(plain, [wanted]))
+        if matches.len() == 0 { found.missing.push(item.name.clone()) }
+        else if matches.len() > 1 { found.ambiguous.push(item.name.clone()) }
+        else { found.selected.push(matches[0].renamed(item.name)) }
+    }
+    found
+}

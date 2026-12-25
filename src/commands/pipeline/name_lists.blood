@@ -1,0 +1,12 @@
+/// Lists of names without doubles, which several commands build.
+namespace bskills.commands
+
+/// `first` and then what `second` adds, each once.
+priv fn union_of(first: Vec<str>, second: Vec<str>) -> Vec<str> {
+    let all: Vec<str> = []
+    for text in first { if !all.contains(text) { all.push(text.clone()) } }
+    for text in second { if !all.contains(text) { all.push(text.clone()) } }
+    all
+}
+
+priv fn add_name(mut names: Vec<str>, name: str) { if !names.contains(name) { names.push(name.clone()) } }

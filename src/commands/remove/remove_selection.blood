@@ -1,0 +1,110 @@
+/// Decides which installed skills a removal means, and finds the names that it must leave alone.
+/// Part of upstream's `src/commands/remove.ts`.
+namespace bskills.commands
+
+/// The names to remove for what the user typed: a lock key, a source of locked skills, or a folder.
+/// Lock keys win over folder names, so that `ce:review` is cleaned from the disk and the lock.
+pub fn resolve_skills_to_remove(requested: Vec<str>, folders: Vec<str>, lock: bskills.lock.LockDocument) -> Vec<str> {
+    let keys = lock.skill_names()
+    let matched: Vec<str> = []
+    for name in requested {
+        if keys.contains(name) {
+            add_once(mut matched, name)
+            continue
+        }
+        // An exact source comes before a similar folder name: `acme/tools` is not `acme-tools`.
+        if !folders.contains(name) && name != "" {
+            let of_source: Vec<str> = [key.clone() for key in keys if lock_text(lock, key, "source") == name]
+            if of_source.len() > 0 {
+                for key in of_source { add_once(mut matched, key) }
+                continue
+            }
+        }
+        let folder = bskills.skills.sanitize_name(name)
+        let hit: Option<str> = .None
+        for known in folders { if bskills.skills.sanitize_name(known) == folder { hit = .Some(known.clone()) } }
+        for key in keys { if bskills.skills.sanitize_name(key) == folder { hit = .Some(key.clone()) } }
+        if hit is .Some(found) { add_once(mut matched, found) }
+    }
+    matched
+}
+
+priv fn add_once(mut items: Vec<str>, item: str) {
+    if !items.contains(item) { items.push(item.clone()) }
+}
+
+/// The text `field` of the lock entry `name`, or "".
+priv fn lock_text(lock: bskills.lock.LockDocument, name: str, field: str) -> str {
+    if lock.raw_entry(name) is .Some(entry) { bskills.lock.text_member(entry, field) ?? "" } else { "" }
+}
+
+/// The skill folders that no lock key names. `remove --all` leaves them alone.
+pub fn find_untracked_skills(folders: Vec<str>, keys: Vec<str>) -> Vec<str> {
+    let tracked: Vec<str> = [bskills.skills.sanitize_name(key) for key in keys]
+    [folder.clone() for folder in folders if !tracked.contains(bskills.skills.sanitize_name(folder))]
+}
+
+/// The folder names of the installed skills of one scope, sorted. A folder that cannot be read
+/// adds a message to `problems`.
+pub fn scan_installed_skill_names(global: bool, host: bskills.agents.Host, mut problems: Vec<str>) -> Vec<str>
+    needs { std.sys.Env, std.sys.Fs } {
+    let dirs: Vec<str> = [bskills.agents.get_canonical_skills_dir(global, host)]
+    for entry in bskills.agents.agent_skills_dirs(global, host) { add_once(mut dirs, entry.dir) }
+    if !global {
+        for entry in bskills.agents.get_all_subagent_skills_dirs(host.cwd) { add_once(mut dirs, entry.dir) }
+    }
+    let names: Vec<str> = []
+    for dir in dirs {
+        let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch {
+            std.sys.IoError { kind, path } => {
+                if kind != .NotFound { problems.push("Could not scan directory ${dir}: ${io_problem(std.sys.IoError { kind, path })}") }
+                continue
+            },
+        }
+        for entry in entries {
+            // Folders such as Codex's `.system` belong to the agent.
+            if entry.name.starts_with(".") { continue }
+            let path = bskills.agents.join_path(dir, entry.name)
+            if leads_to_dir(path) && bskills.skills.find_skill_md_file(path) is .Some(_) { add_once(mut names, entry.name) }
+        }
+    }
+    names.sort()
+    names
+}
+
+/// Whether `path` is a folder or a symlink to one.
+priv fn leads_to_dir(path: str) -> bool needs { std.sys.Fs } {
+    let .Some(real) = real_path_or_none(path) else { return false }
+    if lstat_or_none(real) is .Some(stat) { stat.kind == .Dir } else { false }
+}
+
+priv fn is_same_path(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let real = real_path_or_none(a)
+    real is .Some(_) && real == real_path_or_none(b)
+}
+
+/// Whether project and global installs share folders, as they do in the home folder.
+priv fn shares_global_dirs(host: bskills.agents.Host) -> bool needs { std.sys.Fs } {
+    is_same_path(host.cwd, host.home)
+        || is_same_path(bskills.agents.get_canonical_skills_dir(false, host), bskills.agents.get_canonical_skills_dir(true, host))
+}
+
+/// Refuses a locked skill whose folder also belongs to another skill in the lock of the other scope.
+pub fn check_other_scope_names(selected: Vec<str>, global: bool, host: bskills.agents.Host)
+    needs { std.sys.Fs, std.sys.Env } fails { bskills.core.Diag, std.sys.IoError } {
+    if !global && !shares_global_dirs(host) { return }
+    let project_names = bskills.lock.read_local_lock(if global { host.home } else { host.cwd })?.skill_names()
+    let global_names = bskills.lock.read_global_lock()?.skill_names()
+    let own = if global { global_names.clone() } else { project_names.clone() }
+    bskills.agents.check_install_names([name.clone() for name in selected if own.contains(name)], if global { project_names } else { global_names })?
+}
+
+/// The `selected` skills that only the global lock knows although the project shares its folders.
+/// Removing them as project skills would leave the global lock wrong.
+pub fn find_globally_tracked_skills(selected: Vec<str>, host: bskills.agents.Host) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Env } fails { bskills.core.Diag, std.sys.IoError } {
+    if !shares_global_dirs(host) { return [] }
+    let local = bskills.lock.read_local_lock(host.cwd)?.skill_names()
+    let tracked: Vec<str> = [bskills.skills.sanitize_name(name) for name in bskills.lock.read_global_lock()?.skill_names()]
+    [name.clone() for name in selected if !local.contains(name) && tracked.contains(bskills.skills.sanitize_name(name))]
+}

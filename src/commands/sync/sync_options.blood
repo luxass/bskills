@@ -1,0 +1,67 @@
+/// The options of `sync`. Mirrors the option part of upstream's `src/commands/sync.ts`.
+namespace bskills.commands
+
+@derive(Eq, Show)
+pub struct SyncOptions {
+    /// The values of `--agent`; `*` means all.
+    pub agents: Vec<str> = [],
+    pub yes: bool = false,
+    pub copy: bool = false,
+    pub symlink: bool = false,
+    pub dry_run: bool = false,
+    /// Remove skills that no package provides any more.
+    pub cleanup: bool = true,
+    /// Install from the git sources that `skills` fields name.
+    pub remote: bool = true,
+    /// Include the packages of the workspace.
+    pub recursive: bool = false,
+    /// `.None` freezes the lock on a build server only.
+    pub frozen_lockfile: Option<bool> = .None,
+    /// `.None` leaves the choice to the config.
+    pub gitignore: Option<bskills.utils.GitignoreMode> = .None,
+    /// Patterns, `<package>` or `<package>#<skill>`.
+    pub include: Vec<str> = [],
+    pub exclude: Vec<str> = [],
+}
+
+priv const GITIGNORE_VALUES: str = "'auto', 'always', or 'never'"
+
+pub fn parse_sync_options(args: Vec<str>) -> SyncOptions fails { bskills.core.Diag } {
+    // `--gitignore` alone means `always`, and the last flag about it wins.
+    let given: Vec<str> = []
+    let is_gitignore_off = false
+    let is_past_options = false
+    for i in 0..args.len() {
+        let arg = args[i].clone()
+        if arg == "--" { is_past_options = true }
+        if !is_past_options {
+            if arg == "--gitignore" {
+                is_gitignore_off = false
+                if i + 1 == args.len() || args[i + 1] == "" || args[i + 1].starts_with("-") { arg = "--gitignore=always" }
+            } else if arg.starts_with("--gitignore=") { is_gitignore_off = false } else if arg == "--no-gitignore" { is_gitignore_off = true }
+        }
+        given.push(arg)
+    }
+    let parsed = verify_args(given, [
+        switch_option("yes", "y"), switch_option("copy"), switch_option("symlink"), switch_option("dry-run"), switch_option("no-cleanup"),
+        switch_option("no-remote"), switch_option("frozen-lockfile"), switch_option("no-frozen-lockfile"),
+        value_option("gitignore", "", GITIGNORE_VALUES), switch_option("no-gitignore"), switch_option("no-telemetry"), switch_option("no-config"),
+        switch_option("recursive", "r"), list_option("agent", "a", "an agent name"), list_option("include", "", "a pattern"), list_option("exclude", "", "a pattern"),
+    ])?
+    let gitignore: Option<bskills.utils.GitignoreMode> = .None
+    for value in parsed.all("gitignore") {
+        gitignore = match value {
+            "auto" => .Some(.Auto),
+            "always" | "true" | "on" => .Some(.Always),
+            "never" | "false" | "off" => .Some(.Never),
+            _ => fail invalid_option_value("--gitignore", GITIGNORE_VALUES),
+        }
+    }
+    if is_gitignore_off { gitignore = .Some(.Never) }
+    SyncOptions {
+        agents: parsed.all("agent"), yes: parsed.has("yes"), copy: parsed.has("copy"), symlink: parsed.has("symlink"), dry_run: parsed.has("dry-run"),
+        cleanup: !parsed.has("no-cleanup"), remote: !parsed.has("no-remote"), recursive: parsed.has("recursive"),
+        frozen_lockfile: if parsed.has("no-frozen-lockfile") { .Some(false) } else if parsed.has("frozen-lockfile") { .Some(true) } else { .None },
+        gitignore, include: parsed.all("include"), exclude: parsed.all("exclude"),
+    }
+}

@@ -21,8 +21,6 @@ priv fn record_skill_path(mut paths: Vec<bskills.utils.SyncedSkillPath>, rel_pat
     }
 }
 
-priv fn add_name(mut names: Vec<str>, name: str) { if !names.contains(name) { names.push(name.clone()) } }
-
 /// Updates `.gitignore`. A failure only warns, because the skills are installed all the same.
 /// `known_lock` counts when the lock cannot be read again.
 pub fn Context.sync_gitignore(ctx: Context, mode: bskills.utils.GitignoreMode, frozen: bool, known_lock: bskills.lock.LockDocument, plan: GitignorePlan)

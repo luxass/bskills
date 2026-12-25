@@ -1,0 +1,70 @@
+/// The options and the help text of `use`. Mirrors `parseUseOptions` of upstream's
+/// `src/commands/use.ts`.
+namespace bskills.commands
+
+/// The usage text, shown when the source is missing.
+priv fn use_help() -> str {
+    let agents = std.text.join(bskills.agents.get_use_supported_agents(), ", ")
+    std.text.join([
+        "Usage: skills use <source>[@<skill>] [options]",
+        "",
+        "Generate a prompt for using one skill without installing it.",
+        "",
+        "Options:",
+        "  -s, --skill <skill>   Select the skill to use",
+        "  -a, --agent <agent>   Start one supported agent interactively (${agents})",
+        "  --full-depth          Search nested directories like skills add --full-depth",
+        "  --bypass-audit        Skip skills.sh security audit checks",
+        "  -h, --help            Show this help message",
+        "",
+        "Examples:",
+        "  skills use vercel-labs/agent-skills@web-design-guidelines | claude",
+        "  skills use vercel-labs/agent-skills --skill web-design-guidelines --agent claude-code",
+        "  skills use vercel-labs/agent-skills@web-design-guidelines --agent codex",
+    ], "\n")
+}
+
+/// The command line of `skills use`.
+@derive(Eq, Show)
+priv struct UseOptions {
+    sources: Vec<str>,
+    skill: Option<str>,
+    agent: Option<str>,
+    /// `.None` leaves it to the config.
+    full_depth: Option<bool>,
+    bypass_audit: bool,
+    /// What `--audit` or `--bypass-audit` asks for.
+    audit: Option<bool>,
+    errors: Vec<bskills.core.Diag>,
+}
+
+priv fn parse_use_options(args: Vec<str>) -> UseOptions {
+    let parsed = parse_args(args, [
+        switch_option("help", "h"),
+        switch_option("full-depth"),
+        switch_option("no-full-depth"),
+        switch_option("bypass-audit"),
+        switch_option("audit"),
+        switch_option("no-config"),
+        single_value_option("skill", "s", "a skill name"),
+        list_option("agent", "a", "an agent name"),
+    ])
+    let errors = parsed.errors.clone()
+    let agents = parsed.all("agent")
+    let known = bskills.agents.get_agent_ids()
+    let invalid: Vec<str> = [id.clone() for id in agents if id != "*" && !known.contains(id)]
+    if agents.contains("*") {
+        errors.push(bskills.core.diag("SKILLS_USE_AGENT_WILDCARD", "skills use --agent does not support '*'; specify exactly one agent."))
+    }
+    if agents.len() > 1 { errors.push(bskills.core.diag("SKILLS_USE_MULTIPLE_AGENTS", "skills use --agent accepts exactly one agent.")) }
+    if invalid.len() > 0 { errors.push(bskills.config.invalid_agents(invalid, known)) }
+    UseOptions {
+        sources: parsed.positionals.clone(),
+        skill: parsed.first("skill"),
+        agent: parsed.first("agent"),
+        full_depth: if parsed.has("full-depth") { .Some(true) } else if parsed.has("no-full-depth") { .Some(false) } else { .None },
+        bypass_audit: parsed.has("bypass-audit"),
+        audit: if parsed.has("audit") { .Some(true) } else if parsed.has("bypass-audit") { .Some(false) } else { .None },
+        errors,
+    }
+}

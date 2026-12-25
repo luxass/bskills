@@ -1,0 +1,193 @@
+/// Plans which skills in old agent folders move to the shared folder. Mirrors the plan part of
+/// upstream's `src/commands/migrate.ts`.
+namespace bskills.commands
+
+@derive(Eq, Show, Copy)
+pub enum MigrateActionKind { Copy, UnlinkSymlink }
+
+pub fn MigrateActionKind.id(kind: MigrateActionKind) -> str {
+    match kind {
+        .Copy => "copy",
+        .UnlinkSymlink => "unlink-symlink",
+    }
+}
+
+@derive(Eq, Show, Copy)
+pub enum MigrateSkipReason { ExternalSymlink, CategoryDir, Untracked, Duplicate, Conflict, UnsafeDestination }
+
+pub fn MigrateSkipReason.id(reason: MigrateSkipReason) -> str {
+    match reason {
+        .ExternalSymlink => "external-symlink",
+        .CategoryDir => "category-dir",
+        .Untracked => "untracked",
+        .Duplicate => "duplicate",
+        .Conflict => "conflict",
+        .UnsafeDestination => "unsafe-destination",
+    }
+}
+
+/// Which file a path led to. Another file under the same path has another identity.
+@derive(Eq, Show)
+pub struct SourceIdentity {
+    pub dev: u64,
+    pub inode: u64,
+}
+
+priv fn identity_of(stat: std.sys.Stat) -> SourceIdentity { SourceIdentity { dev: stat.dev, inode: stat.inode } }
+
+@derive(Eq, Show)
+pub struct MigrateAction {
+    pub kind: MigrateActionKind,
+    pub skill: str,
+    pub from: str,
+    pub to: str,
+    /// The device and inode of `from` when the plan was made.
+    pub source_identity: Option<SourceIdentity> = .None,
+}
+
+@derive(Eq, Show)
+pub struct MigrateSkipped {
+    pub reason: MigrateSkipReason,
+    pub skill: str,
+    pub from: str,
+    pub to: Option<str> = .None,
+}
+
+@derive(Eq, Show)
+pub struct MigrationPlan {
+    pub global: bool,
+    /// The folder that nothing may leave: the project or the home folder.
+    pub boundary_root: str,
+    pub canonical_dir: str,
+    pub actions: Vec<MigrateAction> = [],
+    pub skipped: Vec<MigrateSkipped> = [],
+}
+
+pub struct PlanMigrationOptions {
+    pub global: bool,
+    /// Also copies skills that the lock file does not name.
+    pub all: bool = false,
+    /// Only these skills. All when missing.
+    pub skill_names: Option<Vec<str>> = .None,
+    /// The skills in the lock file. Read from it when missing.
+    pub locked_names: Option<Vec<str>> = .None,
+    /// Only unlinks symlinks to the shared copy.
+    pub symlinks_only: bool = false,
+}
+
+priv fn sorted_names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = [entry.name.clone() for entry in std.sys.Fs.list(dir)?]
+    names.sort()
+    names
+}
+
+/// `names` and the folder names they install to.
+priv fn with_folder_names(names: Vec<str>) -> Vec<str> {
+    let all = names.clone()
+    for name in names { all.push(bskills.skills.sanitize_name(name)) }
+    all
+}
+
+/// The skills in the lock file of the scope, and the problem when it is damaged.
+priv fn locked_skill_names(global: bool, cwd: str) -> (Vec<str>, Option<bskills.core.Diag>)
+    needs { std.sys.Fs, std.sys.Env } fails { bskills.core.Diag, std.sys.IoError } {
+    try {
+        let lock = if global { bskills.lock.read_global_lock()? } else { bskills.lock.read_local_lock(cwd)? }
+        (lock.skill_names(), .None)
+    } catch {
+        bskills.core.Diag { code, why, fix } => {
+            let d = bskills.core.Diag { code, why, fix }
+            if d.code != "SKILLS_INVALID_LOCAL_LOCK" && d.code != "SKILLS_INVALID_GLOBAL_LOCK" { fail d }
+            ([], .Some(d))
+        },
+        _ => ?,
+    }
+}
+
+/// Plans what to copy into the shared folder and which symlinks to it are no longer needed.
+/// Changes nothing.
+pub fn plan_legacy_migration(host: bskills.agents.Host, options: PlanMigrationOptions) -> MigrationPlan
+    needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag, std.sys.IoError } {
+    let plan = MigrationPlan {
+        global: options.global,
+        boundary_root: if options.global { host.home.clone() } else { host.cwd.clone() },
+        canonical_dir: bskills.agents.get_canonical_skills_dir(options.global, host),
+    }
+    let destination = try { check_canonical_destination(host, plan.canonical_dir, plan.boundary_root)? } catch {
+        UnsafePath { .. } => {
+            plan.skipped.push(MigrateSkipped { reason: .UnsafeDestination, skill: "", from: plan.canonical_dir.clone() })
+            return plan
+        },
+    }
+    let locked: Vec<str> = []
+    if !options.symlinks_only {
+        locked = if options.locked_names is .Some(names) { with_folder_names(names) } else {
+            with_folder_names(locked_skill_names(options.global, host.cwd)?.0)
+        }
+    }
+    let wanted: Option<Vec<str>> = if options.skill_names is .Some(names) { .Some(with_folder_names(names)) } else { .None }
+
+    for legacy_dir in bskills.agents.migratable_legacy_skills_dirs(options.global, host) {
+        let checked = try { check_no_symlink_ancestors(host, legacy_dir, plan.boundary_root, !options.global)? } catch {
+            UnsafePath { .. } => continue,
+        }
+        // The shared folder itself is never a legacy source.
+        if destination.real_dir is .Some(real) && checked.real_dir == .Some(real.clone()) { continue }
+        let names: Vec<str> = sorted_names(legacy_dir) ?? []
+        bskills.lock.sort_like_locale_compare(mut names)
+        for name in names {
+            if wanted is .Some(some) && !some.contains(name) { continue }
+            plan.add_entry(host, bskills.agents.join_path(legacy_dir, name), name, locked, options)
+        }
+    }
+    plan
+}
+
+/// Plans the entry `name` of a legacy folder.
+priv fn MigrationPlan.add_entry(mut plan: MigrationPlan, host: bskills.agents.Host, from: str, name: str, locked: Vec<str>, options: PlanMigrationOptions)
+    needs { std.sys.Fs } {
+    let .Some(stat) = lstat_or_none(from) else { return }
+    let to = bskills.agents.join_path(plan.canonical_dir, name)
+    if stat.kind == .Symlink {
+        let target = real_path_or_none(from)
+        if target is .Some(_) && target == real_path_or_none(to) {
+            plan.actions.push(MigrateAction { kind: .UnlinkSymlink, skill: name.clone(), from: from.clone(), to, source_identity: .Some(identity_of(stat)) })
+        } else {
+            plan.skipped.push(MigrateSkipped { reason: .ExternalSymlink, skill: name.clone(), from: from.clone() })
+        }
+        return
+    }
+    if options.symlinks_only || stat.kind != .Dir { return }
+
+    if bskills.agents.find_category_dir_skills(from).len() > 0 {
+        plan.skipped.push(MigrateSkipped { reason: .CategoryDir, skill: name.clone(), from: from.clone() })
+        return
+    }
+    if !has_own_skill_md(host, from) { return }
+    if !options.all && !locked.contains(name) {
+        plan.skipped.push(MigrateSkipped { reason: .Untracked, skill: name.clone(), from: from.clone() })
+        return
+    }
+    // What the shared folder holds, or will hold once the plan is carried out.
+    let rival: Option<str> = .None
+    if lstat_or_none(to) is .Some(_) {
+        rival = .Some(to.clone())
+    } else if plan.actions.find_index({ action => action.kind == .Copy && action.skill == name }) is .Some(at) {
+        rival = .Some(plan.actions[at].from.clone())
+    }
+    if rival is .Some(other) {
+        let reason: MigrateSkipReason = if directories_match_exact(from, other) { .Duplicate } else { .Conflict }
+        plan.skipped.push(MigrateSkipped { reason, skill: name.clone(), from: from.clone(), to: .Some(to) })
+        return
+    }
+    plan.actions.push(MigrateAction { kind: .Copy, skill: name.clone(), from: from.clone(), to, source_identity: .Some(identity_of(stat)) })
+}
+
+/// Whether `dir` has a `SKILL.md` that is a real file inside it.
+priv fn has_own_skill_md(host: bskills.agents.Host, dir: str) -> bool needs { std.sys.Fs } {
+    let .Some(file) = bskills.skills.find_skill_md_file(dir) else { return false }
+    let .Some(stat) = lstat_or_none(file) else { return false }
+    let .Some(real_dir) = real_path_or_none(dir) else { return false }
+    let .Some(real_file) = real_path_or_none(file) else { return false }
+    stat.kind == .File && host.is_path_safe(real_dir, real_file)
+}

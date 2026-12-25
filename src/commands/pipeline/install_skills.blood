@@ -1,6 +1,6 @@
 /// Installs the skills of a fetched source and records them in the lock files. `sync`, `update` and
 /// `install` use it too. Mirrors upstream's `src/commands/add/pipeline.ts`; the fetching is in
-/// `pipeline_fetch.blood`, and what a source holds in `pipeline_source.blood`.
+/// `fetch.blood`, and what a source holds in `source_skills.blood`.
 ///
 /// Upstream passes a `select` function into the pipeline. Here the caller fetches, selects with
 /// [[FetchedSource.select_skills]] and its own rules, and passes the result to

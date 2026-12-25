@@ -1,0 +1,113 @@
+/// What `migrate` prints: the plan, the skipped folders and the `--json` output.
+namespace bskills.commands
+
+priv fn MigrateAction.json(action: MigrateAction) -> std.json.Value {
+    let row = bskills.lock.empty_object()
+    bskills.lock.set_member(mut row, "kind", bskills.lock.json_text(action.kind.id()))
+    bskills.lock.set_member(mut row, "skill", bskills.lock.json_text(action.skill))
+    bskills.lock.set_member(mut row, "from", bskills.lock.json_text(action.from))
+    bskills.lock.set_member(mut row, "to", bskills.lock.json_text(action.to))
+    row
+}
+
+priv fn actions_json(actions: Vec<MigrateAction>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new()
+    for action in actions { items.push(action.json()) }
+    .List { items: move items }
+}
+
+priv fn migration_json(plan: MigrationPlan, result: MigrationResult, dry_run: bool) -> str {
+    let skipped: buf<std.json.Value> = std.buf.new()
+    for item in result.skipped {
+        let row = bskills.lock.empty_object()
+        bskills.lock.set_member(mut row, "reason", bskills.lock.json_text(item.reason.id()))
+        bskills.lock.set_member(mut row, "skill", bskills.lock.json_text(item.skill))
+        bskills.lock.set_member(mut row, "from", bskills.lock.json_text(item.from))
+        if item.to is .Some(to) { bskills.lock.set_member(mut row, "to", bskills.lock.json_text(to)) }
+        skipped.push(row)
+    }
+    let failed: buf<std.json.Value> = std.buf.new()
+    for item in result.failed {
+        let row = bskills.lock.empty_object()
+        bskills.lock.set_member(mut row, "action", item.action.json())
+        bskills.lock.set_member(mut row, "error", bskills.lock.json_text(item.error))
+        failed.push(row)
+    }
+    let all = bskills.lock.empty_object()
+    bskills.lock.set_member(mut all, "scope", bskills.lock.json_text(if plan.global { "global" } else { "project" }))
+    bskills.lock.set_member(mut all, "dryRun", .Bool { value: dry_run })
+    bskills.lock.set_member(mut all, "canonicalDir", bskills.lock.json_text(plan.canonical_dir))
+    bskills.lock.set_member(mut all, "actions", actions_json(plan.actions))
+    bskills.lock.set_member(mut all, "applied", actions_json(result.applied))
+    bskills.lock.set_member(mut all, "skipped", .List { items: move skipped })
+    bskills.lock.set_member(mut all, "failed", .List { items: move failed })
+    std.json.encode_pretty(all)
+}
+
+pub fn MigrationPlan.skipped_for(plan: MigrationPlan, reason: MigrateSkipReason) -> Vec<MigrateSkipped> {
+    [item.clone() for item in plan.skipped if item.reason == reason]
+}
+
+/// `path` as messages show it.
+pub fn Context.shown_path(ctx: Context, path: str) -> str needs { std.sys.Env } {
+    bskills.skills.sanitize_metadata(bskills.ui.shorten_path(path, ctx.host.cwd))
+}
+
+pub fn Context.print_dim(ctx: Context, text: str) needs { std.sys.Stdio } {
+    let palette = ctx.console.palette
+    ctx.console.print_line("${palette.start_dim()}${text}${palette.reset()}")
+}
+
+priv fn Context.print_skipped_paths(ctx: Context, items: Vec<MigrateSkipped>) needs { std.sys.Env, std.sys.Stdio } {
+    let palette = ctx.console.palette
+    for item in items { ctx.console.print_line("  ${palette.start_dim()}•${palette.reset()} ${ctx.shown_path(item.from)}") }
+}
+
+/// Prints what will change and what stays as it is.
+pub fn Context.print_plan(ctx: Context, plan: MigrationPlan, target: str) needs { std.sys.Env, std.sys.Stdio } {
+    let palette = ctx.console.palette
+    let scope = if plan.global { "global" } else { "project" }
+    let has_actions = plan.actions.len() > 0
+    if has_actions {
+        ctx.console.print_line()
+        ctx.console.print_line("${palette.start_bold()}Planned ${scope} migration to ${palette.start_cyan()}${target}${palette.reset()}${palette.start_bold()}:${palette.reset()}")
+        ctx.console.print_line()
+        for action in plan.actions {
+            let from = ctx.shown_path(action.from)
+            ctx.console.print_line(match action.kind {
+                .Copy => "  ${palette.start_cyan()}copy${palette.reset()}   ${from} ${palette.start_dim()}→${palette.reset()} ${ctx.shown_path(action.to)}",
+                .UnlinkSymlink => "  ${palette.start_dim()}unlink${palette.reset()} ${from} ${palette.start_dim()}(redundant canonical symlink)${palette.reset()}",
+            })
+        }
+    } else {
+        ctx.print_dim("No ${scope} legacy skills to migrate into ${target}.")
+    }
+
+    let duplicates = plan.skipped_for(.Duplicate)
+    if duplicates.len() > 0 {
+        ctx.console.print_line()
+        ctx.print_dim("${bskills.ui.pluralize(duplicates.len(), "legacy copy", "legacy copies")} already match ${target} (left in place; safe to remove manually):")
+        ctx.print_skipped_paths(duplicates)
+    }
+    let conflicts = plan.skipped_for(.Conflict)
+    if conflicts.len() > 0 {
+        ctx.console.print_line()
+        let problem = if has_actions { "canonical differs" } else { "different content already exists in $target" }
+        ctx.console.print_line("${palette.start_yellow()}Skipped ${bskills.ui.pluralize(conflicts.len(), "conflict")} (${problem}):${palette.reset()}")
+        ctx.print_skipped_paths(conflicts)
+    }
+    let untracked = plan.skipped_for(.Untracked).len()
+    if !has_actions {
+        if untracked > 0 {
+            ctx.console.print_line()
+            ctx.print_dim("${bskills.ui.pluralize(untracked, "untracked legacy skill")} left untouched. Pass --all to include them.")
+        }
+        return
+    }
+    let external = plan.skipped_for(.ExternalSymlink).len()
+    if external > 0 { ctx.print_dim("Skipped ${bskills.ui.pluralize(external, "symlink")} not pointing to ${target}.") }
+    let categories = plan.skipped_for(.CategoryDir).len()
+    if categories > 0 { ctx.print_dim("Skipped ${bskills.ui.pluralize(categories, "category directory", "category directories")} containing nested skills.") }
+    if untracked > 0 { ctx.print_dim("Skipped ${bskills.ui.pluralize(untracked, "untracked skill")} (pass --all to include them).") }
+    ctx.console.print_line()
+}
