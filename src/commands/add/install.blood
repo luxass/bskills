@@ -2,6 +2,93 @@
 /// `src/commands/add/add.ts`.
 namespace bskills.commands
 
+/// What the installation must know about where the chosen skills come from, besides the source.
+priv struct AddedFrom {
+    /// Skills from a download URL have no repository to name.
+    is_download: bool,
+    privacy: RepoPrivacy,
+    /// Names on the command line that gave no skill, each with whether an exclusion is the reason.
+    unmatched: Vec<(str, bool)>,
+}
+
+/// Whether GitHub says that anyone may read the repository of a source.
+@derive(Eq, Show, Copy)
+priv enum RepoPrivacy {
+    /// The source is no GitHub repository, or GitHub did not answer.
+    NotAsked,
+    /// GitHub answered, but not this.
+    Unknown,
+    Private,
+    Public,
+}
+
+pub fn RepoPrivacy.of(info: Option<bskills.sources.GitHubRepoInfo>) -> RepoPrivacy {
+    let .Some(known) = info else { return .NotAsked }
+    match known.private {
+        .None => .Unknown,
+        .Some(true) => .Private,
+        .Some(false) => .Public,
+    }
+}
+
+/// As telemetry takes it.
+pub fn RepoPrivacy.is_private(privacy: RepoPrivacy) -> Option<bool> {
+    match privacy {
+        .Private => .Some(true),
+        .Public => .Some(false),
+        .NotAsked | .Unknown => .None,
+    }
+}
+
+/// Asks where to install `chosen`, shows the summary and the audits, installs, and records it in
+/// telemetry, the lock and `.gitignore`. With `--json` the result of each skill goes to `rows`.
+priv fn install_chosen(
+    mut console: bskills.ui.Console, host: bskills.agents.Host, config: bskills.config.SkillsConfig, policy: bskills.config.RuntimePolicy, roots: bskills.sources.CloneRoots,
+    mut telemetry: bskills.utils.Telemetry, mut github: bskills.sources.GitHubApi, request: AddRequest, fetched: FetchedSource, chosen: Vec<SourceSkill>, from: AddedFrom,
+    mut rows: Vec<std.json.Value>,
+) -> AddOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Tty, http.Client, std.tasks.Tasks }
+    fails { AddEnded, InstallCancelled, bskills.core.Diag, std.sys.IoError } {
+    let selected = apply_rename(chosen, request.rename) catch { d => fail end_with_error(console, d) }
+    let names: Vec<str> = [bskills.skills.skill_display_name(source.skill) for source in selected]
+    let targets = choose_add_targets(mut console, host, config, request, names, project_exclusive_prompt(console.palette, "eve", plain_skills(selected)))?
+    let global = targets.chosen.global
+    let plan = show_install_summary(console, host, [SummaryItem {
+        name: source.skill.name.clone(), plugin_name: source.skill.plugin_names.get_cloned(0),
+    } for source in selected], targets.summary_options(request, true))?
+
+    let repo = bskills.sources.owner_repo_of(fetched.origin.parsed)
+    let audit = audit_selected(console, policy, telemetry, request, repo, from.privacy, selected)
+    refuse_critical_skills(console, request, repo, audit)?
+    if !request.yes { confirm_proceed(mut console, confirm_proceed_message(plan, audit.is_flagged), !audit.is_flagged)? }
+
+    let spinner = console.spinner()
+    spinner.start("Installing skills…")
+    let results = install_to_targets(console, host, roots, selected, targets.placement(request, plan))?
+    spinner.stop("Installation complete")
+
+    if !from.is_download {
+        track_source_install(mut telemetry, mut github, fetched.origin, selected, InstallReport {
+            agents: targets.chosen.agents.clone(), global, metadata: request.metadata.clone(), is_private: .Some(from.privacy.is_private()),
+        })
+    }
+    let hashes: Map<str, str> = if request.json || !global { hash_installed(roots, selected, results) } else { Map.new() }
+    let status: u8 = if request.writes_lock {
+        write_lock_record(console, host.cwd, mut github, roots, fetched.origin, targets.lock_as_copied, LockRecord.plan(fetched.origin, from.is_download, global, selected, results, hashes))
+    } else { 0 }
+    if request.updates_gitignore && !global { ignore_installed_skills(console, host.cwd, results) }
+
+    if request.json {
+        for source in selected {
+            let name = bskills.skills.skill_display_name(source.skill)
+            let security = audit.json_of(source_skill_name(source.skill), repo)
+            rows.push(selected_row(name, results, fetched, from.is_download, global, hashes.lookup(name), move security))
+        }
+        return AddOutcome { status: if has_json_failure(names, results, from.unmatched) { 1 } else { status } }
+    }
+    let written: Vec<str> = [source.skill.name.clone() for source in selected]
+    AddOutcome { status: std.num.max(status, finish_add(console, host.cwd, results, targets, plan, written)), agents: .Some(targets.chosen.agents.clone()) }
+}
+
 /// What the audits say about the selected skills.
 priv struct AddAudit {
     priv data: Map<str, Map<str, bskills.security.PartnerAudit>>,
@@ -9,153 +96,95 @@ priv struct AddAudit {
     priv critical: Vec<SourceSkill> = [],
 }
 
-/// Fetches and shows the audits of a public repository. The skills go by their upstream names, never
-/// by the name of `--rename`. No answer is no failure.
-priv fn Context.audit_added(ctx: Context, run: AddRun, added: AddSource, selected: Vec<SourceSkill>) -> AddAudit needs { CommandServices } {
-    let audit = AddAudit { data: Map.new() }
-    let .Some(repo) = bskills.sources.owner_repo_of(added.fetched.origin.parsed) else { return audit }
-    if run.options.bypass_audit || !bskills.security.is_audit_enabled(ctx.policy, ctx.telemetry) { return audit }
-    if added.is_privacy_unknown { ctx.console.log_warn(ctx.console.palette.format_diag(bskills.security.audit_skipped(repo))) }
-    if added.is_private != .Some(false) { return audit }
+/// The `security` member of the `--json` row of the skill `slug`.
+priv fn AddAudit.json_of(audit: AddAudit, slug: str, repo: Option<str>) -> std.json.Value {
+    let .Some(found) = bskills.security.build_json_security(audit.data, slug, repo) else { return .Null }
+    std.json.Value.parse(std.json.encode(found)) ?? .Null
+}
+
+/// Fetches and shows the audits of the public repository `repo`. The skills go by their upstream
+/// names, never by the name of `--rename`. No answer is no failure.
+priv fn audit_selected(
+    console: bskills.ui.Console, policy: bskills.config.RuntimePolicy, telemetry: bskills.utils.Telemetry, request: AddRequest, repo: Option<str>, privacy: RepoPrivacy,
+    selected: Vec<SourceSkill>,
+) -> AddAudit needs { std.sys.Env, std.sys.Stdio, http.Client, std.tasks.Tasks } {
+    let none = AddAudit { data: Map.new() }
+    let .Some(slug) = repo else { return none }
+    if request.bypass_audit || !bskills.security.is_audit_enabled(policy, telemetry) { return none }
+    if privacy == .Unknown { console.log_warn(console.palette.format_diag(bskills.security.audit_skipped(slug))) }
+    if privacy != .Public { return none }
     let slugs: Vec<str> = [source_skill_name(source.skill) for source in selected]
-    let answer = bskills.security.fetch_audit_data(repo, slugs, ctx.policy, ctx.telemetry, bskills.security.DEFAULT_AUDIT_TIMEOUT_MS)
-    let .Some(data) = answer else { return audit }
+    let .Some(data) = bskills.security.fetch_audit_data(slug, slugs, policy, telemetry, bskills.security.DEFAULT_AUDIT_TIMEOUT_MS) else { return none }
     let audited: Vec<bskills.security.AuditedSkill> = [bskills.security.AuditedSkill {
         slug: source_skill_name(source.skill), display_name: bskills.skills.skill_display_name(source.skill),
     } for source in selected]
-    let lines = bskills.security.build_security_lines(ctx.console.palette, data, audited, repo)
-    if lines.len() > 0 { ctx.console.security_note(std.text.join(lines, "\n"), "Security Risk Assessments") }
+    let lines = bskills.security.build_security_lines(console.palette, data, audited, slug)
+    if lines.len() > 0 { console.security_note(std.text.join(lines, "\n"), "Security Risk Assessments") }
     AddAudit {
         is_flagged: bskills.security.has_flagged_audits(data, slugs),
         critical: [source.clone() for source in selected if bskills.security.has_critical_audits(data, [source_skill_name(source.skill)])],
-        data: data.clone(),
+        data,
     }
 }
 
 /// Critical findings need a person who agrees: an answer at the terminal, or `--yes`.
-priv fn Context.refuse_critical_skills(ctx: Context, mut run: AddRun, added: AddSource, audit: AddAudit) needs { std.sys.Stdio } fails { AddEnded } {
-    let can_ask = !run.options.yes && std.sys.Stdio.is_tty(0)
-    if audit.critical.len() == 0 || can_ask || run.explicit_yes { return }
-    let repo = bskills.sources.owner_repo_of(added.fetched.origin.parsed) ?? return
-    let url = if audit.critical.len() == 1 { bskills.security.skill_audit_url(repo, source_skill_name(audit.critical[0].skill)) } else { bskills.security.source_audit_base_url(repo) }
+priv fn refuse_critical_skills(console: bskills.ui.Console, request: AddRequest, repo: Option<str>, audit: AddAudit) needs { std.sys.Stdio } fails { AddEnded } {
+    let can_ask = !request.yes && std.sys.Stdio.is_tty(0)
+    if audit.critical.len() == 0 || can_ask || request.accepts_critical { return }
+    let .Some(slug) = repo else { return }
+    let url = if audit.critical.len() == 1 { bskills.security.skill_audit_url(slug, source_skill_name(audit.critical[0].skill)) } else { bskills.security.source_audit_base_url(slug) }
     let names: Vec<str> = [bskills.skills.sanitize_metadata(bskills.skills.skill_display_name(source.skill)) for source in audit.critical]
-    fail ctx.end_with_error(mut run, bskills.security.audits_blocked(names, url))
-}
-
-pub fn Context.install_added(mut ctx: Context, mut run: AddRun, move added: AddSource) -> AddOutcome
-    needs { CommandServices } fails { AddEnded, InstallCancelled, bskills.core.Diag, std.sys.IoError } {
-    defer release_added(mut ctx.checkouts, move added)
-    let selected = apply_rename(added.selected, run.options.rename) catch { d => fail ctx.end_with_error(mut run, d) }
-    let names: Vec<str> = [bskills.skills.skill_display_name(source.skill) for source in selected]
-    let targets = ctx.choose_add_targets(mut run, names, project_exclusive_prompt(ctx.console.palette, "eve", plain_skills(selected)))?
-    let global = targets.final_targets.global
-    let items: Vec<SummaryItem> = [SummaryItem {
-        name: source.skill.name.clone(), plugin_name: if source.skill.plugin_names.len() > 0 { .Some(source.skill.plugin_names[0].clone()) } else { .None },
-    } for source in selected]
-    let plan = ctx.render_install_summary(items, SummaryOptions {
-        targets: targets.final_targets.targets.clone(), mode: targets.mode, global, interactive: !run.options.yes, by_plugin: true,
-    })?
-
-    let audit = ctx.audit_added(run, added, selected)
-    ctx.refuse_critical_skills(mut run, added, audit)?
-    if !run.options.yes { confirm_proceed(mut ctx.console, confirm_proceed_message(plan, audit.is_flagged), !audit.is_flagged)? }
-
-    let spinner = ctx.console.spinner()
-    spinner.start("Installing skills…")
-    let results = install_to_targets(ctx.console, ctx.host, ctx.checkouts.roots, selected, targets.placement(run, plan))?
-    spinner.stop("Installation complete")
-
-    if !added.is_download {
-        track_source_install(mut ctx.telemetry, mut ctx.github, added.fetched.origin, selected, InstallReport {
-            agents: targets.final_targets.agents.clone(), global, metadata: run.options.metadata.clone(), is_private: .Some(added.is_private),
-        })
-    }
-    let hashes: Map<str, str> = if run.options.json || !global { ctx.hash_installed(selected, results) } else { Map.new() }
-    let status = ctx.lock_added(run, added, selected, targets, results, hashes)
-    if run.updates_gitignore(ctx.config) && !global { ctx.ignore_installed_skills(results) }
-
-    if run.options.json {
-        for source in selected { run.rows.push(added_row(added, source, targets, results, hashes, audit)) }
-        let has_failure = results.any({ r => !r.result.succeeded() }) || added.skipped.any({ entry => !entry.1 }) ||
-            names.any({ name => !(results.any({ r => r.skill == name })) })
-        return AddOutcome { status: if has_failure { 1 } else { status } }
-    }
-    let written: Vec<str> = [source.skill.name.clone() for source in selected]
-    AddOutcome { status: std.num.max(status, ctx.finish_add(results, targets, plan, written)), agents: .Some(targets.final_targets.agents.clone()) }
+    fail end_with_error(console, bskills.security.audits_blocked(names, url))
 }
 
 /// The hash of each skill that was installed, by name. One that cannot be read has none.
-priv fn Context.hash_installed(ctx: Context, selected: Vec<SourceSkill>, results: Vec<TargetInstallResult>) -> Map<str, str> needs { std.sys.Fs } {
+priv fn hash_installed(roots: bskills.sources.CloneRoots, selected: Vec<SourceSkill>, results: Vec<TargetInstallResult>) -> Map<str, str> needs { std.sys.Fs } {
     let hashes: Map<str, str> = Map.new()
     for source in selected {
         let name = bskills.skills.skill_display_name(source.skill)
         if !(results.any({ r => r.result.succeeded() && r.skill == name })) { continue }
-        let hash: Option<str> = try source_skill_hash(ctx.checkouts.roots, source)
+        let hash: Option<str> = try source_skill_hash(roots, source)
         if hash is .Some(known) { hashes.insert(name, known.clone()) }
     }
     hashes
 }
 
-/// Records what was installed. Returns 1 when the lock could not be written.
-priv fn Context.lock_added(
-    mut ctx: Context, run: AddRun, added: AddSource, selected: Vec<SourceSkill>, targets: AddTargets, results: Vec<TargetInstallResult>, hashes: Map<str, str>,
-) -> u8 needs { CommandServices } {
+/// What an installation writes to a lock file.
+@derive(Eq)
+priv enum LockRecord {
+    Nothing,
+    Global { skills: Vec<SourceSkill> },
+    Project { installed: Vec<InstalledSource> },
+}
+
+/// Decides what to record of the `selected` skills, from the `results` of their installation.
+/// `hashes` has the hash of each installed skill by name; a project skill without one is left out.
+/// The global lock takes only sources that an update can fetch again.
+priv fn LockRecord.plan(
+    origin: SourceOrigin, is_download: bool, global: bool, selected: Vec<SourceSkill>, results: Vec<TargetInstallResult>, hashes: Map<str, str>,
+) -> LockRecord {
     let successful: Vec<TargetInstallResult> = [r.clone() for r in results if r.result.succeeded()]
-    if !run.writes_lock(ctx.config) || successful.len() == 0 { return 0 }
-    if targets.final_targets.global {
-        let has_repo = !added.is_download && bskills.sources.owner_repo_of(added.fetched.origin.parsed) is .Some(_)
-        if !has_repo && added.fetched.origin.parsed.kind != .Local && added.fetched.origin.downloads is .None { return 0 }
-        let installed: Vec<SourceSkill> = [source.clone() for source in selected if successful.any({ r => r.skill == bskills.skills.skill_display_name(source.skill) })]
-        return report_lock_write_failures(ctx.console, record_global_lock(ctx.console, mut ctx.github, ctx.checkouts.roots, added.fetched.origin, installed, targets.lock_as_copied), bskills.lock.global_lock_path())
+    if successful.len() == 0 { return .Nothing }
+    if global {
+        let has_repo = !is_download && bskills.sources.owner_repo_of(origin.parsed) is .Some(_)
+        if !has_repo && origin.parsed.kind != .Local && origin.downloads is .None { return .Nothing }
+        return .Global { skills: [source.clone() for source in selected if successful.any({ r => r.skill == bskills.skills.skill_display_name(source.skill) })] }
     }
     let installed: Vec<InstalledSource> = []
     for source in selected {
         let name = bskills.skills.skill_display_name(source.skill)
         if hashes.lookup(name) is .Some(hash) { installed.push(InstalledSource { source: source.clone(), hash: hash.clone(), subagents: locked_subagents(successful, name) }) }
     }
-    report_lock_write_failures(ctx.console, record_project_lock(ctx.console, ctx.host.cwd, added.fetched.origin, installed, LockNotes { copied: targets.lock_as_copied }), bskills.lock.local_lock_path(ctx.host.cwd))
+    .Project { installed }
 }
 
-priv fn skipped_row(name: str, reason: str) -> std.json.Value {
-    let row = bskills.lock.empty_object()
-    bskills.lock.set_member(mut row, "name", bskills.lock.json_text(name))
-    bskills.lock.set_member(mut row, "status", bskills.lock.json_text("skipped"))
-    bskills.lock.set_member(mut row, "reason", bskills.lock.json_text(reason))
-    row
-}
-
-/// The `--json` element for one selected skill.
-priv fn added_row(added: AddSource, source: SourceSkill, targets: AddTargets, results: Vec<TargetInstallResult>, hashes: Map<str, str>, audit: AddAudit) -> std.json.Value {
-    let name = bskills.skills.skill_display_name(source.skill)
-    let own: Vec<TargetInstallResult> = [r.clone() for r in results if r.skill == name]
-    if own.len() == 0 { return skipped_row(name, "Conflicts with a category directory") }
-    let row = bskills.lock.empty_object()
-    bskills.lock.set_member(mut row, "name", bskills.lock.json_text(name))
-    if own.find_index({ r => !r.result.succeeded() }) is .Some(at) {
-        bskills.lock.set_member(mut row, "status", bskills.lock.json_text("failed"))
-        bskills.lock.set_member(mut row, "error", bskills.lock.json_text(own[at].result.error() ?? "Installation failed"))
-        return row
+/// Writes `record`. Returns 1 when the lock could not be written.
+priv fn write_lock_record(
+    console: bskills.ui.Console, cwd: str, mut github: bskills.sources.GitHubApi, roots: bskills.sources.CloneRoots, origin: SourceOrigin, copied: bool, record: LockRecord,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, http.Client } {
+    match record {
+        .Nothing => 0,
+        .Global { skills } => report_lock_write_failures(console, record_global_lock(console, mut github, roots, origin, skills, copied), bskills.lock.global_lock_path()),
+        .Project { installed } => report_lock_write_failures(console, record_project_lock(console, cwd, origin, installed, LockNotes { copied }), bskills.lock.local_lock_path(cwd)),
     }
-    let written = own[own.find_index({ r => r.result.status != .AgentNotInProject }) ?? 0].result.clone()
-    let parsed = added.fetched.origin.parsed.clone()
-    let repo = bskills.sources.owner_repo_of(parsed)
-    let place: str = if !added.is_download && repo is .Some(slug) { slug.clone() } else if parsed.kind == .Local { parsed.local_path.clone() ?? parsed.url.clone() } else { parsed.url.clone() }
-    bskills.lock.set_member(mut row, "status", bskills.lock.json_text("installed"))
-    bskills.lock.set_member(mut row, "source", bskills.lock.json_text(place))
-    bskills.lock.set_member(mut row, "ref", json_text_or_null(parsed.git_ref))
-    bskills.lock.set_member(mut row, "hash", json_text_or_null(if hashes.lookup(name) is .Some(hash) { .Some(hash.clone()) } else { .None }))
-    bskills.lock.set_member(mut row, "path", bskills.lock.json_text(written.canonical_path.clone() ?? written.path.clone()))
-    bskills.lock.set_member(mut row, "scope", bskills.lock.json_text(if targets.final_targets.global { "global" } else { "project" }))
-    bskills.lock.set_member(mut row, "agents", json_texts([r.agent_name() for r in own if !r.result.is_skipped()]))
-    bskills.lock.set_member(mut row, "mode", bskills.lock.json_text(written.mode.id()))
-    let security: std.json.Value = if bskills.security.build_json_security(audit.data, source_skill_name(source.skill), repo) is .Some(found) {
-        std.json.Value.parse(std.json.encode(found)) ?? .Null
-    } else { .Null }
-    bskills.lock.set_member(mut row, "security", security)
-    if added.fetched.blob_fallback is .Some(reason) {
-        let fallback = bskills.lock.empty_object()
-        bskills.lock.set_member(mut fallback, "reason", bskills.lock.json_text(match reason { .RateLimited => "rate-limited", .TreeUnavailable => "tree-unavailable" }))
-        bskills.lock.set_member(mut row, "fallback", fallback)
-    }
-    row
 }

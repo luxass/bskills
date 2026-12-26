@@ -609,11 +609,12 @@ test "should install from a generic Git URL in JSON mode" {
 
 test "uses the canonical path in symlink mode and preserves Eve subagent dirs" {
     provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
-        let ctx = new_context([], "/project", "1.0.0")?
-        let shown = ctx.summary_path_lines("my-skill", build_install_targets(["codex", "openclaw"], []), .Symlink, false)?
-        assert shown == ["./.agents/skills/my-skill"]
+        let host = bskills.agents.Host.from_env("/project")?
+        let shared = planned_paths(host, "my-skill", build_install_targets(["codex", "openclaw"], []), .Symlink, false)?
+        assert [bskills.ui.shorten_path(path, host.cwd) for path in shared] == ["./.agents/skills/my-skill"]
         let target = InstallTarget { agent: "eve", subagent: .Some("research") }
-        assert ctx.summary_path_lines("my-skill", [target], .Copy, false)? == ["./agent/subagents/research/skills/my-skill"]
+        let own = planned_paths(host, "my-skill", [target], .Copy, false)?
+        assert [bskills.ui.shorten_path(path, host.cwd) for path in own] == ["./agent/subagents/research/skills/my-skill"]
     }
 }
 

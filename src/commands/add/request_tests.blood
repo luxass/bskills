@@ -1,0 +1,93 @@
+/// What `add` decides before it fetches: the request, and how skills are chosen.
+namespace bskills.commands
+
+priv fn plain_palette() -> bskills.ui.Palette { bskills.ui.Palette { enabled: false } }
+
+test "plan_add: --all asks for every skill and agent without a question" {
+    let request = plan_add(AddOptions { all: true, skills: ["alpha"], agents: ["codex"] }, bskills.config.SkillsConfig { }, .None)?
+    assert request.skills == ["*"]
+    assert request.agents == ["*"]
+    assert request.yes
+    // `--all` is no explicit yes to critical audit findings.
+    assert !request.accepts_critical
+    assert request.named_agents == ["codex"]
+    assert request.may_ask_exclusive
+}
+
+test "plan_add: the config fills in what the command line leaves open" {
+    let config = bskills.config.SkillsConfig {
+        scope: .Some(.Global), mode: .Some(.Copy), lockfile: .Some(false), gitignore: .Some(.Always), full_depth: .Some(true), include_internal: .Some(true),
+        exclude: .Some(["beta", "gamma"]), agents: .Some(bskills.config.AgentsConfig { default: .Some(["codex", "cursor"]), exclude: .Some(["cursor"]) }),
+    }
+    let request = plan_add(AddOptions { exclude: ["gamma", "delta"] }, config, .None)?
+    assert request.global == .Some(true)
+    assert request.mode == .Some(.Copy)
+    assert !request.writes_lock
+    assert request.updates_gitignore
+    assert request.full_depth
+    assert request.include_internal == .Some(true)
+    assert request.exclude == ["beta", "gamma", "delta"]
+    assert request.agents == ["codex"]
+    assert request.named_agents == ["codex"]
+    assert !request.yes
+
+    let flags = plan_add(AddOptions {
+        global: .Some(false), symlink: true, full_depth: .Some(false), include_internal: .Some(false), gitignore: .Some(false), agents: ["cursor"],
+    }, config, .None)?
+    assert flags.global == .Some(false)
+    assert flags.mode == .Some(.Symlink)
+    assert !flags.full_depth
+    assert flags.include_internal == .Some(false)
+    assert !flags.updates_gitignore
+    // Whether the config allows a named agent is checked later, with a message that names it.
+    assert flags.agents == ["cursor"]
+}
+
+test "plan_add: default agents that the config excludes leave nothing to install to" {
+    let config = bskills.config.SkillsConfig { agents: .Some(bskills.config.AgentsConfig { default: .Some(["cursor"]), exclude: .Some(["cursor"]) }) }
+    let planned: Result<AddRequest, bskills.core.Diag> = try plan_add(AddOptions { }, config, .None)
+    assert planned is .Err(error) && error.code == "SKILLS_NO_TARGET_AGENTS"
+}
+
+test "plan_add: a running AI agent answers yes and installs for itself" {
+    let request = plan_add(AddOptions { }, bskills.config.SkillsConfig { }, .Some("claude"))?
+    assert request.yes
+    assert !request.accepts_critical
+    assert !request.may_ask_exclusive
+    assert request.agents.contains("claude-code")
+    // The agents that read the shared folder get the skill with it.
+    assert request.agents.contains("codex")
+    // It did not name itself, so no folder is made for it.
+    assert request.named_agents == []
+    assert plan_add(AddOptions { agents: ["codex"] }, bskills.config.SkillsConfig { }, .Some("claude"))?.agents == ["codex"]
+}
+
+test "plan_add: an explicit answer about critical findings wins over --yes" {
+    assert plan_add(AddOptions { yes: true }, bskills.config.SkillsConfig { }, .None)?.accepts_critical
+    assert !plan_add(AddOptions { yes: true, explicit_yes: .Some(false) }, bskills.config.SkillsConfig { }, .None)?.accepts_critical
+}
+
+test "flag_conflict: --quiet and --json refuse the flags that they cannot work with" {
+    let cases: Vec<(AddRequest, Option<str>)> = [
+        (AddRequest { quiet: true, yes: true }, .None),
+        (AddRequest { json: true, yes: true }, .None),
+        (AddRequest { quiet: true, list: true }, .Some("[SKILLS_INVALID_OPTION_VALUE] --quiet must be used without --list")),
+        (AddRequest { quiet: true, json: true, yes: true }, .Some("[SKILLS_INVALID_OPTION_VALUE] --quiet must be used without --json")),
+        (AddRequest { json: true }, .Some("The --json flag requires --yes (or --all) to run non-interactively.")),
+        (AddRequest { json: true, yes: true, list: true }, .Some("The --json flag cannot be combined with --list.")),
+    ]
+    for (request, expected) in cases { assert request.flag_conflict(plain_palette()) == expected }
+}
+
+test "plan_skill_choice: names choose, then --yes or a single skill, then a question" {
+    let none = AddSelection { available: [], selected: [], skipped: [] }
+    let unmatched = AddSelection { available: [], selected: [], skipped: [("missing", false), ("beta", true)] }
+    let excluded = AddSelection { available: [], selected: [], skipped: [("beta", true)] }
+    assert plan_skill_choice(AddRequest { skills: ["alpha"] }, none, 1) == .Named
+    assert plan_skill_choice(AddRequest { skills: ["missing", "beta"] }, unmatched, 0) == .NoneNamed { missing: ["missing"] }
+    assert plan_skill_choice(AddRequest { skills: ["beta"] }, excluded, 0) == .NoneNamed { missing: [] }
+    assert plan_skill_choice(AddRequest { skills: ["*"] }, none, 3) == .All
+    assert plan_skill_choice(AddRequest { yes: true }, none, 3) == .All
+    assert plan_skill_choice(AddRequest { }, none, 1) == .All
+    assert plan_skill_choice(AddRequest { }, none, 3) == .Ask
+}

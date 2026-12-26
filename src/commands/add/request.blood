@@ -1,0 +1,100 @@
+/// Decides what one run of `add` does, before it fetches or asks anything. Part of upstream's
+/// `src/commands/add/add.ts`.
+namespace bskills.commands
+
+/// What one run of `add` does: the command line, with what the config, `--all` and a running AI
+/// agent decide filled in.
+@derive(Eq, Show)
+pub struct AddRequest {
+    /// Names and patterns of skills; `*` means all.
+    pub skills: Vec<str> = [],
+    pub exclude: Vec<str> = [],
+    /// The agents to install to; `*` means all, and none leaves the choice open.
+    pub agents: Vec<str> = [],
+    /// Agents that the user or the config named. Their missing project folders are created.
+    pub named_agents: Vec<str> = [],
+    pub subagents: Vec<str> = [],
+    /// `.None` leaves the scope open.
+    pub global: Option<bool> = .None,
+    pub yes: bool = false,
+    /// The user accepted critical audit findings with `--yes`.
+    pub accepts_critical: bool = false,
+    pub list: bool = false,
+    pub json: bool = false,
+    pub quiet: bool = false,
+    pub full_depth: bool = false,
+    /// `.None` takes internal skills only when they are named or the environment asks for them.
+    pub include_internal: Option<bool> = .None,
+    /// `.None` leaves the mode open.
+    pub mode: Option<bskills.agents.InstallMode> = .None,
+    pub writes_lock: bool = true,
+    pub updates_gitignore: bool = false,
+    pub rename: Option<str> = .None,
+    /// JSON text for the telemetry event.
+    pub metadata: Option<str> = .None,
+    pub bypass_audit: bool = false,
+    /// A person runs the command, so the question about a project's own agent may be asked.
+    pub may_ask_exclusive: bool = true,
+}
+
+/// Merges `options` with the config and with what follows from `--all` and from the AI agent
+/// `running_agent` that runs the command.
+/// @fails bskills.core.Diag when the config allows none of its own default agents.
+pub fn plan_add(options: AddOptions, config: bskills.config.SkillsConfig, running_agent: Option<str>) -> AddRequest fails { bskills.core.Diag } {
+    let global: Option<bool> = if options.global is .Some(_) { options.global } else if config.scope is .Some(scope) { .Some(scope == .Global) } else { .None }
+    let is_for_all = (global == .Some(true) && options.all) || options.agents.contains("*")
+    let named_agents: Vec<str> = if is_for_all { [] } else { options.agents.clone() }
+    if options.subagents.len() > 0 { named_agents.append_cloned(bskills.agents.get_subagent_agents()) }
+
+    let agents: Vec<str> = if options.all { ["*"] } else { options.agents.clone() }
+    let defaults: Vec<str> = if config.agents is .Some(settings) { settings.default.clone() ?? [] } else { [] }
+    if agents.len() == 0 && defaults.len() > 0 {
+        agents = allowed_agents(config, defaults)
+        if agents.len() == 0 { fail no_target_agents() }
+        named_agents.append_cloned(agents)
+    }
+    if agents.len() == 0 && running_agent is .Some(name) && bskills.agents.agent_id_of_running_agent(name) is .Some(id) {
+        agents = allowed_agents(config, ensure_universal_agents([id.clone()]))
+    }
+    let yes = options.yes || options.all || running_agent is .Some(_)
+    AddRequest {
+        skills: if options.all { ["*"] } else { options.skills.clone() },
+        exclude: union_of(config.exclude.clone() ?? [], options.exclude),
+        agents, named_agents, subagents: options.subagents.clone(), global, yes,
+        accepts_critical: options.explicit_yes ?? options.yes,
+        list: options.list, json: options.json, quiet: options.quiet,
+        full_depth: options.full_depth ?? config.full_depth ?? false,
+        include_internal: if options.include_internal is .Some(_) { options.include_internal } else if config.include_internal == .Some(true) { .Some(true) } else { .None },
+        mode: if options.copy { .Some(.Copy) } else if options.symlink { .Some(.Symlink) } else { configured_install_mode(config.mode) },
+        writes_lock: options.lockfile ?? config.lockfile ?? true,
+        updates_gitignore: options.gitignore ?? (config.gitignore == .Some(.Always)),
+        rename: options.rename.clone(), metadata: options.metadata.clone(), bypass_audit: options.bypass_audit,
+        may_ask_exclusive: running_agent is .None,
+    }
+}
+
+/// Why the flags of `request` cannot be used together, if so.
+pub fn AddRequest.flag_conflict(request: AddRequest, palette: bskills.ui.Palette) -> Option<str> {
+    if request.quiet && (request.json || request.list) {
+        return .Some(palette.format_diag(invalid_option_value("--quiet", "used without ${if request.json { "--json" } else { "--list" }}")))
+    }
+    if request.json && !request.yes { return .Some("The --json flag requires --yes (or --all) to run non-interactively.") }
+    if request.json && request.list { return .Some("The --json flag cannot be combined with --list.") }
+    .None
+}
+
+/// The requested names. None when `*` asks for all.
+pub fn AddRequest.requested_skills(request: AddRequest) -> Vec<str> { if request.skills.contains("*") { [] } else { request.skills.clone() } }
+
+/// Whether skills that are marked as internal are looked for.
+pub fn AddRequest.includes_internal(request: AddRequest) -> bool needs { std.sys.Env } {
+    request.include_internal ?? (includes_named_internal_skills(request.skills) || bskills.skills.should_install_internal_skills())
+}
+
+/// How to fetch `parsed` for this run.
+pub fn AddRequest.source_request(request: AddRequest, parsed: bskills.core.ParsedSource) -> SourceRequest needs { std.sys.Env } {
+    SourceRequest {
+        parsed: parsed.clone(), include_internal: .Some(request.includes_internal()), full_depth: request.full_depth, skills: request.skills.clone(), are_patterns: true,
+        exclude: request.exclude.clone(), names_only: request.list && request.exclude.len() > 0,
+    }
+}

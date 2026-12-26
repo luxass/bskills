@@ -84,13 +84,12 @@ priv fn char_count(text: str) -> u64 {
 }
 
 /// The lines about one skill that was copied. `results` are those of that skill.
-pub fn Context.copy_result_lines(ctx: Context, skill: str, results: Vec<TargetInstallResult>) -> Vec<str> needs { std.sys.Env } {
-    let palette = ctx.console.palette
+priv fn copy_result_lines(palette: bskills.ui.Palette, cwd: str, skill: str, results: Vec<TargetInstallResult>) -> Vec<str> needs { std.sys.Env } {
     let paths: Vec<str> = []
     let skipped: Vec<str> = []
     for r in results {
         if r.result.status == .AgentNotInProject { skipped.push(r.agent_name()); continue }
-        let short = bskills.ui.shorten_path(r.result.path, ctx.host.cwd)
+        let short = bskills.ui.shorten_path(r.result.path, cwd)
         if !paths.contains(short) { paths.push(short) }
     }
     let lines: Vec<str> = ["${palette.green("✓")} ${skill} ${palette.dim("(copied)")}"]
@@ -167,17 +166,17 @@ priv fn print_skill_entries(console: bskills.ui.Console, entries: Vec<SkillListE
 }
 
 /// Shows what was installed and what failed. Answers the exit status: 1 when something failed.
-pub fn Context.report_install_results(ctx: Context, results: Vec<TargetInstallResult>, agents: Vec<str>, global: bool) -> u8
+pub fn report_install_results(console: bskills.ui.Console, cwd: str, results: Vec<TargetInstallResult>, agents: Vec<str>, global: bool) -> u8
     needs { std.sys.Env, std.sys.Stdio } {
-    let palette = ctx.console.palette
+    let palette = console.palette
     let installed: Vec<TargetInstallResult> = [r.clone() for r in results if r.result.succeeded()]
     let failed: Vec<TargetInstallResult> = [r.clone() for r in results if !r.result.succeeded()]
     if installed.len() > 0 {
         let names: Vec<str> = []
         for r in installed { if !names.contains(r.skill) { names.push(r.skill.clone()) } }
-        let lines = ctx.installed_lines(names, installed, failed, agents, global)
+        let lines = installed_lines(palette, cwd, names, installed, failed, agents, global)
         let title = palette.green("Installed ${bskills.ui.pluralize(names.len(), "skill")}")
-        ctx.console.log_success(bskills.ui.titled_section(title, std.text.join(lines, "\n")))
+        console.log_success(bskills.ui.titled_section(title, std.text.join(lines, "\n")))
 
         let copied: Vec<str> = []
         for r in installed {
@@ -185,13 +184,13 @@ pub fn Context.report_install_results(ctx: Context, results: Vec<TargetInstallRe
             if r.result.mode == .Symlink && r.result.status == .CopiedInsteadOfLinked && !copied.contains(name) { copied.push(name) }
         }
         if copied.len() > 0 {
-            ctx.console.log_warn("${palette.yellow("Symlinks failed for: ${bskills.ui.format_list(copied)}")}\n${palette.dim("Files were copied instead. On Windows, enable Developer Mode for symlink support.")}")
+            console.log_warn("${palette.yellow("Symlinks failed for: ${bskills.ui.format_list(copied)}")}\n${palette.dim("Files were copied instead. On Windows, enable Developer Mode for symlink support.")}")
         }
     }
     if failed.len() == 0 { return 0 }
     let lines: Vec<str> = [palette.red("Failed to install ${failed.len()}")]
     for r in failed { lines.push("${palette.red("✗")} ${r.skill} → ${r.agent_name()}: ${palette.dim(r.result.error() ?? "")}") }
-    ctx.console.log_error(std.text.join(lines, "\n"))
+    console.log_error(std.text.join(lines, "\n"))
     1
 }
 
@@ -205,9 +204,9 @@ priv struct LinkedSkill {
 }
 
 /// The tree of the installed skills `names`: the linked ones by folder, then the copied ones.
-priv fn Context.installed_lines(ctx: Context, names: Vec<str>, installed: Vec<TargetInstallResult>, failed: Vec<TargetInstallResult>, agents: Vec<str>, global: bool) -> Vec<str>
-    needs { std.sys.Env } {
-    let palette = ctx.console.palette
+priv fn installed_lines(
+    palette: bskills.ui.Palette, cwd: str, names: Vec<str>, installed: Vec<TargetInstallResult>, failed: Vec<TargetInstallResult>, agents: Vec<str>, global: bool,
+) -> Vec<str> needs { std.sys.Env } {
     let linked: Vec<LinkedSkill> = []
     let copied: Vec<str> = []
     // One result stands for each skill.
@@ -226,7 +225,7 @@ priv fn Context.installed_lines(ctx: Context, names: Vec<str>, installed: Vec<Ta
         linked.push(LinkedSkill {
             skill: r.skill.clone(),
             plugin: r.plugin_name.clone(),
-            dir: if path == "" { "" } else { bskills.ui.display_path(dir_name(path), ctx.host.cwd) },
+            dir: if path == "" { "" } else { bskills.ui.display_path(dir_name(path), cwd) },
             leaf: if path == "" { r.skill.clone() } else { base_name(path) },
             details: result_lines(palette, own, agents, global, failed_agents),
         })
@@ -253,7 +252,7 @@ priv fn Context.installed_lines(ctx: Context, names: Vec<str>, installed: Vec<Ta
     }
     for name in copied {
         if lines.len() > 0 { lines.push("") }
-        for line in ctx.copy_result_lines(name, [r.clone() for r in installed if r.skill == name]) { lines.push(line.clone()) }
+        for line in copy_result_lines(palette, cwd, name, [r.clone() for r in installed if r.skill == name]) { lines.push(line.clone()) }
     }
     if shared is .Some(common) {
         lines.push("")
@@ -263,22 +262,22 @@ priv fn Context.installed_lines(ctx: Context, names: Vec<str>, installed: Vec<Ta
 }
 
 /// Adds the folders that `installed` wrote to the project's `.gitignore`. A failure is a warning.
-pub fn Context.ignore_installed_skills(ctx: Context, installed: Vec<TargetInstallResult>) needs { std.sys.Fs, std.sys.Stdio } {
+priv fn ignore_installed_skills(console: bskills.ui.Console, cwd: str, installed: Vec<TargetInstallResult>) needs { std.sys.Fs, std.sys.Stdio } {
     let written: Vec<str> = []
     for r in installed {
         if !r.result.succeeded() { continue }
         if r.result.canonical_path is .Some(path) { written.push(path.clone()) }
         if !r.result.is_skipped() { written.push(r.result.path.clone()) }
     }
-    ctx.ignore_skill_paths(written)
+    ignore_skill_paths(console, cwd, written)
 }
 
 /// Adds those of the skill folders `written` that exist to the project's `.gitignore`. A failure is
 /// a warning.
-pub fn Context.ignore_skill_paths(ctx: Context, written: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } {
-    let paths = bskills.utils.collect_installed_paths_for_gitignore(ctx.host.cwd, written)
+priv fn ignore_skill_paths(console: bskills.ui.Console, cwd: str, written: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } {
+    let paths = bskills.utils.collect_installed_paths_for_gitignore(cwd, written)
     if paths.len() == 0 { return }
-    try { log_gitignore_update(ctx.console, bskills.utils.add_paths_to_gitignore(ctx.host.cwd, paths)?) } catch {
-        std.sys.IoError { kind, path } => ctx.console.log_warn("Could not update .gitignore: ${io_diag(kind, path).why}"),
+    try { log_gitignore_update(console, bskills.utils.add_paths_to_gitignore(cwd, paths)?) } catch {
+        std.sys.IoError { kind, path } => console.log_warn("Could not update .gitignore: ${io_diag(kind, path).why}"),
     }
 }

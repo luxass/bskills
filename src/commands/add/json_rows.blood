@@ -1,0 +1,64 @@
+/// The elements of the `--json` output of `add`: one for each skill, or one for the error.
+namespace bskills.commands
+
+priv fn failed_row(error: str) -> std.json.Value {
+    let row = bskills.lock.empty_object()
+    bskills.lock.set_member(mut row, "status", bskills.lock.json_text("failed"))
+    bskills.lock.set_member(mut row, "error", bskills.lock.json_text(error))
+    row
+}
+
+priv fn skipped_row(name: str, reason: str) -> std.json.Value {
+    let row = bskills.lock.empty_object()
+    bskills.lock.set_member(mut row, "name", bskills.lock.json_text(name))
+    bskills.lock.set_member(mut row, "status", bskills.lock.json_text("skipped"))
+    bskills.lock.set_member(mut row, "reason", bskills.lock.json_text(reason))
+    row
+}
+
+/// The rows for the names on the command line that gave no skill.
+priv fn unmatched_rows(skipped: Vec<(str, bool)>) -> Vec<std.json.Value> {
+    [skipped_row(name, if is_excluded { "Excluded by --exclude" } else { "No matching skill found in source" }) for (name, is_excluded) in skipped]
+}
+
+/// The row of the selected skill `name`. `results` are those of the whole run, and `security` is
+/// what the audits say about the skill. Skills from a download have no repository to name.
+priv fn selected_row(
+    name: str, results: Vec<TargetInstallResult>, fetched: FetchedSource, is_download: bool, global: bool, hash: Option<str>, move security: std.json.Value,
+) -> std.json.Value {
+    let own: Vec<TargetInstallResult> = [r.clone() for r in results if r.skill == name]
+    if own.len() == 0 { return skipped_row(name, "Conflicts with a category directory") }
+    let row = bskills.lock.empty_object()
+    bskills.lock.set_member(mut row, "name", bskills.lock.json_text(name))
+    if own.find_index({ r => !r.result.succeeded() }) is .Some(at) {
+        bskills.lock.set_member(mut row, "status", bskills.lock.json_text("failed"))
+        bskills.lock.set_member(mut row, "error", bskills.lock.json_text(own[at].result.error() ?? "Installation failed"))
+        return row
+    }
+    let agents: Vec<str> = [r.agent_name() for r in own if !r.result.is_skipped()]
+    let written = own[own.find_index({ r => r.result.status != .AgentNotInProject }) ?? 0].result
+    let parsed = fetched.origin.parsed
+    let repo = bskills.sources.owner_repo_of(parsed)
+    let place: str = if !is_download && repo is .Some(slug) { slug.clone() } else if parsed.kind == .Local { parsed.local_path.clone() ?? parsed.url.clone() } else { parsed.url.clone() }
+    bskills.lock.set_member(mut row, "status", bskills.lock.json_text("installed"))
+    bskills.lock.set_member(mut row, "source", bskills.lock.json_text(place))
+    bskills.lock.set_member(mut row, "ref", json_text_or_null(parsed.git_ref))
+    bskills.lock.set_member(mut row, "hash", json_text_or_null(hash))
+    bskills.lock.set_member(mut row, "path", bskills.lock.json_text(written.canonical_path.clone() ?? written.path.clone()))
+    bskills.lock.set_member(mut row, "scope", bskills.lock.json_text(if global { "global" } else { "project" }))
+    bskills.lock.set_member(mut row, "agents", json_texts(agents))
+    bskills.lock.set_member(mut row, "mode", bskills.lock.json_text(written.mode.id()))
+    bskills.lock.set_member(mut row, "security", move security)
+    if fetched.blob_fallback is .Some(reason) {
+        let fallback = bskills.lock.empty_object()
+        bskills.lock.set_member(mut fallback, "reason", bskills.lock.json_text(match reason { .RateLimited => "rate-limited", .TreeUnavailable => "tree-unavailable" }))
+        bskills.lock.set_member(mut row, "fallback", fallback)
+    }
+    row
+}
+
+/// Whether `--json` must end with status 1: an install failed, a named skill was not found, or a
+/// selected skill has no result.
+priv fn has_json_failure(names: Vec<str>, results: Vec<TargetInstallResult>, skipped: Vec<(str, bool)>) -> bool {
+    results.any({ r => !r.result.succeeded() }) || skipped.any({ entry => !entry.1 }) || names.any({ name => !(results.any({ r => r.skill == name })) })
+}

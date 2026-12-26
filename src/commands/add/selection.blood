@@ -1,0 +1,110 @@
+/// Which skills of a fetched source `add` installs. Part of upstream's `src/commands/add/add.ts`.
+namespace bskills.commands
+
+/// What a source offers to this run.
+priv struct OfferedSkills {
+    /// The skills that are not excluded, and what the names on the command line gave.
+    selection: AddSelection,
+    /// The skills that match the names, with their files.
+    candidates: Vec<SourceSkill>,
+}
+
+/// Looks at what was fetched, and says how many skills there are to choose from. Ends the run when
+/// there is none.
+priv fn offered_skills(console: bskills.ui.Console, request: AddRequest, fetched: FetchedSource) -> OfferedSkills needs { std.sys.Env, std.sys.Stdio } fails { AddEnded } {
+    let is_snapshot = fetched.origin.blob_tree is .Some(_)
+    // The fetch has left out the excluded skills already, so that their files were not downloaded.
+    let is_chosen_from_snapshot = is_snapshot && request.exclude.len() > 0
+    if fetched.skills.len() == 0 && !is_chosen_from_snapshot {
+        console.log_step(console.palette.red("No skills found"))
+        fail end_with_error(console, bskills.core.diag("SKILLS_NO_VALID_SKILLS", "No valid skills found. Skills require a SKILL.md with name and description."), true)
+    }
+    let requested = request.requested_skills()
+    let discovered = if is_chosen_from_snapshot { fetched.blob_candidates.clone() } else { plain_skills(fetched.skills) }
+    let selection = select_add_skills(discovered, if request.list { [] } else { requested.clone() }, request.exclude)
+    if selection.available.len() == 0 && (request.list || requested.len() == 0) {
+        console.log_step("All discovered skills were excluded")
+        fail end_all_excluded(console, "All discovered")
+    }
+    if !is_snapshot || is_chosen_from_snapshot {
+        console.log_step("Found ${console.palette.green("${selection.available.len()}")} ${bskills.ui.noun_for(selection.available.len(), "skill")}")
+    }
+    OfferedSkills { candidates: if is_chosen_from_snapshot { fetched.skills.clone() } else { with_content(fetched.skills, selection.selected) }, selection }
+}
+
+/// How the skills to install are chosen out of the candidates.
+@derive(Eq, Show)
+priv enum SkillChoice {
+    /// The names on the command line gave them.
+    Named,
+    /// No name on the command line gave a skill. `missing` holds the names that match nothing;
+    /// without any, exclusions took every match.
+    NoneNamed { missing: Vec<str> },
+    /// All candidates, without a question.
+    All,
+    Ask,
+}
+
+/// Decides how to choose among `count` candidates.
+priv fn plan_skill_choice(request: AddRequest, selection: AddSelection, count: u64) -> SkillChoice {
+    if request.requested_skills().len() > 0 {
+        if count > 0 { return .Named }
+        return .NoneNamed { missing: [name.clone() for (name, is_excluded) in selection.skipped if !is_excluded] }
+    }
+    if request.skills.contains("*") || count == 1 || request.yes { .All } else { .Ask }
+}
+
+/// The skills to install out of the offered ones: all of them, or those that the user picks. With
+/// `--json`, each name that gave no skill gets a row in `rows`.
+priv fn choose_skills(mut console: bskills.ui.Console, request: AddRequest, offered: OfferedSkills, mut rows: Vec<std.json.Value>) -> Vec<SourceSkill>
+    needs { std.sys.Stdio, std.sys.Tty } fails { AddEnded, InstallCancelled } {
+    let candidates = offered.candidates
+    let choice = plan_skill_choice(request, offered.selection, candidates.len())
+    if request.json && choice is .Named | .NoneNamed { .. } { rows.append_move(unmatched_rows(offered.selection.skipped)) }
+    match choice {
+        .Named => {
+            let names: Vec<str> = [console.palette.cyan(bskills.skills.skill_display_name(source.skill)) for source in candidates]
+            console.log_info("Selected ${candidates.len()} ${bskills.ui.noun_for(candidates.len(), "skill")}: ${std.text.join(names, ", ")}")
+            candidates.clone()
+        },
+        .NoneNamed { missing } => {
+            if missing.len() == 0 { fail end_all_excluded(console, "All requested") }
+            let error = no_matching_skills(missing, [bskills.skills.skill_display_name(skill) for skill in offered.selection.available])
+            console.log_error(console.palette.format_diag(error))
+            fail AddEnded { status: 1 }
+        },
+        .All => {
+            log_auto_selected_skills(console, [list_entry(bskills.skills.skill_display_name(source.skill), source.skill.description) for source in candidates])
+            candidates.clone()
+        },
+        .Ask => {
+            let answer = console.search_multiselect(bskills.ui.SearchOptions {
+                message: "Select skills to install", items: skill_prompt_items(plain_skills(candidates)), required: true, max_visible: 20, searchable: true, show_detail: true,
+                show_selected_summary: false, select_groups: candidates.any({ source => source.skill.plugin_names.len() > 0 }), select_all: true,
+            })
+            let .Some(places) = answer else { fail cancel_installation(console) }
+            [candidates[i].clone() for i in 0..candidates.len() if places.contains("${i}")]
+        },
+    }
+}
+
+/// One item per skill and plugin, grouped by plugin. The value is the place of the skill.
+priv fn skill_prompt_items(skills: Vec<bskills.core.Skill>) -> Vec<bskills.ui.SearchItem> {
+    let entries: Vec<(u64, str)> = []
+    for i in 0..skills.len() {
+        for plugin in skills[i].plugin_names { entries.push((i, plugin.clone())) }
+        if skills[i].plugin_names.len() == 0 { entries.push((i, "")) }
+    }
+    // Skills without a plugin come last.
+    entries.sort_by_key({ entry => "${if entry.1 == "" { "1" } else { "0" }}${std.text.lower(entry.1)}\n${std.text.lower(bskills.skills.skill_display_name(skills[entry.0]))}" })
+    let has_groups = entries.any({ entry => entry.1 != "" })
+    [bskills.ui.SearchItem {
+        value: "${at}", label: bskills.skills.skill_display_name(skills[at]), detail: skills[at].description.clone(),
+        group: if !has_groups { "" } else if plugin == "" { "Other" } else { bskills.ui.kebab_to_title(plugin) },
+    } for (at, plugin) in entries]
+}
+
+/// Text from a source without line breaks and terminal escapes.
+priv fn list_entry(label: str, description: str) -> SkillListEntry {
+    SkillListEntry { label: bskills.skills.sanitize_metadata(label), description: bskills.skills.sanitize_metadata(description) }
+}
