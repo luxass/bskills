@@ -6,15 +6,9 @@ namespace bskills.utils
 pub fn closest_names(name: str, valid: Vec<str>) -> Vec<str> {
     let wanted = letters_and_digits(name)
     if wanted.len() <= 2 { return [] }
-    let matches: Vec<str> = []
-    for id in valid {
-        let known = letters_and_digits(id)
-        if known.contains(wanted) || (known.len() > 2 && wanted.contains(known)) { matches.push(id.clone()) }
-    }
+    let matches = [id.clone() for id in valid if overlaps(letters_and_digits(id), wanted)]
     if matches.len() == 0 && wanted.len() > 3 {
-        for id in valid {
-            if edit_distance(letters_and_digits(id), wanted) <= 2 { matches.push(id.clone()) }
-        }
+        matches = [id.clone() for id in valid if edit_distance(letters_and_digits(id), wanted) <= 2]
     }
     if matches.len() <= 3 { matches } else { [] }
 }
@@ -30,25 +24,21 @@ pub fn did_you_mean(wrong: Vec<str>, valid: Vec<str>) -> str {
     if closest.len() == 0 { "" } else { "Did you mean ${std.text.join(closest, ", ")}?" }
 }
 
+priv fn overlaps(known: str, wanted: str) -> bool { known.contains(wanted) || (known.len() > 2 && wanted.contains(known)) }
+
 priv fn letters_and_digits(name: str) -> str {
-    let kept: Vec<u8> = []
-    let lower = std.text.ascii_lower_str(name)
-    for i in 0..lower.len() {
-        let c = lower.byte(i)
-        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { kept.push(c) }
-    }
-    std.text.from_utf8_lossy(kept)
+    let lower = std.bytes.of_str(std.text.ascii_lower_str(name))
+    std.text.from_utf8_lossy([c for c in lower if std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c)])
 }
 
 /// The Levenshtein distance between two ASCII texts.
 priv fn edit_distance(a: str, b: str) -> u64 {
-    let before: Vec<u64> = [j for j in 0..b.len() + 1]
+    let before = [j for j in 0..b.len() + 1]
     for i in 0..a.len() {
         let row: Vec<u64> = [i + 1]
         for j in 0..b.len() {
             let replaced = before[j] + (if a.byte(i) == b.byte(j) { 0 } else { 1 })
-            let best = if before[j + 1] < row[j] { before[j + 1] + 1 } else { row[j] + 1 }
-            row.push(if replaced < best { replaced } else { best })
+            row.push(std.num.min(replaced, std.num.min(before[j + 1], row[j]) + 1))
         }
         before = move row
     }
