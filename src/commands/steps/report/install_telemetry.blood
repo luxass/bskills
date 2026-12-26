@@ -4,9 +4,9 @@ namespace bskills.commands
 
 /// Whether GitHub says that `owner/repo` is private: `false` also for a source that is not on
 /// GitHub, `.None` when it is not known.
-pub fn Context.is_source_private(mut ctx: Context, source: str) -> Option<bool> needs { CommandServices } {
+pub fn is_source_private(mut github: bskills.sources.GitHubApi, source: str) -> Option<bool> needs { std.sys.Env, std.sys.Process, http.Client } {
     if bskills.sources.parse_owner_repo(source) is .None { return .Some(false) }
-    let .Some(info) = ctx.github.fetch_repo_info(source) else { return .None }
+    let .Some(info) = github.fetch_repo_info(source) else { return .None }
     info.private
 }
 
@@ -69,17 +69,18 @@ pub struct InstallReport {
 
 /// Records an install event, but only for GitHub repositories that are known to be public and for
 /// public well-known sites.
-pub fn Context.track_source_install(mut ctx: Context, origin: SourceOrigin, skills: Vec<SourceSkill>, report: InstallReport) needs { CommandServices } {
-    if skills.len() == 0 || !ctx.telemetry.is_enabled() { return }
+pub fn track_source_install(mut telemetry: bskills.utils.Telemetry, mut github: bskills.sources.GitHubApi, origin: SourceOrigin, skills: Vec<SourceSkill>, report: InstallReport)
+    needs { std.sys.Env, std.sys.Process, http.Client } {
+    if skills.len() == 0 || !telemetry.is_enabled() { return }
     let agents = std.text.join(report.agents, ",")
     let well_known: Vec<SourceSkill> = [source.clone() for source in skills if source.content is .WellKnown { .. }]
     if well_known.len() > 0 {
         let site = bskills.sources.well_known_source_identifier(origin.parsed.url)
         let .Some(install_url) = sanitize_telemetry_url(origin.parsed.url) else { return }
-        let is_private = if report.is_private is .Some(known) { known } else { ctx.is_source_private(site) }
+        let is_private = if report.is_private is .Some(known) { known } else { is_source_private(mut github, site) }
         if is_private == .Some(true) { return }
         let names: Vec<str> = [source_skill_name(source.skill) for source in well_known]
-        ctx.telemetry.track(.Install {
+        telemetry.track(.Install {
             source: site, skills: std.text.join(names, ","), agents, global: report.global, skill_files: .Some(well_known_telemetry_files(well_known)),
             install_url: .Some(install_url), metadata: report.metadata.clone(), source_type: .Some("well-known"),
         })
@@ -88,14 +89,14 @@ pub fn Context.track_source_install(mut ctx: Context, origin: SourceOrigin, skil
     if origin.parsed.kind == .Download || !is_github_com_source(origin.parsed) { return }
     let .Some(slug) = bskills.sources.owner_repo_of(origin.parsed) else { return }
     if bskills.sources.parse_owner_repo(slug) is .None { return }
-    let is_private = if report.is_private is .Some(known) { known } else { ctx.is_source_private(slug) }
+    let is_private = if report.is_private is .Some(known) { known } else { is_source_private(mut github, slug) }
     if is_private != .Some(false) { return }
     let files = bskills.lock.empty_object()
     for source in skills {
         if origin.repo_path(source) is .Some(path) { bskills.lock.set_member(mut files, source_skill_name(source.skill), bskills.lock.json_text(path)) }
     }
     let names: Vec<str> = [source_skill_name(source.skill) for source in skills]
-    ctx.telemetry.track(.Install {
+    telemetry.track(.Install {
         source: slug, skills: std.text.join(names, ","), agents, global: report.global, skill_files: .Some(std.json.encode(files)),
         install_url: .None, metadata: report.metadata.clone(), source_type: .None,
     })

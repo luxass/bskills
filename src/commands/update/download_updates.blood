@@ -78,7 +78,7 @@ pub fn Context.update_from_download(mut ctx: Context, mut run: UpdateRun, mut st
         }
         ctx.say_text("Updating ${bskills.skills.sanitize_metadata(item.name)}…")
         let placement = ctx.plan_placement(mut state.planner, .Some(item.name.clone()), item.subagents, item.copied)?
-        let outcome = target_outcome(ctx.install_to_targets([locked], placement)?)
+        let outcome = target_outcome(install_to_targets(ctx.console, ctx.host, ctx.checkouts.roots, [locked], placement)?)
         if outcome.ok {
             let skill_path = fetched.origin.source_path(chosen) ?? item.source.skill_path.clone()
             ctx.update_lock_entry(state.lock, item.name, run.global, LockChange { skill_path, hash: .Some(hash) })?

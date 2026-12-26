@@ -1,0 +1,51 @@
+/// Where an installation writes, decided before anything is written.
+namespace bskills.commands
+
+/// Where and how to install.
+@derive(Eq)
+pub struct InstallPlacement {
+    pub global: bool = false,
+    pub targets: Vec<InstallTarget>,
+    pub mode: bskills.agents.InstallMode = .Symlink,
+    /// Create the missing project folder of every agent, not only of those in `create_roots_of`.
+    pub create_all_roots: bool = false,
+    pub create_roots_of: Vec<str> = [],
+    /// Skill names with the [[InstallTarget.key]] not to install them to.
+    pub skip: Vec<(str, str)> = [],
+}
+
+/// The placement for the project. `subagents` is as in the lock: `""` is the root agent.
+pub fn project_placement(agents: Vec<str>, mode: bskills.agents.InstallMode, subagents: Vec<str>) -> InstallPlacement {
+    let wanted: Vec<Option<str>> = [if name == "" { Option<str>.None } else { Option.Some(name.clone()) } for name in subagents]
+    if wanted.len() == 0 { wanted.push(.None) }
+    InstallPlacement { targets: build_install_targets(agents, wanted), mode, create_all_roots: true }
+}
+
+/// One write that an installation will try: a skill for one target.
+@derive(Eq, Show)
+pub struct PlannedWrite {
+    pub target: InstallTarget,
+    /// Make the agent's project folder when it is missing.
+    pub creates_agent_root: bool,
+    /// Who owns the shared copy that this write links to. Writes with the same owner use one copy,
+    /// which only the first of them prepares.
+    pub copy_owner: str,
+}
+
+/// The writes that install the skill `name`, in the order of the targets. Nothing is written; only
+/// the project is looked at, to see which agents it uses.
+pub fn InstallPlacement.plan_writes(placement: InstallPlacement, name: str, cwd: str) -> Vec<PlannedWrite> needs { std.sys.Fs } {
+    let writes: Vec<PlannedWrite> = []
+    let every_target_skips = placement.mode == .Copy
+    for target in placement.targets {
+        if placement.skip.contains((name.clone(), target.key())) { continue }
+        let .Some(spec) = bskills.agents.get_agent(target.agent) else { continue }
+        let creates_agent_root = placement.create_all_roots || placement.create_roots_of.contains(target.agent)
+        let asked = bskills.agents.InstallOptions { global: placement.global, mode: placement.mode, create_missing_agent_root: creates_agent_root }
+        if !bskills.agents.should_skip_project_agent_dir(spec, cwd, asked) { every_target_skips = false }
+        writes.push(PlannedWrite { target: target.clone(), creates_agent_root, copy_owner: if spec.owns_canonical_dir { target.key() } else { "" } })
+    }
+    // Copies for no agent at all would install nothing, so then the folders are made.
+    if every_target_skips { for write in mut writes { write.creates_agent_root = true } }
+    writes
+}

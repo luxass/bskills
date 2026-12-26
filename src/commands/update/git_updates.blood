@@ -259,7 +259,7 @@ pub fn Context.apply_project_clone(mut ctx: Context, mut run: UpdateRun, mut sta
         if !ctx.approve_flagged([name.clone()], flagged, run.options)? { continue }
         ctx.say_text("Updating ${bskills.skills.sanitize_metadata(name)}…")
         let placement = ctx.plan_placement(mut state.planner, .Some(name.clone()), update.item.subagents, update.item.copied)?
-        let outcome = target_outcome(ctx.install_to_targets([update.source.clone()], placement)?)
+        let outcome = target_outcome(install_to_targets(ctx.console, ctx.host, ctx.checkouts.roots, [update.source.clone()], placement)?)
         if outcome.ok {
             // The whole folder was installed, so the lock gets the hash of all of it.
             let hash: Option<str> = if update.covers_skill_file { try source_skill_hash(ctx.checkouts.roots, update.source) } else { update.hash.clone() }

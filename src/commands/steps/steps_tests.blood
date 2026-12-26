@@ -57,7 +57,7 @@ priv fn install_request(mut ctx: Context, request: SourceRequest, names: Vec<str
     let fetched = fetch_for(mut ctx, request)?
     let selected: Result<Vec<SourceSkill>, bskills.core.Diag> = try fetched.select_skills(names)
     match selected {
-        .Ok(skills) => ctx.install_from_source(move fetched, skills, options),
+        .Ok(skills) => install_from_source(ctx.console, ctx.host, mut ctx.checkouts, move fetched, skills, options),
         .Err(error) => {
             ctx.checkouts.release(move fetched)
             fail error.clone()
@@ -130,7 +130,7 @@ test "installs a renamed skill under its new name" {
         let request = SourceRequest { parsed: local_source("/src") }
         let renamed = apply_rename(fetch_skills(mut ctx, request)?, .Some("other"))?
         let fetched = fetch_for(mut ctx, request)?
-        let done = ctx.install_from_source(move fetched, renamed, SourceInstallOptions { agents: ["codex"], via: Map.new() })
+        let done = install_from_source(ctx.console, ctx.host, mut ctx.checkouts, move fetched, renamed, SourceInstallOptions { agents: ["codex"], via: Map.new() })
         assert done.installed == ["other"]
         assert std.sys.Fs.read_text("/work/.agents/skills/other/SKILL.md")?.contains("name: other")
         assert std.sys.Fs.read_text("/src/skills/demo/SKILL.md")?.contains("name: demo")

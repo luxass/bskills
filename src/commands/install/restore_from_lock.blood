@@ -164,7 +164,7 @@ priv fn Context.record_restored(mut ctx: Context, mut progress: RestoreProgress,
     let console = ctx.console.clone()
     let palette = console.palette
     // One write for the whole restore.
-    let written: Result<(), bskills.core.Diag> = try ctx.write_project_lock(progress.lock_entries)
+    let written: Result<(), bskills.core.Diag> = try write_project_lock(ctx.host.cwd, progress.lock_entries)
     if written is .Err(error) {
         console.log_error("Failed to update skills-lock.json: ${palette.format_diag(error)}")
         progress.has_errors = true
@@ -229,7 +229,7 @@ priv fn Context.restore_group(
             } else {
                 selection = group.select(fetched)
                 if group.pinned { fetched.origin.parsed.git_ref = group.git_ref.clone() }
-                ctx.install_from_source(move fetched, selection.selected, SourceInstallOptions {
+                install_from_source(ctx.console, ctx.host, mut ctx.checkouts, move fetched, selection.selected, SourceInstallOptions {
                     agents: agents.clone(), subagents: group.subagents.clone(), mode: group.mode, via, record_lock: false,
                     frozen_lock: if frozen { .Some(lock.clone()) } else { .None },
                 })

@@ -181,7 +181,7 @@ priv fn Context.install_declared_source(mut ctx: Context, mut run: DeclaredInsta
         .Ok(selected) => {
             let via: Map<str, str> = Map.new()
             for item in selected { via.insert(item.skill.name.clone(), wanted.source.via()) }
-            ctx.install_from_source(move fetched, selected, SourceInstallOptions {
+            install_from_source(ctx.console, ctx.host, mut ctx.checkouts, move fetched, selected, SourceInstallOptions {
                 agents: run.agents.clone(), mode: if run.is_copy { .Copy } else { .Symlink }, via,
                 frozen_lock: if run.frozen { .Some(run.lock.clone()) } else { .None },
             })

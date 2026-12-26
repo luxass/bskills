@@ -74,7 +74,7 @@ test "skips GitHub visibility lookups and isPrivate awaits in trackSourceInstall
             ctx.telemetry.configured = modes[at].1
             let origin = SourceOrigin { parsed: bskills.sources.parse_source("https://github.com/acme/public-skills.git")? }
             let skill = SourceSkill { skill: bskills.core.Skill { name: "private-skill", description: "d", path: "/x" }, content: .Folder }
-            ctx.track_source_install(origin, [skill], InstallReport { agents: ["codex"], global: false })
+            track_source_install(mut ctx.telemetry, mut ctx.github, origin, [skill], InstallReport { agents: ["codex"], global: false })
             // Only the last mode has telemetry, so only that one asks GitHub.
             assert (urls_from("https://api.github.com/repos/acme/public-skills").len() > 0) == (at == 4)
             assert (http.ClientStubCtrl.requests().len() > 0) == (at == 4)

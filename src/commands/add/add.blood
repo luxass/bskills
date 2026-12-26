@@ -152,7 +152,9 @@ pub fn Context.choose_add_targets(mut ctx: Context, mut run: AddRun, names: Vec<
     })?
     if chosen.agents.len() == 0 && options.subagents.len() == 0 { fail ctx.end_with_error(mut run, no_target_agents()) }
     let final_targets = ctx.finalize_target_agents(chosen, options.subagents, run.named_agents, options.yes)?
-    let locked: Vec<str> = if run.writes_lock(ctx.config) { ctx.locked_skill_names(final_targets.global)? } else { [] }
+    let locked: Vec<str> = if !run.writes_lock(ctx.config) { [] } else if final_targets.global { bskills.lock.read_global_lock()?.skill_names() } else {
+        bskills.lock.read_local_lock(ctx.host.cwd)?.skill_names()
+    }
     bskills.agents.check_install_names(names, locked)?
     let requested: Option<bskills.agents.InstallMode> = if options.copy { .Some(.Copy) } else if options.symlink { .Some(.Symlink) } else { .None }
     let resolved = ctx.resolve_install_mode(final_targets, requested, options.yes)?
@@ -179,7 +181,7 @@ pub fn Context.finish_with_notice(ctx: Context, targets: AddTargets, installed: 
     if !ctx.console.quiet {
         if update_notice(targets.final_targets.global, ctx.host.cwd, installed) is .Some(notice) { ctx.console.log_info(notice) }
     }
-    ctx.print_done()
+    print_done(ctx.console)
 }
 
 /// Text from a source without line breaks and terminal escapes.

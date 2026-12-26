@@ -139,7 +139,7 @@ pub fn Context.add_well_known_skills(mut ctx: Context, mut run: AddRun, url: str
 
     let spinner = ctx.console.spinner()
     spinner.start("Installing skills…")
-    let results = ctx.install_to_targets(sources, targets.placement(run, plan))?
+    let results = install_to_targets(ctx.console, ctx.host, ctx.checkouts.roots, sources, targets.placement(run, plan))?
     spinner.stop("Installation complete")
 
     let status = ctx.record_well_known(run, url, sources, targets, results)?
@@ -207,18 +207,18 @@ priv fn Context.record_well_known(mut ctx: Context, run: AddRun, url: str, sourc
     needs { CommandServices } fails { std.sys.IoError } {
     let global = targets.final_targets.global
     let origin = SourceOrigin { parsed: bskills.core.ParsedSource { kind: .WellKnown, url: url.clone() } }
-    ctx.track_source_install(origin, sources, InstallReport { agents: targets.final_targets.agents.clone(), global, metadata: run.options.metadata.clone() })
+    track_source_install(mut ctx.telemetry, mut ctx.github, origin, sources, InstallReport { agents: targets.final_targets.agents.clone(), global, metadata: run.options.metadata.clone() })
 
     let successful: Vec<TargetInstallResult> = [r.clone() for r in results if r.result.succeeded()]
     let status: u8 = 0
     if successful.len() > 0 && run.writes_lock(ctx.config) {
         if global {
             let installed: Vec<SourceSkill> = [source.clone() for source in sources if successful.any({ r => r.skill == source.skill.name })]
-            status = ctx.report_lock_write_failures(record_global_well_known_lock(url, installed, targets.lock_as_copied), bskills.lock.global_lock_path())
+            status = report_lock_write_failures(ctx.console, record_global_well_known_lock(url, installed, targets.lock_as_copied), bskills.lock.global_lock_path())
         } else {
             let written: Vec<TargetInstallResult> = [r.clone() for r in successful if !r.result.is_skipped() || r.result.canonical_path is .Some(_)]
-            let installed = ctx.collect_installed(sources, written)?
-            status = ctx.report_lock_write_failures(ctx.record_project_lock(origin, installed, Map.new(), targets.lock_as_copied), bskills.lock.local_lock_path(ctx.host.cwd))
+            let installed = collect_installed(ctx.checkouts.roots, sources, written)?
+            status = report_lock_write_failures(ctx.console, record_project_lock(ctx.console, ctx.host.cwd, origin, installed, LockNotes { copied: targets.lock_as_copied }), bskills.lock.local_lock_path(ctx.host.cwd))
         }
     }
     if run.updates_gitignore(ctx.config) && !global { ctx.ignore_installed_skills(successful) }

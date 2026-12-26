@@ -122,7 +122,7 @@ pub fn Context.install_pack_sources(mut ctx: Context, run: AddRun, skills: Vec<b
         let .Ok(fetched) = move answer else { continue }
         defer ctx.checkouts.release(move fetched)
         let unchanged = ctx.unchanged_pack_skills(fetched, group)
-        let outcome = if unchanged.len() > 0 { ctx.install_fetched(unchanged, placement) } else { FetchedInstallOutcome { } }
+        let outcome = if unchanged.len() > 0 { install_fetched(ctx.console, ctx.host, ctx.checkouts.roots, unchanged, placement) } else { FetchedInstallOutcome { } }
         if outcome.installed.len() > 0 {
             let installed: Vec<SourceSkill> = [entry.source.clone() for entry in outcome.installed]
             for i in 0..group.places.len() {
@@ -133,9 +133,9 @@ pub fn Context.install_pack_sources(mut ctx: Context, run: AddRun, skills: Vec<b
                 let shown = bskills.skills.sanitize_metadata(bskills.skills.skill_display_name(source.skill))
                 lines.push("${ctx.console.palette.green("✓")} ${shown} ${ctx.console.palette.dim("from ${group.repo}")}")
             }
-            ctx.track_source_install(fetched.origin, installed, InstallReport { agents: agents.clone(), global: placement.global, metadata: run.options.metadata.clone() })
+            track_source_install(mut ctx.telemetry, mut ctx.github, fetched.origin, installed, InstallReport { agents: agents.clone(), global: placement.global, metadata: run.options.metadata.clone() })
             // The skills are installed, so a lock that cannot be written is no failure here.
-            if placement.global { let _ = ctx.record_global_lock(fetched.origin, installed, false) } else { let _ = ctx.record_project_lock(fetched.origin, outcome.installed, Map.new(), false) }
+            if placement.global { let _ = record_global_lock(ctx.console, mut ctx.github, ctx.checkouts.roots, fetched.origin, installed, false) } else { let _ = record_project_lock(ctx.console, ctx.host.cwd, fetched.origin, outcome.installed, LockNotes { }) }
         }
     }
     if lines.len() > 0 {

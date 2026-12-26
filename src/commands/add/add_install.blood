@@ -62,11 +62,11 @@ pub fn Context.install_added(mut ctx: Context, mut run: AddRun, move added: AddS
 
     let spinner = ctx.console.spinner()
     spinner.start("Installing skills…")
-    let results = ctx.install_to_targets(selected, targets.placement(run, plan))?
+    let results = install_to_targets(ctx.console, ctx.host, ctx.checkouts.roots, selected, targets.placement(run, plan))?
     spinner.stop("Installation complete")
 
     if !added.is_download {
-        ctx.track_source_install(added.fetched.origin, selected, InstallReport {
+        track_source_install(mut ctx.telemetry, mut ctx.github, added.fetched.origin, selected, InstallReport {
             agents: targets.final_targets.agents.clone(), global, metadata: run.options.metadata.clone(), is_private: .Some(added.is_private),
         })
     }
@@ -106,14 +106,14 @@ priv fn Context.lock_added(
         let has_repo = !added.is_download && bskills.sources.owner_repo_of(added.fetched.origin.parsed) is .Some(_)
         if !has_repo && added.fetched.origin.parsed.kind != .Local && added.fetched.origin.downloads is .None { return 0 }
         let installed: Vec<SourceSkill> = [source.clone() for source in selected if successful.any({ r => r.skill == bskills.skills.skill_display_name(source.skill) })]
-        return ctx.report_lock_write_failures(ctx.record_global_lock(added.fetched.origin, installed, targets.lock_as_copied), bskills.lock.global_lock_path())
+        return report_lock_write_failures(ctx.console, record_global_lock(ctx.console, mut ctx.github, ctx.checkouts.roots, added.fetched.origin, installed, targets.lock_as_copied), bskills.lock.global_lock_path())
     }
     let installed: Vec<InstalledSource> = []
     for source in selected {
         let name = bskills.skills.skill_display_name(source.skill)
         if hashes.lookup(name) is .Some(hash) { installed.push(InstalledSource { source: source.clone(), hash: hash.clone(), subagents: locked_subagents(successful, name) }) }
     }
-    ctx.report_lock_write_failures(ctx.record_project_lock(added.fetched.origin, installed, Map.new(), targets.lock_as_copied), bskills.lock.local_lock_path(ctx.host.cwd))
+    report_lock_write_failures(ctx.console, record_project_lock(ctx.console, ctx.host.cwd, added.fetched.origin, installed, LockNotes { copied: targets.lock_as_copied }), bskills.lock.local_lock_path(ctx.host.cwd))
 }
 
 priv fn skipped_row(name: str, reason: str) -> std.json.Value {

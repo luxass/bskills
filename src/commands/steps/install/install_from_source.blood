@@ -1,0 +1,105 @@
+/// Installs the selected skills of one fetched source in the project and records them in its lock,
+/// as `sync` and `install` do. With a frozen lock it only checks that nothing differs.
+namespace bskills.commands
+
+/// How [[install_from_source]] installs.
+pub struct SourceInstallOptions {
+    pub agents: Vec<str>,
+    /// Eve's subagents, with `""` for the root agent.
+    pub subagents: Vec<str> = [],
+    pub mode: bskills.agents.InstallMode = .Symlink,
+    /// The package that asks for each skill, by the skill's installed name.
+    pub via: Map<str, str>,
+    /// Change nothing when a skill differs from this lock.
+    pub frozen_lock: Option<bskills.lock.LockDocument> = .None,
+    /// Write `skills-lock.json`. Otherwise the caller writes `lock_entries`.
+    pub record_lock: bool = true,
+}
+
+/// What [[install_from_source]] did.
+pub struct SourceInstallResult {
+    pub installed: Vec<str> = [],
+    pub failed: Vec<str> = [],
+    /// For the caller to write, without `record_lock`.
+    pub lock_entries: Vec<bskills.lock.NamedLocalEntry> = [],
+    pub error: Option<bskills.core.Diag> = .None,
+}
+
+/// Installs `selected` in the project and updates its lock, or only checks it when frozen. It takes
+/// the source by `move` and gives its temporary folder back, also after an error.
+pub fn install_from_source(
+    console: bskills.ui.Console, host: bskills.agents.Host, mut checkouts: Checkouts, move fetched: FetchedSource, selected: Vec<SourceSkill>, options: SourceInstallOptions,
+) -> SourceInstallResult needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    defer checkouts.release(move fetched)
+    let result = SourceInstallResult { }
+    let done: Result<(), bskills.core.Diag> = try install_and_record(console, host, checkouts.roots, fetched.origin, selected, options, mut result)
+    if done is .Err(error) { result.error = .Some(error.clone()) }
+    result
+}
+
+priv fn install_and_record(
+    console: bskills.ui.Console, host: bskills.agents.Host, roots: bskills.sources.CloneRoots, origin: SourceOrigin, selected: Vec<SourceSkill>,
+    options: SourceInstallOptions, mut result: SourceInstallResult,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { bskills.core.Diag } {
+    let placement = project_placement(options.agents, options.mode, options.subagents)
+    // Compare everything before the first file or link is replaced.
+    if options.frozen_lock is .Some(lock) { check_frozen(host, roots, lock, selected, placement)? }
+    let outcome = install_fetched(console, host, roots, selected, placement)
+    result.installed = [bskills.skills.skill_display_name(item.source.skill) for item in outcome.installed]
+    result.failed = outcome.failed.clone()
+    if options.frozen_lock is .Some(lock) {
+        let changes: Vec<str> = []
+        for item in outcome.installed {
+            if bskills.lock.lock_change_reason(lock, item.source.skill.name, item.hash, .None) is .Some(reason) { changes.push(reason.clone()) }
+        }
+        if changes.len() > 0 { fail frozen_lock_diag(changes) }
+    } else {
+        let installed = outcome.installed.clone()
+        // A restore for some other agent must not forget the locked subagents.
+        if options.subagents.len() > 0 { for item in mut installed { item.subagents = options.subagents.clone() } }
+        let warnings: Vec<bskills.core.Diag> = []
+        let entries = project_lock_entries(origin, installed, LockNotes { via: options.via.clone() }, mut warnings)
+        for warning in warnings { console.warn(warning) }
+        if options.record_lock { write_project_lock(host.cwd, entries)? } else { result.lock_entries = entries }
+    }
+    if outcome.error is .Some(error) { fail error.clone() }
+}
+
+priv fn frozen_lock_diag(changes: Vec<str>) -> bskills.core.Diag { bskills.core.diag("", bskills.lock.frozen_lockfile_error(changes)) }
+
+/// Fails when a selected skill is not the one in the lock.
+priv fn check_frozen(host: bskills.agents.Host, roots: bskills.sources.CloneRoots, lock: bskills.lock.LockDocument, selected: Vec<SourceSkill>, placement: InstallPlacement)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { bskills.core.Diag } {
+    let changes: Vec<str> = []
+    for source in selected {
+        let hash: str = if source.content is .WellKnown { fetched } {
+            if placement.targets.len() == 0 { continue }
+            let .Some(spec) = bskills.agents.get_agent(placement.targets[0].agent) else { continue }
+            staged_well_known_hash(host, roots, source, fetched, spec)?
+        } else {
+            source_skill_hash(roots, source) catch { std.sys.IoError { kind, path } => fail io_diag(kind, path) }
+        }
+        if bskills.lock.lock_change_reason(lock, source.skill.name, hash, .None) is .Some(reason) { changes.push(reason.clone()) }
+    }
+    if changes.len() > 0 { fail frozen_lock_diag(changes) }
+}
+
+/// The hash that the skill of a well-known site will have when it is installed. It has no folder
+/// yet, so its files are written to a temporary one.
+priv fn staged_well_known_hash(host: bskills.agents.Host, roots: bskills.sources.CloneRoots, source: SourceSkill, fetched: bskills.sources.WellKnownSkill, spec: bskills.agents.AgentSpec) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { bskills.core.Diag } {
+    let bytes: Option<Vec<u8>> = try std.sys.Random.bytes(8)
+    let .Some(random) = bytes else { fail bskills.core.diag("", "Could not make a temporary folder: no random bytes") }
+    let dir = bskills.utils.join_path_like_node(std.sys.temp_dir(), "skills-frozen-${std.enc.hex_str(random.view_of())}")
+    // The hash is what counts. A folder that stays behind is in the temporary folder of the system.
+    defer { std.sys.Fs.remove_tree(dir) ?? () }
+    try {
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        bskills.agents.write_skill_files(dir, skill_files_of(fetched.files), spec, host) catch {
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+            _ => fail std.sys.IoError { kind: .Invalid, path: dir.clone() },
+        }
+        if source.skill.renamed_from is .Some(_) { rename_installed(dir, source.skill.name)? }
+        bskills.skills.compute_skill_folder_hash(dir, roots)?
+    } catch { std.sys.IoError { kind, path } => fail io_diag(kind, path) }
+}

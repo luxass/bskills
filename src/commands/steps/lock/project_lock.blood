@@ -1,0 +1,78 @@
+/// Records installed skills in `skills-lock.json` of the project.
+namespace bskills.commands
+
+/// What a command knows about an installation that the source does not say.
+pub struct LockNotes {
+    /// The package that asks for each skill, by the skill's installed name.
+    pub via: Map<str, str> = Map.new(),
+    /// The skills were copied although linking is the default.
+    pub copied: bool = false,
+}
+
+/// The project lock entry of one installed skill that is no download.
+priv fn project_lock_entry(origin: SourceOrigin, item: InstalledSource) -> bskills.lock.LocalLockEntry {
+    let parsed = origin.parsed
+    if item.source.content is .WellKnown { fetched } {
+        return bskills.lock.LocalLockEntry {
+            source: bskills.sources.well_known_source_identifier(parsed.url), source_type: .WellKnown, source_url: .Some(parsed.url.clone()),
+            well_known_digest: .Some(bskills.sources.compute_well_known_skill_digest(fetched)), computed_hash: item.hash.clone(),
+        }
+    }
+    let skill_path = origin.repo_path(item.source)
+    let is_root_file = if skill_path is .Some(path) { !path.contains("/") } else { false }
+    bskills.lock.LocalLockEntry {
+        source: project_lock_source(parsed),
+        source_url: if parsed.kind is .Git | .Gitlab { .Some(parsed.url.clone()) } else { .None },
+        git_ref: parsed.git_ref.clone(),
+        commit: origin.commit.clone(),
+        source_type: bskills.lock.LockedSourceType.from_source(parsed.kind),
+        skill_path,
+        computed_hash: item.hash.clone(),
+        hash_covers_skill_file: origin.blob_tree is .Some(_) && is_root_file,
+    }
+}
+
+/// The project lock entries for the installed skills. Nothing is written. A download whose URL may
+/// hold a secret gets no entry, and `warnings` says so.
+pub fn project_lock_entries(origin: SourceOrigin, installed: Vec<InstalledSource>, notes: LockNotes, mut warnings: Vec<bskills.core.Diag>) -> Vec<bskills.lock.NamedLocalEntry> {
+    let entries: Vec<bskills.lock.NamedLocalEntry> = []
+    let downloads: Vec<Option<DownloadFields>> = if origin.downloads is .Some(roots) {
+        download_fields(roots, [item.source.clone() for item in installed], mut warnings)
+    } else { [] }
+    for i in 0..installed.len() {
+        let item = installed[i]
+        let entry = project_lock_entry(origin, item)
+        if origin.downloads is .Some(_) {
+            let .Some(fields) = downloads[i] else { continue }
+            entry = bskills.lock.LocalLockEntry {
+                source: fields.source.clone(), source_type: .Download, source_url: .Some(fields.url.clone()),
+                skill_path: .Some(fields.skill_path.clone()), computed_hash: item.hash.clone(),
+            }
+        }
+        entry.skill_name = item.source.skill.renamed_from.clone()
+        entry.via = notes.via.lookup(item.source.skill.name)
+        entry.subagents = if item.subagents.len() > 0 { .Some(item.subagents.clone()) } else { .None }
+        entry.copied = notes.copied
+        entries.push(bskills.lock.NamedLocalEntry { name: item.source.skill.name.clone(), entry })
+    }
+    entries
+}
+
+/// Writes entries to `skills-lock.json` in the project `cwd`.
+pub fn write_project_lock(cwd: str, entries: Vec<bskills.lock.NamedLocalEntry>) needs { std.sys.Fs, std.sys.Clock } fails { bskills.core.Diag } {
+    if entries.len() == 0 { return }
+    let _ = bskills.lock.add_to_local_lock(cwd, entries) catch {
+        std.sys.IoError { kind, path } => fail io_diag(kind, path),
+        _ => ?,
+    }
+}
+
+/// Records the installed skills in `skills-lock.json`. The skills stay installed when that fails.
+pub fn record_project_lock(console: bskills.ui.Console, cwd: str, origin: SourceOrigin, installed: Vec<InstalledSource>, notes: LockNotes) -> Vec<LockWriteFailure>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let warnings: Vec<bskills.core.Diag> = []
+    let entries = project_lock_entries(origin, installed, notes, mut warnings)
+    for warning in warnings { console.warn(warning) }
+    let written: Result<(), bskills.core.Diag> = try write_project_lock(cwd, entries)
+    if written is .Err(error) { [LockWriteFailure { skill: item.name.clone(), why: error.why.clone() } for item in entries] } else { [] }
+}

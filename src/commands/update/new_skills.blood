@@ -215,7 +215,7 @@ pub fn Context.install_new_skill(mut ctx: Context, mut run: UpdateRun, clone: Co
     let failure: Option<str> = .None
     try {
         ctx.check_lock_writable(run.global)?
-        let outcome = target_outcome(ctx.install_to_targets([source.clone()], placement)?)
+        let outcome = target_outcome(install_to_targets(ctx.console, ctx.host, ctx.checkouts.roots, [source.clone()], placement)?)
         for line in outcome.failed { ctx.warn_skill_skipped(name, bskills.skills.sanitize_metadata(line)) }
         if !outcome.ok {
             let lines = std.text.join(outcome.failed, "; ")

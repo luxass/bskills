@@ -1,0 +1,78 @@
+/// What the project lock and the global lock both say about a source, and how a failed write is
+/// reported. The lock functions of upstream's `src/commands/add/pipeline.ts`.
+namespace bskills.commands
+
+/// The URL, or `.None` when it is not one.
+priv fn parse_url(raw: str) -> Option<std.url.Url> { try std.url.parse(raw) }
+
+/// `source` for the lock: an SSH URL or the URL of another host as it is, else `owner/repo`.
+pub fn lock_source_of(url: str, owner_repo: Option<str>) -> Option<str> {
+    // An HTTPS URL would ask for other credentials than the SSH URL.
+    if url.starts_with("git@") || url.starts_with("ssh://") { return .Some(url.clone()) }
+    if !url.starts_with("http://") && !url.starts_with("https://") { return owner_repo.clone() }
+    if parse_url(url) is .Some(parsed) { if parsed.host != "github.com" { return .Some(url.clone()) } }
+    owner_repo.clone()
+}
+
+/// `source` for the project lock.
+pub fn project_lock_source(parsed: bskills.core.ParsedSource) -> str {
+    let source = lock_source_of(parsed.url, bskills.sources.owner_repo_of(parsed)) ?? ""
+    if source == "" { parsed.url.clone() } else { source }
+}
+
+/// The lock's fields for a direct download.
+priv struct DownloadFields { source: str, url: str, skill_path: str }
+
+/// The fields for each skill, or `.None` for a skill whose URL may hold a secret. `warnings` gets
+/// one warning for each such URL.
+priv fn download_fields(roots: Vec<DownloadRoot>, skills: Vec<SourceSkill>, mut warnings: Vec<bskills.core.Diag>) -> Vec<Option<DownloadFields>> {
+    let fields: Vec<Option<DownloadFields>> = []
+    let refused_urls: Vec<str> = []
+    let refused_skills: Vec<Vec<str>> = []
+    for source in skills {
+        let .Some(root) = find_download_root(roots, source.skill) else { fields.push(.None); continue }
+        let is_lockable = if parse_url(root.url) is .Some(url) { (url.query ?? "") == "" && url.userinfo == "" } else { false }
+        if !is_lockable {
+            if refused_urls.find_index({ url => url == root.url }) is .Some(at) { refused_skills[at].push(source.skill.name.clone()) } else {
+                refused_urls.push(root.url.clone())
+                refused_skills.push([source.skill.name.clone()])
+            }
+            fields.push(.None)
+            continue
+        }
+        let name = if root.url.starts_with("notion://packs/") { "notion" } else { root.url.clone() }
+        fields.push(.Some(DownloadFields { source: name, url: root.url.clone(), skill_path: relative_skill_path(root.root_dir, source.skill) ?? "SKILL.md" }))
+    }
+    for i in 0..refused_urls.len() {
+        warnings.push(bskills.core.Diag {
+            code: "SKILLS_DOWNLOAD_NOT_LOCKED",
+            why: "Not recording ${std.text.join(refused_skills[i], ", ")} in the lock file: ${without_secrets(refused_urls[i])} has a query string or credentials, which may be secret",
+            fix: "To let `bskills update` fetch it again, serve it from a URL without them.",
+        })
+    }
+    fields
+}
+
+/// The origin and path of a URL.
+priv fn without_secrets(raw: str) -> str {
+    if parse_url(raw) is .Some(url) { "${origin_of(url)}${url.path}" } else { raw.clone() }
+}
+
+priv fn origin_of(url: std.url.Url) -> str {
+    if url.port is .Some(port) { "${url.scheme}://${url.host}:$port" } else { "${url.scheme}://${url.host}" }
+}
+
+/// A skill that is installed but not in the lock file.
+@derive(Eq, Show)
+pub struct LockWriteFailure {
+    pub skill: str,
+    pub why: str,
+}
+
+/// Prints the failures. The command must then return status 1, which this gives; else 0.
+pub fn report_lock_write_failures(console: bskills.ui.Console, failures: Vec<LockWriteFailure>, lock_path: str) -> u8 needs { std.sys.Stdio } {
+    for failure in failures {
+        console.log_error("Installed ${bskills.skills.strip_terminal_escapes(failure.skill)} but could not record it in ${lock_path}: ${failure.why}")
+    }
+    if failures.len() > 0 { 1 } else { 0 }
+}

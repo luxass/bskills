@@ -1,0 +1,40 @@
+namespace bskills.commands
+
+priv fn planned(placement: InstallPlacement) -> Vec<PlannedWrite> needs { std.sys.Fs } { placement.plan_writes("demo", "/work") }
+
+test "plans one write for each target, and none for a target that the placement skips" {
+    provide { std.sys.MemFs } {
+        let targets = build_install_targets(["codex", "claude-code"], [.None])
+        let all = planned(InstallPlacement { targets: targets.clone() })
+        assert [write.target.agent.clone() for write in all] == ["codex", "claude-code"]
+        let rest = planned(InstallPlacement { targets, skip: [("demo", "claude-code"), ("other", "codex")] })
+        assert [write.target.agent.clone() for write in rest] == ["codex"]
+    }
+}
+
+test "makes the folder of an agent that the project lacks only for a named agent, or when a copy would reach no agent" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/work")?
+        let targets = build_install_targets(["trae"], [.None])
+        assert !planned(InstallPlacement { targets: targets.clone() })[0].creates_agent_root
+        assert planned(InstallPlacement { targets: targets.clone(), create_roots_of: ["trae"] })[0].creates_agent_root
+        assert planned(InstallPlacement { targets: targets.clone(), create_all_roots: true })[0].creates_agent_root
+        // A copy has no shared folder, so without the agent's folder nothing would be installed.
+        assert planned(InstallPlacement { targets: targets.clone(), mode: .Copy })[0].creates_agent_root
+
+        // With one agent in the project, the copy goes there and the other agent stays out.
+        std.sys.Fs.make_dir_all("/work/.trae")?
+        let both = planned(InstallPlacement { targets: build_install_targets(["trae", "windsurf"], [.None]), mode: .Copy })
+        assert [write.creates_agent_root for write in both] == [false, false]
+    }
+}
+
+test "lets the targets of one shared copy name the same owner" {
+    provide { std.sys.MemFs } {
+        let own = bskills.agents.get_own_canonical_agents()
+        assert own.len() > 0
+        let writes = planned(InstallPlacement { targets: build_install_targets(["codex", "claude-code", own[0].clone()], [.None]) })
+        assert writes[0].copy_owner == writes[1].copy_owner
+        assert writes[2].copy_owner == own[0]
+    }
+}
