@@ -29,6 +29,20 @@ method only in its own.
 - Update the file's row in `PARITY.md` with true counts. `ported` means every case that applies.
   `n/a` cases need a reason.
 
+## Style
+
+This repository is also an example of good Blood. Write Blood, not translated TypeScript. `blood guide style`,
+`naming` and `ownership` are the standard.
+
+- Make wrong states impossible: an enum instead of booleans that exclude each other, or of text such as `"local"`.
+- Leave out types that the value already shows: `let n = names.len()`.
+- Build lists with a comprehension. Use a loop when the body does more than collect.
+- Borrow, or `move`, before you `.clone()`. A clone means that two owners are needed.
+- In a `catch`, bind the last failure (`d => ..`) instead of taking it apart and building it again.
+- Name the services a function needs. A bundle is for functions that use nearly all of it.
+- A comment says why, or what a caller cannot see. It does not repeat the code.
+- One rule has one home. Look for an existing helper, first in `std`, then in `utils`.
+
 Before a commit: `blood check`, `blood test` and `blood lint` pass.
 
 CI runs the tests on Linux and macOS, and `tools/compare-upstream.mjs` against upstream. The live tests run nightly.
