@@ -198,63 +198,66 @@ pub fn GitHubApi.fetch_tree_skill_frontmatters(
     if !is_github_full_name(owner_repo) { return results }
     let places = [i for i in 0..candidates.len() if is_commit_sha(candidates[i].blob_sha)]
     if places.is_empty() { return results }
-    let concurrency = bskills.utils.http_concurrency()
-    let first = places[0]
+    if host == DEFAULT_GITHUB_HOST && read_public_skills(owner_repo, branch, candidates, places, mut results) { return results }
 
-    if host == DEFAULT_GITHUB_HOST {
-        let is_public = match fetch_raw_skill(owner_repo, branch, candidates[first]) {
-            .Read { skill } => {
-                results[first] = skill.clone()
-                true
-            },
-            .Stale => true,
-            .Unavailable => false,
-        }
-        if is_public {
-            let rest = [i for i in places if i != first]
-            let skills: Vec<Option<TreeSkillFrontmatter>> = bskills.utils.map_concurrent(rest, concurrency, { i: u64 =>
-                match fetch_raw_skill(owner_repo, branch, candidates[i]) {
-                    .Read { skill } => skill.clone(),
-                    _ => .None,
-                }
-            })
-            for i in 0..rest.len() { results[rest[i]] = skills[i].clone() }
-            return results
-        }
+    let endpoints = ["repos/$owner_repo/git/blobs/${candidate.blob_sha}" for candidate in candidates]
+    places.truncate(max_api_reads)
+    api.read_blob_skills(host, endpoints, places, mut results)
+    results
+}
+
+/// Reads the candidates at `places` into `results` without the API. `false` when the first one shows
+/// that the repository is not public.
+priv fn read_public_skills(
+    owner_repo: str, branch: str, candidates: [TreeSkillCandidate], places: Vec<u64>, mut results: Vec<Option<TreeSkillFrontmatter>>,
+) -> bool needs { http.Client, std.sys.Env, std.tasks.Tasks } {
+    match fetch_raw_skill(owner_repo, branch, candidates[places[0]]) {
+        .Read { skill } => results[places[0]] = skill.clone(),
+        .Stale => {},
+        .Unavailable => return false,
     }
+    let rest = places.slice(1, places.len())
+    let skills: Vec<Option<TreeSkillFrontmatter>> = bskills.utils.map_concurrent(rest, bskills.utils.http_concurrency(), { i: u64 =>
+        if fetch_raw_skill(owner_repo, branch, candidates[i]) is .Read { skill } { skill.clone() } else { .None }
+    })
+    for i in 0..rest.len() { results[rest[i]] = skills[i].clone() }
+    true
+}
 
-    if max_api_reads == 0 { return results }
-    let (content, access) = api.probe_blob(host, "repos/$owner_repo/git/blobs/${candidates[first].blob_sha}") ?? return results
-    results[first] = parse_tree_skill(content)
-    let rest = places.slice(1, std.num.min(places.len(), max_api_reads))
+/// Reads the blobs of `endpoints` at `places` into `results` through the API of `host`. The first read
+/// finds out which login works, and the others use it.
+priv fn GitHubApi.read_blob_skills(
+    mut api: GitHubApi, host: str, endpoints: [str], places: Vec<u64>, mut results: Vec<Option<TreeSkillFrontmatter>>,
+) needs { http.Client, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
+    if places.is_empty() { return }
+    let (content, access) = api.probe_blob(host, endpoints[places[0]]) ?? return
+    results[places[0]] = parse_tree_skill(content)
+    let rest = places.slice(1, places.len())
     if access is .Gh {
         for i in rest {
-            let output = run_gh_api(mut api, host, "repos/$owner_repo/git/blobs/${candidates[i].blob_sha}") ?? break
-            results[i] = parse_tree_skill(parse_blob_content(output) ?? break)
+            let output = run_gh_api(mut api, host, endpoints[i]) ?? return
+            results[i] = parse_tree_skill(parse_blob_content(output) ?? return)
         }
-        return results
+        return
     }
 
     let token: Option<str> = if access is .Token { api.token.clone() } else { .None }
-    let has_stopped = std.sync.Atomic.new(false)
+    // Once one request is refused, the others would be too.
+    let is_refused = std.sync.Atomic.new(false)
     let has_hit_limit = std.sync.Atomic.new(false)
-    let skills: Vec<Option<TreeSkillFrontmatter>> = bskills.utils.map_concurrent(rest, concurrency, { i: u64 =>
-        if has_stopped.load(.SeqCst) { return .None }
-        match send_github_request(host, "repos/$owner_repo/git/blobs/${candidates[i].blob_sha}", token) {
-            .Body { bytes } => parse_tree_skill(parse_blob_content(bytes) ?? return .None),
+    let skills: Vec<Option<TreeSkillFrontmatter>> = bskills.utils.map_concurrent(rest, bskills.utils.http_concurrency(), { i: u64 =>
+        if is_refused.load(.SeqCst) { return .None }
+        match send_github_request(host, endpoints[i], token) {
+            .Body { bytes } => return parse_tree_skill(parse_blob_content(bytes) ?? return .None),
             .RateLimited => {
                 has_hit_limit.store(true, .SeqCst)
-                has_stopped.store(true, .SeqCst)
-                .None
+                is_refused.store(true, .SeqCst)
             },
-            .NeedsAuth => {
-                has_stopped.store(true, .SeqCst)
-                .None
-            },
-            .Failed => .None,
+            .NeedsAuth => is_refused.store(true, .SeqCst),
+            .Failed => {},
         }
+        .None
     })
     for i in 0..rest.len() { results[rest[i]] = skills[i].clone() }
     if access is .Anonymous && has_hit_limit.load(.SeqCst) { api.is_rate_limited = true }
-    results
 }
