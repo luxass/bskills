@@ -1,0 +1,89 @@
+/// Decides what a restore does with each locked skill, before anything is fetched or written.
+namespace bskills.commands
+
+/// What a restore will do.
+pub struct RestorePlan {
+    /// The agents to restore for.
+    pub agents: Vec<str>,
+    /// The agents among them that do not read the shared folder.
+    pub linked_agents: Vec<str>,
+    pub override_mode: Option<bskills.agents.InstallMode>,
+    /// The locked names that npm packages provide; `sync` installs them.
+    pub package_skills: Vec<str> = [],
+    /// Installed as the lock says.
+    pub current: Vec<str> = [],
+    /// Installed, but with other files than the lock says.
+    pub modified: Vec<str> = [],
+    /// The lock does not say where to fetch these.
+    pub unrestorable: Vec<str> = [],
+    /// What to fetch, and the skills that each fetch restores.
+    pub groups: Vec<RestoreGroup> = [],
+}
+
+/// Sorts the locked skills by what they need. It reads the installed skills in `cwd` and changes
+/// nothing. With `force`, also the skills that are installed as locked are restored.
+pub fn plan_restore(cwd: str, lock: bskills.lock.LockDocument, agents: Vec<str>, override_mode: Option<bskills.agents.InstallMode>, force: bool) -> RestorePlan needs { std.sys.Fs } {
+    let plan = RestorePlan { agents: agents.clone(), linked_agents: [id.clone() for id in agents if !agent_has(id, { spec => spec.is_universal() })], override_mode }
+    for name in lock.skill_names() {
+        let .Some(entry) = lock.local_entry(name) else { continue }
+        if entry.source_type is .NodeModules { plan.package_skills.push(name.clone()); continue }
+        if !force {
+            let state = bskills.lock.locked_skill_state(entry.computed_hash, bskills.lock.installed_skill_dir(name, cwd))
+            if state == .Tracked { plan.current.push(name.clone()); continue }
+            if state == .Modified { plan.modified.push(name.clone()) }
+        }
+        let .Some(group) = restore_group_of(bskills.lock.NamedLocalEntry { name: name.clone(), entry }, override_mode) else {
+            plan.unrestorable.push(name.clone())
+            continue
+        }
+        if plan.groups.find_index({ known => known.key == group.key }) is .Some(at) {
+            plan.groups[at].entries.push(group.entries[0].clone())
+        } else { plan.groups.push(group) }
+    }
+    plan
+}
+
+/// Says what the restore does with the `locked_count` skills of the lock.
+pub fn print_restore_plan(console: bskills.ui.Console, plan: RestorePlan, locked_count: u64, dry_run: bool) needs { std.sys.Stdio } {
+    let palette = console.palette
+    for name in plan.unrestorable {
+        console.log_error(palette.format_diag(bskills.core.Diag {
+            code: "SKILLS_LOCK_MISSING_SOURCE_URL",
+            why: "Cannot restore ${palette.cyan(bskills.skills.sanitize_metadata(name))}: skills-lock.json is missing sourceUrl for this generic Git source",
+            fix: "Add the skill again to record it.",
+        }))
+    }
+    if plan.current.len() > 0 {
+        console.log_info("${skill_count_text(palette, plan.current.len())} already installed ${palette.dim("(use --force to reinstall)")}")
+    }
+    if plan.modified.len() > 0 {
+        let verb = if plan.modified.len() == 1 { "does" } else { "do" }
+        let action = if dry_run { "would restore" } else { "restoring" }
+        console.log_warn("${skill_names_text(palette, plan.modified)} ${verb} not match skills-lock.json; ${action} the locked version")
+    }
+    let restore_count = locked_count - plan.package_skills.len() - plan.current.len()
+    if restore_count > 0 {
+        console.log_info("${if dry_run { "Would restore" } else { "Restoring" }} ${skill_count_text(palette, restore_count)} from skills-lock.json into ${palette.dim(".agents/skills/")}")
+    }
+    if plan.linked_agents.len() > 0 && (restore_count > 0 || plan.current.len() > 0) {
+        let is_copy = plan.override_mode == .Some(.Copy)
+        let action = if dry_run { if is_copy { "Would copy" } else { "Would link" } } else if is_copy { "Copying" } else { "Linking" }
+        console.log_info("${action} to ${bskills.ui.format_list([agent_display_name(id) for id in plan.linked_agents])}")
+    }
+}
+
+/// Lists for a dry run what comes from which source.
+pub fn print_restore_groups(console: bskills.ui.Console, groups: Vec<RestoreGroup>) needs { std.sys.Stdio } {
+    for group in groups {
+        let suffix = if group.mode == .Copy { " (copy)" } else { "" }
+        console.log_message("${skill_names_text(console.palette, group.names())} ${console.palette.dim("from ${bskills.skills.sanitize_metadata(group.source)}${suffix}")}")
+    }
+}
+
+pub fn skill_names_text(palette: bskills.ui.Palette, names: Vec<str>) -> str {
+    std.text.join([palette.cyan(bskills.skills.sanitize_metadata(name)) for name in names], ", ")
+}
+
+priv fn skill_count_text(palette: bskills.ui.Palette, count: u64) -> str {
+    "${palette.cyan("${count}")} ${if count == 1 { "skill" } else { "skills" }}"
+}

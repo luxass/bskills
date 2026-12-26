@@ -1,0 +1,106 @@
+/// Compares the locked skills of one repository with what the repository has now. Each function
+/// gives the [[SourcePlan]] of one group and changes nothing.
+namespace bskills.commands
+
+/// The clone of a group, with its skills matched to the lock.
+pub struct ComparedClone {
+    pub dir: str,
+    /// The name of the source for the user.
+    pub label: str,
+    /// The skill that stands for the source.
+    pub first: LockedSkill,
+    pub found: CloneSkills,
+    pub resolution: LocationResolution,
+    /// The commit of the clone, when the lock is to record it.
+    pub commit: Option<str>,
+}
+
+/// The current paths of the locked skills.
+pub fn ComparedClone.resolved_paths(clone: ComparedClone) -> Vec<str> { [location.skill_path.clone() for location in clone.resolution.resolved] }
+
+/// The plan for the project skills `group.items`: what differs from `lock` or is missing in `on_disk`.
+pub fn plan_project_clone(roots: bskills.sources.CloneRoots, lock: bskills.lock.LockDocument, on_disk: Vec<str>, group: GitGroup, clone: ComparedClone) -> SourcePlan needs { std.sys.Fs } {
+    let plan = SourcePlan { }
+    for item in group.items {
+        if clone.resolution.deleted.contains(item.name) { continue }
+        let .Some(skill_path) = clone.resolution.path_of(item.name) else { continue }
+        let .Some(skill) = clone.found.at_path(skill_path) else { continue }
+        let .Some(entry) = lock.local_entry(item.name) else { continue }
+        let content = item.named(SourceSkill { skill: skill.to_owned() })
+        // `add` hashes only SKILL.md for a skill at the root that came without a clone.
+        let only_file: Option<str> = if entry.hash_covers_skill_file { try std.path.file_name(skill_path) } else { .None }
+        let hash: Option<str> = try source_skill_hash(roots, content, only_file)
+        let is_changed = skill_path != item.source.skill_path || hash != .Some(item.hash.clone())
+        if !is_changed && on_disk.contains(item.name) {
+            plan.up_to_date += 1
+            if item.commit == "" { plan.unpinned.push(bskills.lock.NamedLocalEntry { name: item.name.clone(), entry }) }
+            continue
+        }
+        plan.updates.push(SkillUpdate {
+            skill: item.clone(), reason: if is_changed { .Outdated } else { .Missing }, skill_path, hash,
+            compare_url: if is_changed { github_compare_url(group.clone_url ?? "", .Some(item.commit.clone()), clone.commit) } else { .None },
+            content: .Some(content), covers_skill_file: entry.hash_covers_skill_file,
+        })
+    }
+    plan
+}
+
+/// The plan for the global skills `group.items` from a clone.
+pub fn plan_global_clone(on_disk: Vec<str>, group: GitGroup, clone: ComparedClone) -> SourcePlan
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let plan = SourcePlan { }
+    for item in group.items {
+        if clone.resolution.deleted.contains(item.name) { continue }
+        let .Some(skill_path) = clone.resolution.path_of(item.name) else { continue }
+        plan.add_global(item, skill_path, latest_clone_hash(clone.dir, item, skill_path)?, on_disk)
+    }
+    plan
+}
+
+/// The plan for the global skills `group.items` from the file list of the GitHub API. `root_hash`
+/// is the tree of the root folder, when the list cannot tell it.
+pub fn plan_tree_group(on_disk: Vec<str>, group: GitGroup, tree: bskills.sources.RepoTree, root_hash: Option<str>) -> SourcePlan {
+    let plan = SourcePlan { }
+    let paths = tree_file_paths(tree)
+    for item in group.items {
+        let skill_path = resolve_tree_skill_path(paths, item.source.skill_path) ?? item.source.skill_path.clone()
+        let is_same_root = is_root_tree_lock(item) && (item.commit == tree.sha || root_hash == .Some(item.hash.clone()))
+        let latest: Option<str> = if is_same_root { .Some(item.hash.clone()) } else { bskills.sources.skill_folder_hash_from_tree(tree, skill_path) }
+        plan.add_global(item, skill_path, latest, on_disk)
+    }
+    plan
+}
+
+/// Plans `item` when its content or place changed, or when it is not installed. `latest` is the
+/// hash that the source has at `skill_path`.
+priv fn SourcePlan.add_global(mut plan: SourcePlan, item: LockedSkill, skill_path: str, latest: Option<str>, on_disk: Vec<str>) {
+    let path_changed = skill_path != item.source.skill_path
+    // GitHub paths that differ only in letter case are the same skill.
+    let is_relocated = path_changed && (item.source.source_type != .Github || bskills.utils.to_lowercase(skill_path) != bskills.utils.to_lowercase(normalize_skill_path(item.source.skill_path)))
+    let hash: Option<str> = if latest == .Some("") { .None } else { latest.clone() }
+    if !is_relocated && hash is .None { return }
+    let is_changed = is_relocated || hash != .Some(item.hash.clone())
+    if is_changed || !on_disk.contains(item.name) {
+        let skill = item.clone()
+        skill.source.skill_path = skill_path.clone()
+        plan.updates.push(SkillUpdate { skill, reason: if is_changed { .Outdated } else { .Missing }, skill_path: skill_path.clone(), hash })
+    } else if path_changed {
+        plan.path_fixes.push((item.name.clone(), skill_path.clone()))
+    }
+}
+
+/// The current hash of a global skill, of the same kind as the locked one.
+priv fn latest_clone_hash(dir: str, item: LockedSkill, skill_path: str) -> Option<str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let uses_tree_hash = item.source.source_type is .Github && (item.hash == "" || bskills.sources.is_commit_sha(item.hash))
+    if !uses_tree_hash {
+        let (folder, _) = split_skill_path(dir, skill_path)
+        return .Some(bskills.skills.compute_skill_folder_hash(folder, bskills.sources.CloneRoots.new())?)
+    }
+    let latest = bskills.sources.git_tree_hash(dir, skill_path)
+    // The GitHub API gives the commit for a root skill, so lock the same unless the tree matches.
+    if is_root_skill(skill_path) && latest != .Some(item.hash.clone()) {
+        if bskills.sources.head_commit(dir) is .Some(commit) { return .Some(commit) }
+    }
+    latest
+}

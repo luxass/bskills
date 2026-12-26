@@ -1,0 +1,65 @@
+/// The decisions of a sync, asked directly. The whole runs are in `sync_tests.blood`.
+namespace bskills.commands
+
+test "plans what removing a stale skill deletes and changes nothing" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-sync-plan-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        // The shared entry is sync's link into node_modules, and Claude Code has a link to it.
+        let shipped = put_removable("$project/node_modules/old-lib/skills", "gone")?
+        put_link(shipped, "$project/.agents/skills/gone")?
+        put_link("$project/.agents/skills/gone", "$project/.claude/skills/gone")?
+        // AstrBot's plain folder holds something that is not what sync wrote, and Continue's a link elsewhere.
+        let own = put_removable("$project/data/skills", "gone", "The user's own")?
+        let elsewhere = put_removable("$root/elsewhere", "gone")?
+        put_link(elsewhere, "$project/.continue/skills/gone")?
+        write_file("$project/skills-lock.json", GONE_LOCK)?
+        let host = migrate_host(project)?
+        let lock = bskills.lock.read_local_lock(project)?
+        let stale = StaleSkill { name: "gone", lock_key: .Some("gone") }
+
+        assert plan_stale_removal(host, stale, lock)? == [
+            StalePlace { path: "$project/.agents/skills/gone", verdict: .Remove },
+            StalePlace { path: own.clone(), verdict: .KeepUnmanaged },
+            StalePlace { path: "$project/.claude/skills/gone", verdict: .Remove },
+            StalePlace { path: "$project/.continue/skills/gone", verdict: .KeepForeign },
+        ]
+        assert stale_paths(host, [stale], lock)? == [".agents/skills/gone", ".claude/skills/gone"]
+        // A link without a lock entry is sync's too, but a folder is then nobody's.
+        let unlocked = plan_stale_removal(host, StaleSkill { name: "gone", lock_key: .None }, lock)?
+        assert [place.verdict for place in unlocked] == [StaleVerdict.Remove, .KeepForeign, .Remove, .KeepForeign]
+
+        for link in ["$project/.agents/skills/gone", "$project/.claude/skills/gone", "$project/.continue/skills/gone"] { assert is_symlink_at(link) }
+        for dir in [shipped, own, elsewhere] { assert has_file("$dir/SKILL.md") }
+        assert has_locked(project, "gone")?
+    }
+}
+
+test "sync agent selection: decides from the names, the config and the detected agents" {
+    let config = bskills.config.SkillsConfig { agents: .Some(bskills.config.AgentsConfig { exclude: .Some(["cursor"]), default: .Some(["claude-code"]) }) }
+    let open = bskills.config.SkillsConfig { }
+    let universal = bskills.agents.get_universal_agents()
+    let allowed_universal = allowed_agents(config, universal)
+    assert universal.contains("cursor") && !allowed_universal.contains("cursor")
+
+    // Named agents, the configured default and the running agent need no look at the machine.
+    assert sync_agents_without_detection(["codex"], config, .None)? == .Some(.Settled(["codex"]))
+    assert sync_agents_without_detection([], config, .None)? == .Some(.Settled(["claude-code"]))
+    assert sync_agents_without_detection(["*"], config, .None)? == .Some(.All(allowed_agents(config, bskills.agents.get_agent_ids())))
+    assert sync_agents_without_detection([], open, .None)? == .None
+    let refused: Result<Option<SyncAgentChoice>, bskills.core.Diag> = try sync_agents_without_detection(["cursor"], config, .None)
+    assert refused is .Err(d) && d.code == "SKILLS_AGENT_NOT_ALLOWED"
+
+    // The detected agents come with the universal ones; a question is left for several or none.
+    assert sync_agents_from_detected([], config, true) == .UniversalOnly(allowed_universal.clone())
+    assert sync_agents_from_detected(["claude-code"], config, false) == .Settled(union_of(["claude-code"], allowed_universal))
+    assert sync_agents_from_detected(["claude-code", "continue"], config, true) == .Settled(union_of(["claude-code", "continue"], allowed_universal))
+    let .Ask { selectable, preselected } = sync_agents_from_detected(["claude-code", "continue", "codex"], config, false) else { fail std.NotFound {} }
+    assert selectable == ["claude-code", "continue"] && preselected == ["claude-code", "continue"]
+    let .Ask { selectable: offered, preselected: none } = sync_agents_from_detected([], config, false) else { fail std.NotFound {} }
+    assert offered == allowed_agents(config, bskills.agents.get_non_universal_agents()) && none == []
+}

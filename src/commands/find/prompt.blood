@@ -224,7 +224,7 @@ priv fn next_find_event(events: std.sync.Channel<FindEvent>, search_at: Option<u
 /// Lets the user search and choose a skill, or answers `.None` when they cancel. Searches run
 /// beside the prompt, and end with it.
 priv fn pick_skill(mut console: bskills.ui.Console, owner: Option<str>) -> Option<bskills.sources.SearchSkill>
-    needs { CommandServices } {
+    needs { std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Tty, http.Client, std.tasks.Tasks } {
     let base = bskills.sources.search_api_base()
     let prompt = FindPrompt { }
     let screen = bskills.ui.open_screen()

@@ -1,0 +1,80 @@
+/// Carries out one planned update: the audit, the question about it, the install and the lock.
+namespace bskills.commands
+
+/// Installs `update` from its fetched source, writes the new hash and path to its lock entry, and
+/// reports it. `commit` is what the entry gets as its commit; `.None` leaves that field alone.
+pub fn install_update(
+    console: bskills.ui.Console, host: bskills.agents.Host, roots: bskills.sources.CloneRoots, job: ScopeJob, mut planner: PlacementPlanner, mut log: ScopeLog,
+    lock: bskills.lock.LockDocument, update: SkillUpdate, move commit: Option<Option<str>>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bskills.core.Diag, std.sys.IoError } {
+    let .Some(content) = update.content else { return }
+    let skill = update.skill
+    say_text(console, "Updating ${bskills.skills.sanitize_metadata(skill.name)}…")
+    let placement = plan_placement(console, host, job.config, job.running_agent, mut planner, .Some(skill.name.clone()), skill.subagents, skill.copied)?
+    let outcome = target_outcome(install_to_targets(console, host, roots, [content.clone()], placement)?)
+    if outcome.ok {
+        // The whole folder was installed, so the lock gets the hash of all of it.
+        let hash: Option<str> = if update.covers_skill_file { try source_skill_hash(roots, content) } else { update.hash.clone() }
+        if hash is .Some(_) { update_lock_entry(host.cwd, lock, skill.name, job.global, LockChange { skill_path: update.skill_path.clone(), hash, commit })? }
+    }
+    report_install(console, mut log, skill.name, outcome)
+}
+
+/// Installs one skill of a source that was fetched again, under its locked name.
+pub fn install_fetched_skill(
+    console: bskills.ui.Console, host: bskills.agents.Host, roots: bskills.sources.CloneRoots, source: Result<FetchedSource, bskills.core.Diag>, name: str, skill_name: Option<str>,
+    placement: InstallPlacement,
+) -> FetchedInstallOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    say_text(console, "Updating ${bskills.skills.sanitize_metadata(name)}…")
+    let selected: Result<Vec<SourceSkill>, bskills.core.Diag> = match source {
+        .Ok(fetched) => try fetched.select_skills([(skill_name ?? name).clone()]),
+        .Err(error) => .Err(error.clone()),
+    }
+    match move selected {
+        .Err(error) => FetchedInstallOutcome { error: .Some(error) },
+        .Ok(found) => {
+            let skills: Vec<SourceSkill> = [if skill_name is .Some(_) { skill.renamed(name) } else { skill.clone() } for skill in found]
+            install_fetched(console, host, roots, skills, placement)
+        },
+    }
+}
+
+/// The audits of skills in public GitHub repositories. Prints a warning for a repository that may
+/// be private, whose name is not sent.
+pub fn audit_update_skills(
+    console: bskills.ui.Console, mut github: bskills.sources.GitHubApi, policy: bskills.config.RuntimePolicy, telemetry: bskills.utils.Telemetry,
+    sources: Vec<(bskills.core.ParsedSource, Vec<bskills.core.Skill>)>, bypass_audit: bool,
+) -> Vec<bskills.security.FlaggedSkillAudit> needs { std.sys.Env, std.sys.Process, std.sys.Stdio, http.Client, std.tasks.Tasks } {
+    if bypass_audit || sources.len() == 0 || !bskills.security.is_audit_enabled(policy, telemetry) { return [] }
+    let targets: Vec<bskills.security.AuditTarget> = []
+    let repos: Map<str, bskills.sources.GitHubRepoInfo> = Map.new()
+    for (parsed, skills) in sources {
+        if parsed.kind != .Github || skills.len() == 0 { continue }
+        let repo = bskills.sources.owner_repo_of(parsed) ?? continue
+        if !(targets.any({ target => target.repo == repo })) { if github.fetch_repo_info(repo) is .Some(info) { repos.insert(repo.clone(), info) } }
+        targets.push(bskills.security.AuditTarget { repo, skills: skills.clone() })
+    }
+    let found = bskills.security.find_flagged_audits(targets, policy, telemetry, { repo => repos.lookup(repo) })
+    for warning in found.warnings { console.warn(warning) }
+    found.flagged
+}
+
+/// Asks about the flagged audits of the skill `name`, or fails for a critical finding without
+/// `--yes`. Answers whether to install it.
+pub fn approve_flagged(mut console: bskills.ui.Console, job: ScopeJob, name: str, flagged: Vec<bskills.security.FlaggedSkillAudit>) -> bool
+    needs { std.sys.Stdio, std.sys.Tty } fails { bskills.core.Diag } {
+    // Only a person can answer.
+    let can_ask = !job.options.yes && std.sys.Stdio.is_tty(0) && job.running_agent is .None
+    let decision: bskills.security.FlaggedDecision = if can_ask { .Ask } else { .Unattended { explicit_yes: job.options.yes } }
+    let palette = console.palette
+    for audit in flagged {
+        if audit.skill.name != name { continue }
+        let agreed = bskills.security.confirm_flagged_skill(palette, audit, decision, { safe_name =>
+            let answer = console.confirm("Install the update for ${safe_name} anyway?", false) ?? false
+            if !answer { console.print_line("  ${palette.start_dim()}Skipped ${safe_name}${palette.reset()}") }
+            answer
+        })?
+        if !agreed { return false }
+    }
+    true
+}

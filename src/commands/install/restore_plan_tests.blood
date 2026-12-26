@@ -1,0 +1,25 @@
+namespace bskills.commands
+
+priv fn git_entry(source: str, more: str) -> str {
+    "{\"source\":\"${source}\",\"sourceType\":\"git\",\"sourceUrl\":\"https://git.example.com/${source}.git\",${more}\"computedHash\":\"x\"}"
+}
+
+test "plans a restore from the lock alone: one group for each source, and what needs no fetch" {
+    provide { std.sys.MemFs } {
+        write_lock_entries("/project", [
+            ("alpha", git_entry("team/one", "\"skillPath\":\"skills/alpha/SKILL.md\",")), ("beta", git_entry("team/one", "\"skillPath\":\"skills/beta/SKILL.md\",")),
+            ("gamma", git_entry("team/two", "\"installMode\":\"copy\",")), ("packed", "{\"source\":\"pack\",\"sourceType\":\"node_modules\",\"computedHash\":\"x\"}"),
+            ("lost", "{\"source\":\"team/short\",\"sourceType\":\"git\",\"computedHash\":\"x\"}"),
+        ])?
+        let lock = bskills.lock.read_local_lock("/project")?
+        let plan = plan_restore("/project", lock, ["universal", "claude-code"], .None, false)
+
+        assert plan.linked_agents == ["claude-code"]
+        assert plan.package_skills == ["packed"]
+        assert plan.unrestorable == ["lost"]
+        assert plan.current.len() == 0 && plan.modified.len() == 0
+        assert [(group.names(), group.mode) for group in plan.groups] == [(["alpha", "beta"], bskills.agents.InstallMode.Symlink), (["gamma"], bskills.agents.InstallMode.Copy)]
+        // `--copy` or the config overrides the locked mode, which then no longer splits the groups.
+        assert [group.mode for group in plan_restore("/project", lock, [], .Some(.Symlink), true).groups] == [bskills.agents.InstallMode.Symlink, bskills.agents.InstallMode.Symlink]
+    }
+}

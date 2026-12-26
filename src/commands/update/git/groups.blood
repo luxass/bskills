@@ -1,0 +1,63 @@
+/// Groups the locked Git skills by the repository and ref that one fetch answers for.
+namespace bskills.commands
+
+/// The locked skills of one repository and ref.
+pub struct GitGroup {
+    pub key: str,
+    /// The skills to update. Never empty.
+    pub items: Vec<LockedSkill>,
+    /// Every locked skill of the source, also those that were not asked for.
+    pub locked: Vec<LockedSkill>,
+    /// `.None` for an old project entry whose repository is unknown.
+    pub clone_url: Option<str>,
+    pub uses_tree_api: bool,
+    /// The lock may name internal or linked skills, which discovery leaves out.
+    pub has_content_hashes: bool,
+}
+
+/// The skill that stands for the source of the group.
+pub fn GitGroup.first(group: GitGroup) -> view LockedSkill { group.items[0] }
+
+/// Groups `items` by source and ref, so that no skill is compared with another ref. `lock` gives
+/// each group all skills of its source.
+pub fn group_git_skills(job: ScopeJob, items: Vec<LockedSkill>, lock: bskills.lock.LockDocument) -> Vec<GitGroup> {
+    let all = locked_skills_of(lock, job.global)
+    let groups: Vec<GitGroup> = []
+    for item in items {
+        let key = source_key(job, item)
+        if groups.find_index({ group => group.key == key }) is .Some(at) { groups[at].items.push(item.clone()); continue }
+        groups.push(GitGroup {
+            items: [item.clone()], locked: [skill.clone() for skill in all if source_key(job, skill) == key],
+            clone_url: if job.global { .None } else { item.source.local_clone_source() }, uses_tree_api: false, has_content_hashes: false, key,
+        })
+    }
+    // A commit policy needs a clone to check.
+    let has_policy = job.applies() && bskills.security.commit_policy(job.policy.git) is .Some(_)
+    for at in 0..groups.len() {
+        if !(job.global && !job.options.discover && groups[at].first().source.source_type is .Github) { continue }
+        let has_content_item = groups[at].items.any({ item => is_content_hash(item.hash) })
+        groups[at].uses_tree_api = !has_policy && !has_content_item
+        groups[at].has_content_hashes = groups[at].locked.any({ item => is_content_hash(item.hash) })
+    }
+    groups
+}
+
+/// Names the source and ref of `skill`. A new skill needs the exact source, also its kind.
+priv fn source_key(job: ScopeJob, skill: LockedSkill) -> str {
+    if job.options.discover { return skill.tracked_source_key() }
+    "${skill.source_label(job.global)}\n${skill.source.git_ref ?? ""}"
+}
+
+/// GitHub skills that were added without a tree have a SHA-256 of their files.
+priv fn is_content_hash(hash: str) -> bool {
+    if hash.len != 64 { return false }
+    for i in 0..hash.len { if !std.text.is_ascii_hexdigit(hash.byte(i)) { return false } }
+    true
+}
+
+priv fn is_root_skill(path: str) -> bool { std.text.ascii_lower_str(path) == "skill.md" }
+
+/// A root skill that is locked to the tree of its repository, where the API may give the commit.
+priv fn is_root_tree_lock(item: LockedSkill) -> bool {
+    is_root_skill(item.source.skill_path) && bskills.sources.is_commit_sha(item.hash) && item.hash != item.commit
+}

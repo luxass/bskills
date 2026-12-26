@@ -85,7 +85,7 @@ priv fn group_pack_sources(skills: Vec<bskills.sources.WellKnownSkill>) -> Vec<P
 }
 
 /// The fetched skills whose files are still what the pack pinned.
-priv fn Context.unchanged_pack_skills(ctx: Context, fetched: FetchedSource, group: PackSource) -> Vec<SourceSkill> needs { std.sys.Fs, std.sys.Stdio } {
+priv fn unchanged_pack_skills(console: bskills.ui.Console, fetched: FetchedSource, group: PackSource) -> Vec<SourceSkill> needs { std.sys.Fs, std.sys.Stdio } {
     let names: Vec<str> = [pointer.skill.clone() for pointer in group.pointers]
     let candidates: Option<Vec<SourceSkill>> = try fetched.select_skills(names)
     let unchanged: Vec<SourceSkill> = []
@@ -97,7 +97,7 @@ priv fn Context.unchanged_pack_skills(ctx: Context, fetched: FetchedSource, grou
         for pointer in group.pointers { if dashed_name(pointer.skill) == name { pin = .Some(pointer.tree_hash.clone()) } }
         if pin is .Some(_) && hash == pin { unchanged.push(source.clone()) } else {
             let shown = bskills.skills.sanitize_metadata(bskills.skills.skill_display_name(source.skill))
-            ctx.console.log_message(ctx.console.palette.dim("  ${shown} changed in ${group.repo} since this pack pinned it; using the pack's copy"))
+            console.log_message(console.palette.dim("  ${shown} changed in ${group.repo} since this pack pinned it; using the pack's copy"))
         }
     }
     unchanged
@@ -105,24 +105,26 @@ priv fn Context.unchanged_pack_skills(ctx: Context, fetched: FetchedSource, grou
 
 /// Installs the skills of a pack from their own repositories when these still have what the pack
 /// pinned. Returns the places of those that it installed; the caller installs the pack's copy of the rest.
-pub fn Context.install_pack_sources(mut ctx: Context, run: AddRun, skills: Vec<bskills.sources.WellKnownSkill>, placement: InstallPlacement, agents: Vec<str>) -> Vec<u64>
-    needs { CommandServices } fails { bskills.core.Diag } {
+priv fn install_pack_sources(
+    console: bskills.ui.Console, host: bskills.agents.Host, mut github: bskills.sources.GitHubApi, policy: bskills.config.RuntimePolicy, mut checkouts: Checkouts,
+    mut telemetry: bskills.utils.Telemetry, metadata: Option<str>, skills: Vec<bskills.sources.WellKnownSkill>, placement: InstallPlacement, agents: Vec<str>,
+) -> Vec<u64> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.sys.Random, http.Client, std.tasks.Tasks } fails { bskills.core.Diag } {
     let groups = group_pack_sources(skills)
     let requests: Vec<SourceRequest> = []
     for group in groups {
         requests.push(SourceRequest { parsed: bskills.sources.parse_source(group.repo)?, skills: [pointer.skill.clone() for pointer in group.pointers] })
     }
-    let sources = fetch_sources(ctx.console, ctx.github, ctx.policy, mut ctx.checkouts, requests)
+    let sources = fetch_sources(console, github, policy, mut checkouts, requests)
     let done: Vec<u64> = []
     let lines: Vec<str> = []
     let g: u64 = 0
     for answer in move sources {
-        let group = groups[g].clone()
+        let group = groups[g]
         g += 1
         let .Ok(fetched) = move answer else { continue }
-        defer ctx.checkouts.release(move fetched)
-        let unchanged = ctx.unchanged_pack_skills(fetched, group)
-        let outcome = if unchanged.len() > 0 { install_fetched(ctx.console, ctx.host, ctx.checkouts.roots, unchanged, placement) } else { FetchedInstallOutcome { } }
+        defer checkouts.release(move fetched)
+        let unchanged = unchanged_pack_skills(console, fetched, group)
+        let outcome = if unchanged.len() > 0 { install_fetched(console, host, checkouts.roots, unchanged, placement) } else { FetchedInstallOutcome { } }
         if outcome.installed.len() > 0 {
             let installed: Vec<SourceSkill> = [entry.source.clone() for entry in outcome.installed]
             for i in 0..group.places.len() {
@@ -131,15 +133,15 @@ pub fn Context.install_pack_sources(mut ctx: Context, run: AddRun, skills: Vec<b
             }
             for source in installed {
                 let shown = bskills.skills.sanitize_metadata(bskills.skills.skill_display_name(source.skill))
-                lines.push("${ctx.console.palette.green("✓")} ${shown} ${ctx.console.palette.dim("from ${group.repo}")}")
+                lines.push("${console.palette.green("✓")} ${shown} ${console.palette.dim("from ${group.repo}")}")
             }
-            track_source_install(mut ctx.telemetry, mut ctx.github, fetched.origin, installed, InstallReport { agents: agents.clone(), global: placement.global, metadata: run.options.metadata.clone() })
+            track_source_install(mut telemetry, mut github, fetched.origin, installed, InstallReport { agents: agents.clone(), global: placement.global, metadata: metadata.clone() })
             // The skills are installed, so a lock that cannot be written is no failure here.
-            if placement.global { let _ = record_global_lock(ctx.console, mut ctx.github, ctx.checkouts.roots, fetched.origin, installed, false) } else { let _ = record_project_lock(ctx.console, ctx.host.cwd, fetched.origin, outcome.installed, LockNotes { }) }
+            if placement.global { let _ = record_global_lock(console, mut github, checkouts.roots, fetched.origin, installed, false) } else { let _ = record_project_lock(console, host.cwd, fetched.origin, outcome.installed, LockNotes { }) }
         }
     }
     if lines.len() > 0 {
-        ctx.console.note(std.text.join(lines, "\n"), ctx.console.palette.green("Installed from source"))
+        console.note(std.text.join(lines, "\n"), console.palette.green("Installed from source"))
     }
     done
 }

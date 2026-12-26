@@ -4,7 +4,7 @@ namespace bskills.commands
 priv fn init_in(cwd: str, args: Vec<str>) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { bskills.core.Diag, std.sys.IoError, std.Malformed } {
     let ctx = new_context(args, cwd, "1.0.0")?
-    init_skill(ctx, if args.len() > 0 { args[0].clone() } else { "" })?
+    init_skill(ctx.console, ctx.host, args.get_cloned(0))?
     std.sys.Stdio.Capture.stdout_text()?
 }
 

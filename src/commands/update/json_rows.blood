@@ -1,0 +1,106 @@
+/// The rows that `update --json` and `check --json` print: one object for each skill.
+namespace bskills.commands
+
+/// What a row says happened to its skill.
+@derive(Eq, Show, Copy)
+pub enum RowStatus {
+    Reported { status: UpdateStatus },
+    /// The files differ from the lock, and no update was found.
+    Modified,
+    UpToDate,
+}
+
+pub fn RowStatus.id(status: RowStatus) -> str {
+    match status { .Reported { status: reported } => reported.id(), .Modified => "modified", .UpToDate => "up_to_date" }
+}
+
+/// One skill in the output of `--json`.
+@derive(Eq, Show)
+pub struct UpdateRow {
+    pub name: str,
+    pub global: bool,
+    /// `.None` for a source that may hold a secret, and for a skill without a known source.
+    pub source: Option<str> = .None,
+    pub status: RowStatus,
+    /// The locked hash after the run.
+    pub hash: Option<str> = .None,
+    pub latest_hash: Option<str> = .None,
+    pub compare_url: Option<str> = .None,
+    pub is_modified: bool = false,
+    /// Why the skill failed.
+    pub error: Option<str> = .None,
+    /// Why the skill was skipped.
+    pub reason: Option<str> = .None,
+}
+
+/// Whether the row makes `check` end with status 1.
+pub fn UpdateRow.is_issue(row: UpdateRow) -> bool {
+    row.is_modified || !(row.status is .UpToDate | .Reported { status: .Skipped })
+}
+
+pub fn UpdateRow.to_json(row: UpdateRow) -> std.json.Value {
+    let object = bskills.lock.empty_object()
+    bskills.lock.set_member(mut object, "name", bskills.lock.json_text(row.name))
+    bskills.lock.set_member(mut object, "scope", bskills.lock.json_text(if row.global { "global" } else { "project" }))
+    bskills.lock.set_member(mut object, "source", text_or_null(row.source))
+    bskills.lock.set_member(mut object, "status", bskills.lock.json_text(row.status.id()))
+    bskills.lock.set_member(mut object, "hash", text_or_null(row.hash))
+    if row.latest_hash is .Some(latest) { bskills.lock.set_member(mut object, "latestHash", bskills.lock.json_text(latest)) }
+    if row.compare_url is .Some(url) { bskills.lock.set_member(mut object, "compareUrl", bskills.lock.json_text(url)) }
+    if row.is_modified { bskills.lock.set_member(mut object, "modified", .Bool(true)) }
+    if row.error is .Some(error) { bskills.lock.set_member(mut object, "error", bskills.lock.json_text(error)) }
+    if row.reason is .Some(reason) { bskills.lock.set_member(mut object, "reason", bskills.lock.json_text(reason)) }
+    object
+}
+
+priv fn text_or_null(value: Option<str>) -> std.json.Value {
+    let text = value ?? ""
+    if text == "" { .Null } else { bskills.lock.json_text(text) }
+}
+
+/// The row for a run that failed as a whole. An empty `code` is left out.
+pub fn failure_row(error: str, code: str = "") -> std.json.Value {
+    let object = bskills.lock.empty_object()
+    bskills.lock.set_member(mut object, "status", bskills.lock.json_text("failed"))
+    if error != "" { bskills.lock.set_member(mut object, "error", bskills.lock.json_text(error)) }
+    if code != "" { bskills.lock.set_member(mut object, "code", bskills.lock.json_text(code)) }
+    object
+}
+
+/// The rows of one scope: the selected skills, then the others that the run reported, then those
+/// with local changes. `lock` is the lock after the run.
+pub fn update_rows(input: ScopeInput, log: ScopeLog, modified: Vec<str>, lock: bskills.lock.LockDocument) -> Vec<UpdateRow> {
+    let names: Vec<str> = [skill.name.clone() for skill in input.selected]
+    for report in log.reports { if report.status != .Skipped { add_name(mut names, report.name) } }
+    for name in modified { add_name(mut names, name) }
+    let rows: Vec<UpdateRow> = []
+    for name in names {
+        rows.push(update_row(input.job, name, input.selected_skill(name), log.report_of(name), locked_skill_of(lock, name, input.job.global), modified.contains(name)))
+    }
+    rows
+}
+
+/// The row of the skill `name`. `selected` is its lock entry before the run, when the options
+/// asked for it, and `locked` its entry after the run.
+priv fn update_row(job: ScopeJob, name: str, selected: Option<view LockedSkill>, report: Option<view SkillReport>, locked: Option<LockedSkill>, is_modified: bool) -> UpdateRow {
+    let status: RowStatus = if report is .Some(found) { .Reported { status: found.status } } else if is_modified { .Modified } else { .UpToDate }
+    let row = UpdateRow { name: name.clone(), global: job.global, status, is_modified }
+    let named: Option<str> = if selected is .Some(skill) { .Some(skill.source_label(job.global)) } else if report is .Some(found) && found.source is .Some(from) { .Some(from.clone()) }
+        else if locked is .Some(skill) { .Some(skill.source.source.clone()) } else { .None }
+    if named is .Some(text) { row.source = sanitize_json_source(text) }
+    if !(status is .Reported { status: .Failed | .Skipped }) { if locked is .Some(skill) { row.hash = .Some(skill.hash.clone()) } }
+    let detail: Option<str> = if report is .Some(found) { found.detail.clone() } else { .None }
+    if report is .Some(found) {
+        row.latest_hash = found.latest_hash.clone()
+        row.compare_url = found.compare_url.clone()
+    }
+    match status {
+        .Reported { status: .Failed } => row.error = .Some(detail ?? (if job.mode is .Check { "Check failed" } else { "Update failed" })),
+        .Reported { status: .Skipped } => {
+            let was_pruned = job.mode is .Apply && detail == .Some(DELETED_UPSTREAM) && locked is .None
+            row.reason = if was_pruned { .Some("Deleted upstream; removed by --prune") } else if detail == .Some("") { .None } else { detail }
+        },
+        _ => {},
+    }
+    row
+}

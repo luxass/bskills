@@ -20,7 +20,7 @@ priv fn make_prune_fixture(root: str, path: str) -> PruneFixture
 priv fn PruneFixture.reason(fixture: PruneFixture) -> str
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { bskills.core.Diag, std.sys.IoError } {
     let lock = bskills.lock.read_local_lock(fixture.project)?
-    fixture.ctx.prune_skip_reason("alpha", false, lock, .Some(fixture.repo.clone())) ?? "prune"
+    prune_skip_reason(fixture.ctx.console, fixture.ctx.host, fixture.ctx.policy.submodules, "alpha", false, lock, .Some(fixture.repo.clone())) ?? "prune"
 }
 
 priv fn test_chmod(mode: str, path: str) needs { std.sys.Process } fails { std.NotFound, std.sys.IoError } {
@@ -105,11 +105,11 @@ test "keeps a skill whose deletion or original commit cannot be verified" {
         defer { std.r#test.TempDir.close_quiet(move td) }
         let fixture = make_prune_fixture(td.path().clone(), path)?
         let lock = bskills.lock.read_local_lock(fixture.project)?
-        assert fixture.ctx.prune_skip_reason("alpha", true, lock, .Some(fixture.repo.clone())) is .Some(_)
-        assert fixture.ctx.prune_skip_reason("alpha", false, lock, .None) is .Some(_)
-        assert fixture.ctx.prune_skip_reason("gone", false, lock, .Some(fixture.repo.clone())) is .Some(_)
+        assert prune_skip_reason(fixture.ctx.console, fixture.ctx.host, fixture.ctx.policy.submodules, "alpha", true, lock, .Some(fixture.repo.clone())) is .Some(_)
+        assert prune_skip_reason(fixture.ctx.console, fixture.ctx.host, fixture.ctx.policy.submodules, "alpha", false, lock, .None) is .Some(_)
+        assert prune_skip_reason(fixture.ctx.console, fixture.ctx.host, fixture.ctx.policy.submodules, "gone", false, lock, .Some(fixture.repo.clone())) is .Some(_)
         // Not a Git checkout, so git cannot confirm that the path is gone.
-        assert (fixture.ctx.prune_skip_reason("alpha", false, lock, .Some("${fixture.home}/tmp")) ?? "").contains("cannot be verified as deleted")
+        assert (prune_skip_reason(fixture.ctx.console, fixture.ctx.host, fixture.ctx.policy.submodules, "alpha", false, lock, .Some("${fixture.home}/tmp")) ?? "").contains("cannot be verified as deleted")
 
         // The file is missing on disk, but the commit still has it, as in an incomplete checkout.
         assert !is_upstream_path_missing(fixture.repo, "skills/beta/SKILL.md")
@@ -130,7 +130,7 @@ test "keeps a skill whose deletion or original commit cannot be verified" {
         write_file(lock_path, text.replace(entry.commit ?? "", std.text.repeat("a", 40)))?
         assert fixture.reason()?.contains("original installed commit cannot be retrieved")
         // The lock changed after the caller read it.
-        assert (fixture.ctx.prune_skip_reason("alpha", false, lock, .Some(fixture.repo.clone())) ?? "").contains("changed during update")
+        assert (prune_skip_reason(fixture.ctx.console, fixture.ctx.host, fixture.ctx.policy.submodules, "alpha", false, lock, .Some(fixture.repo.clone())) ?? "").contains("changed during update")
         write_file(lock_path, text)?
         assert fixture.reason()? == "prune"
     }

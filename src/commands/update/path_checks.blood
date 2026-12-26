@@ -1,0 +1,48 @@
+/// Questions about the paths that an update or a prune is about to write or delete. Every doubt
+/// counts as "not safe".
+namespace bskills.commands
+
+@derive(Copy)
+priv enum PathState { Missing, Unknown, Present { stat: std.sys.Stat } }
+
+priv fn path_state(path: str) -> PathState needs { std.sys.Fs } {
+    try { .Present { stat: std.sys.Fs.lstat(path)? } } catch {
+        std.sys.IoError { kind, .. } => if kind == .NotFound { .Missing } else { .Unknown },
+    }
+}
+
+priv fn is_inside(root: str, path: str) -> bool { path == root || path.starts_with("${root}/") }
+
+/// Whether the nearest folder above `path` that exists is in `project_root`. A broken link counts
+/// as something that is there, so nothing is created behind it.
+priv fn has_project_parent(path: str, project_root: str) -> bool needs { std.sys.Fs } {
+    let parent = std.path.parent(path) ?? return false
+    loop {
+        if real_path_or_none(parent) is .Some(resolved) { return is_inside(project_root, resolved) }
+        if !(path_state(parent) is .Missing) { return false }
+        let above = std.path.parent(parent) ?? return false
+        if above == parent { return false }
+        parent = above
+    }
+}
+
+/// `path` without links when it exists and, for a project, it and its folder are below the project.
+priv fn resolve_contained_path(path: str, project_root: Option<str>) -> Option<str> needs { std.sys.Fs } {
+    let resolved = real_path_or_none(path) ?? return .None
+    let .Some(root) = project_root else { return .Some(resolved) }
+    let parent = real_path_or_none(std.path.parent(path) ?? "") ?? return .None
+    let is_below = parent != root && is_inside(root, parent) && resolved != root && is_inside(root, resolved)
+    if is_below { .Some(resolved) } else { .None }
+}
+
+priv fn is_entry_of_kind(path: str, kind: std.sys.FileKind) -> bool needs { std.sys.Fs } {
+    if path_state(path) is .Present { stat } { stat.kind == kind } else { false }
+}
+
+/// The real path of a copied skill folder: neither the folder nor its `SKILL.md` is a link.
+priv fn resolve_existing_copy(path: str, project_root: Option<str>) -> Option<str> needs { std.sys.Fs } {
+    if !is_entry_of_kind(path, .Dir) { return .None }
+    let resolved = resolve_contained_path(path, project_root) ?? return .None
+    let skill_md = bskills.skills.find_skill_md_file(resolved) ?? return .None
+    if is_entry_of_kind(skill_md, .File) { .Some(resolved) } else { .None }
+}

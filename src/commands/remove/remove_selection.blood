@@ -14,7 +14,7 @@ pub fn resolve_skills_to_remove(requested: Vec<str>, folders: Vec<str>, lock: bs
         }
         // An exact source comes before a similar folder name: `acme/tools` is not `acme-tools`.
         if !folders.contains(name) && name != "" {
-            let of_source: Vec<str> = [key.clone() for key in keys if lock_text(lock, key, "source") == name]
+            let of_source: Vec<str> = [key.clone() for key in keys if lock_entry_text(lock, key, "source") == .Some(name.clone())]
             if of_source.len() > 0 {
                 for key in of_source { add_name(mut matched, key) }
                 continue
@@ -29,9 +29,10 @@ pub fn resolve_skills_to_remove(requested: Vec<str>, folders: Vec<str>, lock: bs
     matched
 }
 
-/// The text `field` of the lock entry `name`, or "".
-priv fn lock_text(lock: bskills.lock.LockDocument, name: str, field: str) -> str {
-    if lock.raw_entry(name) is .Some(entry) { bskills.lock.text_member(entry, field) ?? "" } else { "" }
+/// The text `field` of the lock entry `name`, when it has one that is not empty.
+priv fn lock_entry_text(lock: bskills.lock.LockDocument, name: str, field: str) -> Option<str> {
+    let text = bskills.lock.text_member(lock.raw_entry(name) ?? .Null, field) ?? ""
+    if text == "" { .None } else { .Some(text) }
 }
 
 /// The skill folders that no lock key names. `remove --all` leaves them alone.
@@ -91,8 +92,8 @@ pub fn check_other_scope_names(selected: Vec<str>, global: bool, host: bskills.a
     if !global && !shares_global_dirs(host) { return }
     let project_names = bskills.lock.read_local_lock(if global { host.home } else { host.cwd })?.skill_names()
     let global_names = bskills.lock.read_global_lock()?.skill_names()
-    let own = if global { global_names.clone() } else { project_names.clone() }
-    bskills.agents.check_install_names([name.clone() for name in selected if own.contains(name)], if global { project_names } else { global_names })?
+    let (own, other) = if global { (global_names, project_names) } else { (project_names, global_names) }
+    bskills.agents.check_install_names([name.clone() for name in selected if own.contains(name)], other)?
 }
 
 /// The `selected` skills that only the global lock knows although the project shares its folders.

@@ -184,7 +184,7 @@ test "links to the skill only when its repository is public" {
         let routes = http.ClientStubConfig.empty().with_route(text_route("https://api.github.com/repos/owner/repo", 200, reply))
         provide { std.sys.MemFs, std.sys.Env.Fixed(use_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(routes), std.sys.Random.Fixed, std.tasks.PoolTasks } {
             let ctx = new_context([], "/", "1.0.0")?
-            print_find_footer(mut ctx, skill)?
+            print_find_footer(ctx.console, mut ctx.github, skill)?
             assert std.sys.Stdio.Capture.stdout_text()?.contains(link)
         }
     }

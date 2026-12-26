@@ -1,0 +1,96 @@
+/// The plans of a removal, read from real folders. The whole runs are in `remove_tests.blood`.
+namespace bskills.commands
+
+/// The scope of a project removal from `agents` in `project`.
+priv fn project_scope(project: str, agents: Vec<str>, lockfile: bool = true) -> RemovalScope needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    removal_scope(migrate_host(project)?, RemoveSkillsOptions { global: false, target_agents: agents.clone(), lockfile })?
+}
+
+test "plans the entry of each target agent and changes nothing" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-remove-plan-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        let shared = put_removable("$project/.agents/skills", "alpha")?
+        put_link("../../.agents/skills/alpha", "$project/.claude/skills/alpha")?
+        let copy = put_removable("$project/.continue/skills", "alpha")?
+        // AstrBot reads the plain folder `data/skills`, where this one is not what the lock names.
+        let own = put_removable("$project/data/skills", "alpha", "The user's own")?
+        lock_removable(project, ["alpha"])?
+
+        let plan = plan_agent_entries("alpha", migrate_host(project)?, project_scope(project, ["codex", "claude-code", "continue", "astrbot", "cline"])?)?
+        assert plan.canonical == shared
+        assert plan.targets_read_canonical
+        assert plan.entries == [
+            AgentEntry { agent: "AstrBot", path: own.clone(), verdict: .KeepUnmanaged },
+            AgentEntry { agent: "Claude Code", path: "$project/.claude/skills/alpha", verdict: .Remove },
+            AgentEntry { agent: "Continue", path: copy.clone(), verdict: .Remove },
+        ]
+        assert is_symlink_at("$project/.claude/skills/alpha")
+        for dir in [shared, copy, own] { assert has_file("$dir/SKILL.md") }
+        assert locked_names(project)? == ["alpha"]
+    }
+}
+
+test "plans an entry in an agent folder that is a link to the shared folder as the shared copy" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-remove-plan-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        let folder = put_removable("$project/.agents/skills", "alpha")?
+        put_link("$project/.agents/skills", "$project/.claude/skills")?
+        // A shared copy that is itself a link, seen through the linked folder, is a symlink entry.
+        let linked = put_removable("$root/dotfiles", "beta")?
+        put_link(linked, "$project/.agents/skills/beta")?
+        lock_removable(project, ["alpha", "beta"])?
+
+        let host = migrate_host(project)?
+        let scope = project_scope(project, ["claude-code"])?
+        for name in ["alpha", "beta"] {
+            let plan = plan_agent_entries(name, host, scope)?
+            assert !plan.targets_read_canonical
+            assert plan.entries == [AgentEntry { agent: "Claude Code", path: "$project/.claude/skills/$name", verdict: .IsSharedCopy }]
+        }
+        assert has_file("$folder/SKILL.md") && is_symlink_at("$project/.agents/skills/beta")
+    }
+}
+
+test "plans to keep the shared copy for another agent that links to it, and else to remove it" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-remove-plan-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let project = "$root/project"
+        let shared = put_removable("$project/.agents/skills", "alpha")?
+        let link = "$project/.claude/skills/alpha"
+        put_link("../../.agents/skills/alpha", link)?
+        lock_removable(project, ["alpha"])?
+        let host = migrate_host(project)?
+
+        // Codex reads the shared folder, and Claude Code still links to it.
+        let for_codex = project_scope(project, ["codex"])?
+        let entries = plan_agent_entries("alpha", host, for_codex)?
+        assert entries.entries == []
+        assert plan_shared_copy("alpha", host, for_codex, entries)? == .KeptBy(["Claude Code"])
+
+        // Claude Code's link is planned to go. Once it is gone, nothing keeps the shared copy.
+        let for_both = project_scope(project, ["codex", "claude-code"], false)?
+        let both = plan_agent_entries("alpha", host, for_both)?
+        assert both.entries == [AgentEntry { agent: "Claude Code", path: link.clone(), verdict: .Remove }]
+        std.sys.Fs.remove(link)?
+        assert plan_shared_copy("alpha", host, for_both, both)? == .Remove { unlinks_legacy_links: true, drops_lock_entry: false }
+
+        // The agents that only read the shared folder do not keep it when they are not detected.
+        let for_claude = project_scope(project, ["claude-code"])?
+        assert plan_shared_copy("alpha", host, for_claude, plan_agent_entries("alpha", host, for_claude)?)? == .Remove { unlinks_legacy_links: false, drops_lock_entry: true }
+        assert has_file("$shared/SKILL.md") && locked_names(project)? == ["alpha"]
+    }
+}

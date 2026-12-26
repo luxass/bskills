@@ -41,89 +41,86 @@ priv fn parse_find_options(args: Vec<str>) -> FindOptions {
     options
 }
 
-/// How a search ended.
-@derive(Eq, Show)
-priv enum FindOutcome {
-    Done { status: u8 },
-    /// The user chose this skill in the prompt.
-    Picked { skill: bskills.sources.SearchSkill },
-}
-
 pub fn run_find(mut ctx: Context, args: Vec<str>) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
-    match find_skills(mut ctx, args)? {
-        .Done { status } => status,
-        .Picked { skill } => {
-            let status = run_add(mut ctx, picked_add_args(skill, args))?
-            print_find_footer(mut ctx, skill)?
-            status
-        },
-    }
-}
-
-/// Prints the skills for the query in `args`, or lets the user search when there is none.
-priv fn find_skills(mut ctx: Context, args: Vec<str>) -> FindOutcome needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
     let options = parse_find_options(args)
     if options.errors.len() > 0 {
         for error in options.errors { print_error(ctx.console.palette, error) }
         std.sys.Stdio.eprintln("Usage: ${find_command().usage()}")
-        return .Done { status: 1 }
+        return 1
     }
     ctx.load_config(args)?
     if options.query != "" {
-        ctx.print_matches(options)?
-        return .Done { status: 0 }
+        print_matches(ctx.console, mut ctx.telemetry, options)?
+        return 0
     }
-    let palette = ctx.console.palette
+    if !std.sys.Stdio.is_tty(0) || ctx.running_agent is .Some(_) {
+        print_agent_tip(ctx.console)?
+        return 0
+    }
+    let .Some(skill) = search_and_pick(mut ctx.console, mut ctx.telemetry, options.owner)? else { return 0 }
+    let status = run_add(mut ctx, picked_add_args(skill, args))?
+    print_find_footer(ctx.console, mut ctx.github, skill)?
+    status
+}
+
+/// What to do instead of the search prompt, which nobody can answer.
+priv fn print_agent_tip(console: bskills.ui.Console) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let reset = console.palette.reset()
+    let dim = console.palette.start_dim()
+    console.print_result(std.text.join([
+        "${dim}Tip: if running in a coding agent, follow these steps:${reset}",
+        "${dim}  1) bskills find [query] [--owner <owner>]${reset}",
+        "${dim}  2) bskills add <owner/repo@skill>${reset}",
+        "",
+        "${dim}Usage: ${find_command().usage()}${reset}",
+    ], "\n"))?
+}
+
+/// Lets the user search, and says what comes of it. Gives the skill to install, if one was chosen.
+priv fn search_and_pick(mut console: bskills.ui.Console, mut telemetry: bskills.utils.Telemetry, owner: Option<str>) -> Option<bskills.sources.SearchSkill>
+    needs { std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Tty, http.Client, std.tasks.Tasks } fails { std.sys.IoError } {
+    let picked = pick_skill(mut console, owner)
+    telemetry.track(.Find { query: "", result_count: if picked is .Some(_) { 1 } else { 0 }, interactive: true })
+    let palette = console.palette
     let reset = palette.reset()
     let dim = palette.start_dim()
-    if !std.sys.Stdio.is_tty(0) || ctx.running_agent is .Some(_) {
-        ctx.console.print_result(std.text.join([
-            "${dim}Tip: if running in a coding agent, follow these steps:${reset}",
-            "${dim}  1) bskills find [query] [--owner <owner>]${reset}",
-            "${dim}  2) bskills add <owner/repo@skill>${reset}",
-            "",
-            "${dim}Usage: ${find_command().usage()}${reset}",
-        ], "\n"))?
-        return .Done { status: 0 }
-    }
-    let picked = pick_skill(mut ctx.console, options.owner)
-    ctx.telemetry.track(.Find { query: "", result_count: if picked is .Some(_) { 1 } else { 0 }, interactive: true })
     let .Some(skill) = picked else {
-        ctx.console.print_result("${dim}Search cancelled${reset}\n")?
-        return .Done { status: 0 }
+        console.print_result("${dim}Search cancelled${reset}\n")?
+        return .None
     }
-    ctx.console.print_result("\n${palette.start_text()}Installing ${palette.start_bold()}${skill.name}${reset} from ${dim}${skill_package(skill)}${reset}…\n")?
-    .Picked { skill }
+    console.print_result("\n${palette.start_text()}Installing ${palette.start_bold()}${skill.name}${reset} from ${dim}${skill_package(skill)}${reset}…\n")?
+    .Some(skill)
 }
 
 /// Prints how to install each skill that matches the query.
-priv fn Context.print_matches(mut ctx: Context, options: FindOptions) needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
-    let query = options.query.clone()
-    let spinner = ctx.console.spinner()
+priv fn print_matches(console: bskills.ui.Console, mut telemetry: bskills.utils.Telemetry, options: FindOptions)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, http.Client, std.tasks.Tasks } fails { bskills.core.Diag, std.sys.IoError } {
+    let query = options.query
+    let spinner = console.spinner()
     spinner.start("Searching…")
     defer { spinner.clear() }
     let found = spinner.while_busy() { bskills.sources.search_ranked_skills(query, options.owner)? }
     spinner.clear()
-    ctx.telemetry.track(.Find { query: query.clone(), result_count: found.skills.len(), interactive: false })
-    let palette = ctx.console.palette
+    telemetry.track(.Find { query: query.clone(), result_count: found.skills.len(), interactive: false })
+    let palette = console.palette
     let reset = palette.reset()
     let dim = palette.start_dim()
     if found.skills.len() == 0 {
         let from_owner = if options.owner is .Some(owner) { " from owner \"${owner}\"" } else { "" }
-        ctx.console.print_result("${dim}No skills found for \"${query}\"${from_owner}${reset}")?
+        console.print_result("${dim}No skills found for \"${query}\"${from_owner}${reset}")?
         return
     }
     let base = bskills.sources.search_api_base()
-    ctx.console.print_result("${dim}Install with${reset} bskills add <source>\n")?
+    console.print_result("${dim}Install with${reset} bskills add <source>\n")?
     for i in 0..found.skills.len() {
         if i == found.exact_count {
             let heading = if i == 0 { "No skills matched every term in \"${query}\". Partial matches:" } else { "Partial matches (some terms of \"${query}\"):" }
-            ctx.console.print_result("${dim}${heading}${reset}\n")?
+            console.print_result("${dim}${heading}${reset}\n")?
         }
         let skill = found.skills[i]
         let installs = format_installs(skill.installs)
         let badge = if installs == "" { "" } else { " ${palette.start_cyan()}${installs}${reset}" }
-        ctx.console.print_result("${palette.start_text()}${install_source(skill)}${reset}${badge}\n${dim}└ ${base}/${skill.slug}${reset}\n")?
+        console.print_result("${palette.start_text()}${install_source(skill)}${reset}${badge}\n${dim}└ ${base}/${skill.slug}${reset}\n")?
     }
 }
 
@@ -152,13 +149,13 @@ priv fn picked_add_args(skill: bskills.sources.SearchSkill, args: Vec<str>) -> V
 }
 
 /// Links to the page of the installed skill, but only when its repository is known to be public.
-priv fn print_find_footer(mut ctx: Context, skill: bskills.sources.SearchSkill) needs { CommandServices } fails { std.sys.IoError } {
+priv fn print_find_footer(console: bskills.ui.Console, mut github: bskills.sources.GitHubApi, skill: bskills.sources.SearchSkill)
+    needs { std.sys.Env, std.sys.Process, std.sys.Stdio, http.Client } fails { std.sys.IoError } {
     let base = bskills.sources.search_api_base()
-    let is_public = false
-    if package_repository(skill_package(skill)) is .Some(repo) && ctx.github.fetch_repo_info(repo) is .Some(info) { is_public = info.private == .Some(false) }
-    let palette = ctx.console.palette
+    let is_public = package_repository(skill_package(skill)) is .Some(repo) && github.fetch_repo_info(repo) is .Some(info) && info.private == .Some(false)
+    let palette = console.palette
     let (label, link) = if is_public { ("View the skill at", "${base}/${skill.slug}") } else { ("Discover more skills at", base) }
-    ctx.console.print_result("\n${palette.start_dim()}${label}${palette.reset()} ${palette.start_text()}${link}${palette.reset()}\n")?
+    console.print_result("\n${palette.start_dim()}${label}${palette.reset()} ${palette.start_text()}${link}${palette.reset()}\n")?
 }
 
 /// `owner/repo` from `owner/repo` or `owner/repo@skill`.

@@ -13,6 +13,11 @@ pub struct PreparedNotionSource {
     pub skill_count: u64 = 0,
 }
 
+/// What the first line of an installation calls the source.
+pub fn PreparedNotionSource.label(prepared: PreparedNotionSource) -> str {
+    if prepared.pack_count is .Some(count) { "${count} selected Notion ${bskills.ui.noun_for(count, "pack")}" } else { "Notion page" }
+}
+
 /// Which packs to take without a question.
 pub struct NotionPackRequest {
     pub yes: bool = false,
@@ -30,21 +35,23 @@ priv fn workspace_suffix(palette: bskills.ui.Palette, workspace: Option<str>) ->
     if workspace is .Some(name) { " in workspace ${palette.cyan(name)}" } else { "" }
 }
 
-priv fn fetch_notion_skill(page_id: str) -> (bskills.sources.DownloadedSource, Option<str>) needs { CommandServices } fails { bskills.core.Diag } {
+priv fn fetch_notion_skill(page_id: str) -> (bskills.sources.DownloadedSource, Option<str>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Random, http.Client } fails { bskills.core.Diag } {
     let directory = fetch_notion_skill_directory(page_id)?
     let workspace = fetch_notion_workspace_name()
     (download_notion_directory(directory)?, workspace)
 }
 
 /// Downloads the skill of the Notion page `page_id`.
-pub fn Context.prepare_notion_skill(ctx: Context, page_id: str) -> PreparedNotionSource needs { CommandServices } fails { bskills.core.Diag } {
-    let spinner = ctx.console.spinner()
+pub fn prepare_notion_skill(console: bskills.ui.Console, page_id: str) -> PreparedNotionSource
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Random, http.Client, std.tasks.Tasks } fails { bskills.core.Diag } {
+    let spinner = console.spinner()
     spinner.start("Fetching Notion skill with ntn…")
-    let (downloaded, workspace) = try { spinner.while_busy() { fetch_notion_skill(page_id)? } } catch { bskills.core.Diag { code, why, fix } => {
+    let (downloaded, workspace) = try { spinner.while_busy() { fetch_notion_skill(page_id)? } } catch { d => {
         spinner.fail_with("Failed to prepare Notion skill")
-        fail bskills.core.Diag { code, why, fix }
+        fail d
     } }
-    spinner.stop("Downloaded skill from Notion${workspace_suffix(ctx.console.palette, workspace)}")
+    spinner.stop("Downloaded skill from Notion${workspace_suffix(console.palette, workspace)}")
     PreparedNotionSource {
         downloads: [DownloadRoot { url: notion_page_url(page_id), root_dir: downloaded.root_dir.clone() }],
         root_dir: downloaded.root_dir, temp_dir: downloaded.temp_dir,
@@ -65,8 +72,8 @@ priv fn dashed_name(name: str) -> str {
 }
 
 /// The packs to install, or `.None` when the user cancels.
-priv fn Context.choose_notion_packs(mut ctx: Context, packs: Vec<NotionPack>, sorted: Vec<NotionPack>, request: NotionPackRequest) -> Option<Vec<NotionPack>>
-    needs { CommandServices } fails { bskills.core.Diag } {
+priv fn choose_notion_packs(mut console: bskills.ui.Console, packs: Vec<NotionPack>, sorted: Vec<NotionPack>, request: NotionPackRequest) -> Option<Vec<NotionPack>>
+    needs { std.sys.Stdio, std.sys.Tty } fails { bskills.core.Diag } {
     if request.names.len() > 0 {
         if request.names.contains("*") { return .Some(packs.clone()) }
         let wanted: Vec<str> = [dashed_name(name) for name in request.names]
@@ -78,8 +85,8 @@ priv fn Context.choose_notion_packs(mut ctx: Context, packs: Vec<NotionPack>, so
     let items: Vec<bskills.ui.SearchItem> = [bskills.ui.SearchItem {
         value: "${i}", label: sorted[i].name.clone(), detail: if sorted[i].description == "" { "Notion plugin pack" } else { sorted[i].description.clone() },
     } for i in 0..sorted.len()]
-    let answer = ctx.console.search_multiselect(bskills.ui.SearchOptions {
-        message: "Select Notion packs to install ${ctx.console.palette.dim("(space to toggle)")}",
+    let answer = console.search_multiselect(bskills.ui.SearchOptions {
+        message: "Select Notion packs to install ${console.palette.dim("(space to toggle)")}",
         items, max_visible: 20, required: true, searchable: false, show_detail: true, show_selected_summary: false,
     })
     let .Some(places) = answer else { return .None }
@@ -118,13 +125,14 @@ priv fn stage_pack(pack: NotionPack, downloaded: bskills.sources.DownloadedSourc
 priv fn remove_notion_dir(dir: str) needs { std.sys.Fs } { std.sys.Fs.remove_tree(dir) ?? () }
 
 priv fn download_and_stage_pack(pack: NotionPack, packs_dir: str, folder: str) -> StagedPack
-    needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Random, http.Client } fails { bskills.core.Diag, std.sys.IoError } {
     let downloaded = download_notion_directory(fetch_notion_pack_directory(pack)?)?
     defer remove_notion_dir(downloaded.temp_dir)
     stage_pack(pack, downloaded, packs_dir, folder)?
 }
 
-priv fn stage_notion_packs(packs: Vec<NotionPack>, staging: str) -> PreparedNotionSource needs { CommandServices } fails { bskills.core.Diag } {
+priv fn stage_notion_packs(packs: Vec<NotionPack>, staging: str) -> PreparedNotionSource
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Random, http.Client } fails { bskills.core.Diag } {
     let packs_dir = std.path.join(staging, "packs")
     std.sys.Fs.make_dir_all(packs_dir) catch { std.sys.IoError { kind, path } => fail io_diag(kind, path) }
     let plugins: buf<std.json.Value> = std.buf.new()
@@ -160,13 +168,14 @@ priv fn pack_prepare_failed(pack: str, detail: str) -> bskills.core.Diag {
 
 /// Asks for packs and downloads them into one folder, with a manifest that keeps their skills in
 /// groups. `.None` when there is nothing to install, after `--list` or a cancelled question.
-pub fn Context.prepare_notion_packs(mut ctx: Context, request: NotionPackRequest) -> Option<PreparedNotionSource> needs { CommandServices } fails { bskills.core.Diag } {
-    let palette = ctx.console.palette
-    let spinner = ctx.console.spinner()
+pub fn prepare_notion_packs(mut console: bskills.ui.Console, request: NotionPackRequest) -> Option<PreparedNotionSource>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.sys.Random, http.Client, std.tasks.Tasks } fails { bskills.core.Diag } {
+    let palette = console.palette
+    let spinner = console.spinner()
     spinner.start("Fetching Notion packs with ntn…")
-    let packs = try { spinner.while_busy() { fetch_notion_packs()? } } catch { bskills.core.Diag { code, why, fix } => {
+    let packs = try { spinner.while_busy() { fetch_notion_packs()? } } catch { d => {
         spinner.fail_with("Failed to load Notion packs")
-        fail bskills.core.Diag { code, why, fix }
+        fail d
     } }
     spinner.stop("Found ${palette.green("${packs.len()}")} Notion ${bskills.ui.noun_for(packs.len(), "pack")}${workspace_suffix(palette, fetch_notion_workspace_name())}")
     if packs.len() == 0 { fail bskills.core.diag("SKILLS_NOTION_NO_PACKS", "Notion returned no packs for the authenticated workspace") }
@@ -174,29 +183,29 @@ pub fn Context.prepare_notion_packs(mut ctx: Context, request: NotionPackRequest
     let sorted = packs.clone()
     sorted.sort_by_key({ pack => "${std.text.lower(pack.name)}\n${pack.name}" })
     if request.list {
-        ctx.console.print_line()
-        ctx.console.print_line("  ${palette.bold("Available Notion packs")}")
+        console.print_line()
+        console.print_line("  ${palette.bold("Available Notion packs")}")
         for pack in sorted {
-            ctx.console.log_message(palette.cyan(pack.name))
-            if pack.description != "" { ctx.console.log_message("  ${palette.dim(pack.description)}") }
+            console.log_message(palette.cyan(pack.name))
+            if pack.description != "" { console.log_message("  ${palette.dim(pack.description)}") }
         }
-        ctx.console.outro(palette.dim("Select a pack by running the command without --list."))
+        console.outro(palette.dim("Select a pack by running the command without --list."))
         return .None
     }
 
-    let .Some(chosen) = ctx.choose_notion_packs(packs, sorted, request)? else {
-        ctx.console.cancel("Selection cancelled")
+    let .Some(chosen) = choose_notion_packs(mut console, packs, sorted, request)? else {
+        console.cancel("Selection cancelled")
         return .None
     }
     let names: Vec<str> = [palette.cyan(pack.name) for pack in chosen]
-    ctx.console.note(std.text.join(names, "\n"), "Selected ${chosen.len()} Notion ${bskills.ui.noun_for(chosen.len(), "pack")}")
+    console.note(std.text.join(names, "\n"), "Selected ${chosen.len()} Notion ${bskills.ui.noun_for(chosen.len(), "pack")}")
 
     let staging = bskills.sources.make_temp_dir("skills-notion-")?
     spinner.start("Preparing selected Notion packs…")
-    let prepared = try { spinner.while_busy() { stage_notion_packs(chosen, staging)? } } catch { bskills.core.Diag { code, why, fix } => {
+    let prepared = try { spinner.while_busy() { stage_notion_packs(chosen, staging)? } } catch { d => {
         spinner.fail_with("Failed to prepare Notion packs")
         remove_notion_dir(staging)
-        fail bskills.core.Diag { code, why, fix }
+        fail d
     } }
     spinner.stop("Prepared ${palette.green("${chosen.len()}")} Notion ${bskills.ui.noun_for(chosen.len(), "pack")} with ${palette.green("${prepared.skill_count}")} ${bskills.ui.noun_for(prepared.skill_count, "skill")}")
     .Some(prepared)

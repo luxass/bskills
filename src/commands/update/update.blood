@@ -1,236 +1,178 @@
-/// Updates installed skills: `bskills update`, and `bskills check` when `check_only` is set. Mirrors
-/// `runUpdate` of upstream's `src/commands/update/update.ts`.
+/// Updates installed skills: `bskills update`, and `bskills check`, which only says what an update
+/// would do. Mirrors `runUpdate` of upstream's `src/commands/update/update.ts`.
+///
+/// Both commands compare each locked skill with its source, which gives a plan (`plan.blood`).
+/// `check` prints the plan and `update` carries it out; `scope.blood` leads through one scope.
 namespace bskills.commands
 
 pub fn run_update(mut ctx: Context, args: Vec<str>, check_only: bool) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
     let audit: Option<bool> = if args.contains("--audit") { .Some(true) } else if args.contains("--bypass-audit") { .Some(false) } else { .None }
     ctx.load_config(args, audit)?
-    let options = parse_update_options(args)?
+    let asked = parse_update_options(args)?
+    let mode: UpdateMode = if check_only { .Check } else { .Apply }
     ctx.console.marks_warnings = true
-    if options.json { ctx.update_as_json(options, check_only)? } else { ctx.update_with_text(options, check_only)? }
+    ctx.console.json = asked.json
+    let job = UpdateJob { options: asked.for_mode(mode), mode, config: ctx.config.clone(), policy: ctx.policy.clone(), running_agent: ctx.running_agent.clone() }
+    if ctx.console.json { update_as_json(mut ctx.console, ctx.host, mut ctx.github, mut ctx.checkouts, mut ctx.telemetry, job)? }
+    else { update_with_text(mut ctx.console, ctx.host, mut ctx.github, mut ctx.checkouts, mut ctx.telemetry, job)? }
 }
 
-/// `check` never asks, installs or removes anything.
-priv fn UpdateOptions.for_mode(options: UpdateOptions, check_only: bool) -> UpdateOptions {
-    if check_only { UpdateOptions { yes: true, prune: false, discover: false, ..options.clone() } } else { options.clone() }
+priv fn update_with_text(
+    mut console: bskills.ui.Console, host: bskills.agents.Host, mut github: bskills.sources.GitHubApi, mut checkouts: Checkouts, mut telemetry: bskills.utils.Telemetry, job: UpdateJob,
+) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    let options = job.options
+    let palette = console.palette
+    let .Some(scope) = choose_update_scope(mut console, host.cwd, options, job.config.scope) else { return 0 }
+    say_text(console, if options.skills.len() > 0 && job.mode is .Apply { "Updating ${std.text.join(options.skills, ", ")}…" } else { "Checking for skill updates…" })
+    console.print_line()
+
+    let totals = ScopeLog { }
+    let modified: u64 = 0
+    let shows_headers = scope.global && scope.project && options.skills.len() == 0
+    for global in scope.scopes() {
+        if shows_headers { console.print_line(palette.bold(if global { "Global Skills" } else { "Project Skills" })) }
+        let done = run_scope(mut console, host, mut github, mut checkouts, mut telemetry, job, global, shows_headers && global)?
+        totals.considered += done.log.considered
+        totals.updated_count += done.log.updated_count
+        totals.failed_count += done.log.failed_count
+        totals.outdated_count += done.log.outdated_count
+        if done.log.has_removal_error { totals.has_removal_error = true }
+        modified += done.modified.len()
+    }
+
+    if options.source is .Some(_) {
+        if totals.considered == 0 && modified == 0 { say_dim(console, "No installed skills found for the requested source.") }
+    } else if options.skills.len() > 0 && totals.considered == 0 {
+        say_dim(console, "No installed skills found matching: ${std.text.join(options.skills, ", ")}")
+        if options.skills.find_index({ name => name.contains("/") }) is .Some(at) {
+            console.print_line("${palette.start_dim()}To filter by source, run${palette.reset()} ${palette.start_text()}bskills ${job.mode.verb()} --source ${options.skills[at]}${palette.reset()}")
+        }
+    }
+
+    console.print_line()
+    if totals.updated_count > 0 { say_text(console, "✓ Updated ${totals.updated_count} skill(s)") }
+    if totals.failed_count > 0 { say_dim(console, "Failed to ${job.mode.verb()} ${totals.failed_count} skill(s)") }
+    if totals.outdated_count > 0 {
+        let filters = if options.source is .Some(_) { " with the same filters" } else { "" }
+        say_text(console, "${totals.outdated_count} skill(s) can be updated; run ${palette.bold("bskills update")}${palette.start_text()}${filters} to install")
+    }
+    if modified > 0 {
+        let hint = if options.source is .Some(_) { "" } else { "; run ${palette.bold("bskills install --force")}${palette.start_text()} to restore them" }
+        say_text(console, "${modified} skill(s) differ from skills-lock.json${hint}")
+    }
+    track_update(mut telemetry, scope, totals.updated_count, totals.failed_count)
+    if totals.failed_count > 0 || totals.outdated_count > 0 || modified > 0 || totals.has_removal_error { 1 } else { 0 }
 }
 
-/// Whether to update global and project skills, in this order.
-@derive(Eq, Show, Copy)
-pub struct UpdateScope {
-    pub global: bool,
-    pub project: bool,
+/// One scope after its run.
+priv struct ScopeRun {
+    input: ScopeInput,
+    log: ScopeLog,
+    /// The project skills that `check` found changed on disk.
+    modified: Vec<str>,
 }
 
-priv fn UpdateScope.id(scope: UpdateScope) -> str {
-    if scope.global && scope.project { "both" } else if scope.global { "global" } else { "project" }
+/// Reads one scope, updates or checks it, and for `check` names the project skills whose files
+/// differ from the lock. With `ends_with_blank`, a blank line closes the output of the update.
+priv fn run_scope(
+    mut console: bskills.ui.Console, host: bskills.agents.Host, mut github: bskills.sources.GitHubApi, mut checkouts: Checkouts, mut telemetry: bskills.utils.Telemetry,
+    job: UpdateJob, global: bool, ends_with_blank: bool = false,
+) -> ScopeRun needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    let input = read_scope(host.cwd, job, global)?
+    let log = update_scope(mut console, host, mut github, mut checkouts, mut telemetry, input)?
+    if ends_with_blank { console.print_line() }
+    let modified: Vec<str> = if job.mode is .Check && !global { find_modified_skills(host, input.lock, input.job.options)? } else { [] }
+    for name in modified { say_text(console, "✎ ${bskills.skills.sanitize_metadata(name)} has local changes") }
+    ScopeRun { input, log, modified }
+}
+
+/// The scopes to run, the global one first: `true` is the global scope.
+priv fn UpdateScope.scopes(scope: UpdateScope) -> Vec<bool> {
+    let scopes: Vec<bool> = []
+    if scope.global { scopes.push(true) }
+    if scope.project { scopes.push(false) }
+    scopes
+}
+
+/// The scope from the flags, else the config, else a question. `.None` when the person cancels.
+priv fn choose_update_scope(mut console: bskills.ui.Console, cwd: str, options: UpdateOptions, configured: Option<bskills.config.Scope>) -> Option<UpdateScope>
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty } {
+    if options.named_scope(configured) is .Some(scope) { return .Some(scope) }
+    if options.yes || !std.sys.Stdio.is_tty(0) {
+        let project = has_project_skills(cwd)
+        return .Some(UpdateScope { global: !project, project })
+    }
+    let answer = console.select("Update scope", [
+        bskills.ui.Choice { value: "project", label: "Project", hint: "Update skills in current directory" },
+        bskills.ui.Choice { value: "global", label: "Global", hint: "Update skills in home directory" },
+        bskills.ui.Choice { value: "both", label: "Both", hint: "Update all skills" },
+    ])
+    let .Some(chosen) = answer else { console.cancel("Cancelled"); return .None }
+    .Some(UpdateScope { global: chosen != "project", project: chosen != "global" })
 }
 
 pub fn has_project_skills(cwd: str) -> bool needs { std.sys.Fs } {
     if std.sys.Fs.exists(bskills.lock.local_lock_path(cwd)) ?? false { return true }
     let dir = std.path.join(std.path.join(cwd, bskills.core.AGENTS_DIR), bskills.core.SKILLS_SUBDIR)
     let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return false }
-    for entry in entries {
-        if entry.kind == .Dir && (std.sys.Fs.exists(std.path.join(std.path.join(dir, entry.name), "SKILL.md")) ?? false) { return true }
-    }
-    false
+    entries.any({ entry => entry.kind == .Dir && (std.sys.Fs.exists(std.path.join(std.path.join(dir, entry.name), "SKILL.md")) ?? false) })
 }
 
-/// The scope from the flags, else the config, else a question. `.None` when the person cancels.
-priv fn Context.resolve_update_scope(mut ctx: Context, options: UpdateOptions) -> Option<UpdateScope> needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty } {
-    if options.skills.len() > 0 {
-        // Both flags with names mean the global scope, as upstream.
-        if options.global { return .Some(UpdateScope { global: true, project: false }) }
-        return .Some(UpdateScope { global: !options.project, project: true })
-    }
-    if options.global || options.project { return .Some(UpdateScope { global: options.global, project: options.project }) }
-    if ctx.config.scope is .Some(scope) { return .Some(UpdateScope { global: scope is .Global, project: scope is .Project }) }
-    if options.yes || !std.sys.Stdio.is_tty(0) {
-        let project = has_project_skills(ctx.host.cwd)
-        return .Some(UpdateScope { global: !project, project })
-    }
-    let answer = ctx.console.select("Update scope", [
-        bskills.ui.Choice { value: "project", label: "Project", hint: "Update skills in current directory" },
-        bskills.ui.Choice { value: "global", label: "Global", hint: "Update skills in home directory" },
-        bskills.ui.Choice { value: "both", label: "Both", hint: "Update all skills" },
-    ])
-    let .Some(chosen) = answer else { ctx.console.cancel("Cancelled"); return .None }
-    .Some(UpdateScope { global: chosen != "project", project: chosen != "global" })
-}
-
-priv fn Context.track_update(mut ctx: Context, scope: UpdateScope, succeeded: u64, failed: u64) needs { std.sys.Env } {
-    ctx.telemetry.track(.Update { scope: .Some(scope.id()), skill_count: succeeded + failed, success_count: succeeded, fail_count: failed })
-}
-
-priv fn Context.update_with_text(mut ctx: Context, asked: UpdateOptions, check_only: bool) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
-    let options = asked.for_mode(check_only)
-    let palette = ctx.console.palette
-    let mode = if check_only { "check" } else { "update" }
-    let .Some(scope) = ctx.resolve_update_scope(options) else { return 0 }
-    ctx.say_text(if options.skills.len() > 0 && !check_only { "Updating ${std.text.join(options.skills, ", ")}…" } else { "Checking for skill updates…" })
-    ctx.console.print_line()
-
-    let succeeded: u64 = 0
-    let failed: u64 = 0
-    let found: u64 = 0
-    let outdated: u64 = 0
-    let modified: u64 = 0
-    let has_removal_error = false
-    let shows_headers = scope.global && scope.project && options.skills.len() == 0
-    let scopes: Vec<bool> = [true, false]
-    for global in scopes {
-        if !(if global { scope.global } else { scope.project }) { continue }
-        if shows_headers { ctx.console.print_line(palette.bold(if global { "Global Skills" } else { "Project Skills" })) }
-        let run = UpdateRun { options: options.clone(), global, check_only }
-        found += ctx.update_scope(mut run)?
-        succeeded += run.success_count
-        failed += run.fail_count
-        outdated += run.outdated_count
-        if run.has_removal_error { has_removal_error = true }
-        if shows_headers && global { ctx.console.print_line() }
-        if check_only && !global {
-            let lock: Option<bskills.lock.LockDocument> = try { .Some(ctx.read_scope_lock(false)?) } catch {
-                bskills.core.Diag { .. } => .None,
-                std.sys.IoError { .. } => .None,
-            }
-            if lock is .Some(document) {
-                let names = ctx.find_modified_skills(document, options)?
-                for name in names { ctx.say_text("✎ ${bskills.skills.sanitize_metadata(name)} has local changes") }
-                modified = names.len()
-            }
-        }
-    }
-
-    if options.source is .Some(_) {
-        if found == 0 && modified == 0 { ctx.say_dim("No installed skills found for the requested source.") }
-    } else if options.skills.len() > 0 && found == 0 {
-        ctx.say_dim("No installed skills found matching: ${std.text.join(options.skills, ", ")}")
-        if options.skills.find_index({ name => name.contains("/") }) is .Some(at) {
-            ctx.console.print_line("${palette.start_dim()}To filter by source, run${palette.reset()} ${palette.start_text()}bskills ${mode} --source ${options.skills[at]}${palette.reset()}")
-        }
-    }
-
-    ctx.console.print_line()
-    if succeeded > 0 { ctx.say_text("✓ Updated ${succeeded} skill(s)") }
-    if failed > 0 { ctx.say_dim("Failed to ${mode} ${failed} skill(s)") }
-    if outdated > 0 {
-        let filters = if options.source is .Some(_) { " with the same filters" } else { "" }
-        ctx.say_text("${outdated} skill(s) can be updated; run ${palette.bold("bskills update")}${palette.start_text()}${filters} to install")
-    }
-    if modified > 0 {
-        let hint = if options.source is .Some(_) { "" } else { "; run ${palette.bold("bskills install --force")}${palette.start_text()} to restore them" }
-        ctx.say_text("${modified} skill(s) differ from skills-lock.json${hint}")
-    }
-    ctx.track_update(scope, succeeded, failed)
-    if failed > 0 || outdated > 0 || modified > 0 || has_removal_error { 1 } else { 0 }
+priv fn track_update(mut telemetry: bskills.utils.Telemetry, scope: UpdateScope, succeeded: u64, failed: u64) needs { std.sys.Env } {
+    telemetry.track(.Update { scope: .Some(scope.id()), skill_count: succeeded + failed, success_count: succeeded, fail_count: failed })
 }
 
 /// `--json`: asks nothing and prints one row for each selected skill, also after a failure.
-priv fn Context.update_as_json(mut ctx: Context, asked: UpdateOptions, check_only: bool) -> u8 needs { CommandServices } fails { std.sys.IoError } {
-    ctx.console.json = true
+priv fn update_as_json(
+    mut console: bskills.ui.Console, host: bskills.agents.Host, mut github: bskills.sources.GitHubApi, mut checkouts: Checkouts, mut telemetry: bskills.utils.Telemetry, job: UpdateJob,
+) -> u8 needs { CommandServices } fails { std.sys.IoError } {
     let rows: Vec<std.json.Value> = []
     let status: u8 = 1
     let unexpected: Option<std.sys.IoError> = .None
-    if !check_only && !asked.yes {
+    if job.mode is .Apply && !job.options.yes {
         let error = "The --json flag requires --yes to run non-interactively."
         std.sys.Stdio.eprintln(error)
-        rows.push(update_row([("status", "failed"), ("error", error)]))
+        rows.push(failure_row(error))
     } else {
-        try { status = ctx.collect_update_rows(asked.for_mode(check_only), check_only, mut rows)? } catch {
-            bskills.core.Diag { code, why, fix } => {
-                let error = bskills.core.Diag { code, why, fix }
-                print_error(ctx.console.palette, error)
-                rows.push(update_row([("status", "failed"), ("error", error.why.clone()), ("code", error.code.clone())]))
-            },
+        try { status = collect_update_rows(mut console, host, mut github, mut checkouts, mut telemetry, job, mut rows)? } catch {
             std.sys.IoError { kind, path } => {
-                let error = std.sys.IoError { kind, path }
-                rows.push(update_row([("status", "failed"), ("error", io_diag(error.kind, error.path).why)]))
-                unexpected = .Some(error)
+                rows.push(failure_row(io_diag(kind, path).why))
+                unexpected = .Some(std.sys.IoError { kind, path })
+            },
+            d => {
+                print_error(console.palette, d)
+                rows.push(failure_row(d.why, d.code))
             },
         }
     }
     let items: buf<std.json.Value> = std.buf.new()
-    for row in rows { items.push(row.clone()) }
-    let all: std.json.Value = .List { items: move items }
-    ctx.console.print_result(std.json.encode_pretty(all))?
+    for row in move rows { items.push(row) }
+    console.print_result(std.json.encode_pretty(std.json.Value.List { items: move items }))?
     if unexpected is .Some(error) { fail error }
     status
 }
 
-/// An object of texts. An empty text is left out.
-priv fn update_row(fields: Vec<(str, str)>) -> std.json.Value {
-    let row = bskills.lock.empty_object()
-    for (name, value) in fields { if value != "" { bskills.lock.set_member(mut row, name, bskills.lock.json_text(value)) } }
-    row
-}
-
-priv fn text_or_null(value: Option<str>) -> std.json.Value {
-    let text = value ?? ""
-    if text == "" { .Null } else { bskills.lock.json_text(text) }
-}
-
-priv fn Context.collect_update_rows(mut ctx: Context, options: UpdateOptions, check_only: bool, mut rows: Vec<std.json.Value>) -> u8
-    needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
-    let scope = ctx.resolve_update_scope(options) ?? return 0
+/// Runs the scopes and adds the row of each skill to `rows`. Answers the exit status.
+priv fn collect_update_rows(
+    mut console: bskills.ui.Console, host: bskills.agents.Host, mut github: bskills.sources.GitHubApi, mut checkouts: Checkouts, mut telemetry: bskills.utils.Telemetry,
+    job: UpdateJob, mut rows: Vec<std.json.Value>,
+) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    let scope = choose_update_scope(mut console, host.cwd, job.options, job.config.scope) ?? return 0
     let succeeded: u64 = 0
     let failed: u64 = 0
     let has_issue = false
-    let scopes: Vec<bool> = [true, false]
-    for global in scopes {
-        if !(if global { scope.global } else { scope.project }) { continue }
-        let before = ctx.read_scope_lock(global)?
-        let selected = select_scope_skills(before, global, options.with_locked_names(before.skill_names()))?
-        let run = UpdateRun { options: options.clone(), global, check_only }
-        let _ = ctx.update_scope(mut run)?
-        succeeded += run.success_count
-        failed += run.fail_count
-        if run.has_removal_error { has_issue = true }
-
-        let modified: Vec<str> = if check_only && !global { ctx.find_modified_skills(before, options)? } else { [] }
-        for name in modified { ctx.say_text("✎ ${bskills.skills.sanitize_metadata(name)} has local changes") }
-        let lock = if check_only { before.clone() } else { ctx.read_scope_lock(global)? }
-
-        let names: Vec<str> = [skill.name.clone() for skill in selected]
-        for report in run.reports { if report.status != .Skipped { add_name(mut names, report.name) } }
-        for name in modified { add_name(mut names, name) }
-        for name in names {
-            let report: Option<SkillReport> = if run.reports.find_index({ one => one.name == name }) is .Some(at) { .Some(run.reports[at].clone()) } else { .None }
-            let locked = locked_skill_of(lock, name, global)
-            let is_modified = modified.contains(name)
-            let status = if report is .Some(found) { found.status.id() } else if is_modified { "modified" } else { "up_to_date" }
-            let detail: Option<str> = if report is .Some(found) { found.detail.clone() } else { .None }
-            if check_only && (is_modified || (status != "up_to_date" && status != "skipped")) { has_issue = true }
-
-            let source: Option<str> = .None
-            if selected.find_index({ skill => skill.name == name }) is .Some(at) {
-                let from = selected[at].source.clone()
-                source = sanitize_json_source(if global || from.source_url == "" { from.source } else { from.source_url })
-            } else {
-                let named: Option<str> = if report is .Some(found) { found.source.clone() } else { .None }
-                if named is .None { if locked is .Some(skill) { named = .Some(skill.source.source.clone()) } }
-                if named is .Some(text) { source = sanitize_json_source(text) }
-            }
-            let hash: Option<str> = .None
-            if status != "failed" && status != "skipped" { if locked is .Some(skill) { hash = .Some(skill.hash.clone()) } }
-
-            let row = update_row([("name", name.clone()), ("scope", if global { "global" } else { "project" })])
-            bskills.lock.set_member(mut row, "source", text_or_null(source))
-            bskills.lock.set_member(mut row, "status", bskills.lock.json_text(status))
-            bskills.lock.set_member(mut row, "hash", text_or_null(hash))
-            if report is .Some(found) {
-                if found.latest_hash is .Some(latest) { bskills.lock.set_member(mut row, "latestHash", bskills.lock.json_text(latest)) }
-                if found.compare_url is .Some(url) { bskills.lock.set_member(mut row, "compareUrl", bskills.lock.json_text(url)) }
-            }
-            if is_modified { bskills.lock.set_member(mut row, "modified", .Bool(true)) }
-            if status == "failed" { bskills.lock.set_member(mut row, "error", bskills.lock.json_text(detail ?? (if check_only { "Check failed" } else { "Update failed" }))) }
-            if status == "skipped" {
-                let was_pruned = !check_only && detail == .Some(DELETED_UPSTREAM) && locked is .None
-                let reason = if was_pruned { "Deleted upstream; removed by --prune" } else { detail ?? "" }
-                if reason != "" { bskills.lock.set_member(mut row, "reason", bskills.lock.json_text(reason)) }
-            }
-            rows.push(row)
+    for global in scope.scopes() {
+        let done = run_scope(mut console, host, mut github, mut checkouts, mut telemetry, job, global)?
+        succeeded += done.log.updated_count
+        failed += done.log.failed_count
+        if done.log.has_removal_error { has_issue = true }
+        // An update changed the lock, and the rows show the new hashes.
+        let lock = if job.mode is .Check { done.input.lock.clone() } else { read_scope_lock(global, host.cwd)? }
+        for row in update_rows(done.input, done.log, done.modified, lock) {
+            if job.mode is .Check && row.is_issue() { has_issue = true }
+            rows.push(row.to_json())
         }
     }
-    ctx.track_update(scope, succeeded, failed)
+    track_update(mut telemetry, scope, succeeded, failed)
     if failed > 0 || has_issue { 1 } else { 0 }
 }

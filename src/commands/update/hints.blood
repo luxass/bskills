@@ -1,0 +1,84 @@
+/// What `update` says about skills that it cannot update itself, with the commands that install
+/// them again.
+namespace bskills.commands
+
+/// A global skill that has no version to compare.
+pub struct UncheckableSkill {
+    pub skill: LockedSkill,
+    pub reason: str,
+}
+
+priv fn uncheckable_reason(skill: LockedSkill) -> str {
+    match skill.source.source_type {
+        .Local => "Local path",
+        .Git => "Git URL",
+        .WellKnown => "Well-known skill",
+        // Entries from an old lock have no hash either, so this comes first.
+        _ => if skill.source.skill_path == "" { "No skill path recorded" } else if skill.hash == "" { "Private or deleted repo" } else { "No version tracking" },
+    }
+}
+
+/// Lists the global skills that cannot be checked, by source. `shell` decides how the hints are quoted.
+pub fn print_uncheckable_skills(console: bskills.ui.Console, uncheckable: Vec<UncheckableSkill>, shell: std.path.PathFlavor) needs { std.sys.Stdio } {
+    if uncheckable.len() == 0 { return }
+    let palette = console.palette
+    console.print_line()
+    say_dim(console, "${uncheckable.len()} skill(s) cannot be checked automatically:")
+    let sources: Vec<str> = []
+    for item in uncheckable { add_name(mut sources, reinstall_source(item.skill)) }
+    for source in sources {
+        let group: Vec<UncheckableSkill> = [item.clone() for item in uncheckable if reinstall_source(item.skill) == source]
+        let names: Vec<str> = [bskills.skills.sanitize_metadata(item.skill.name) for item in group]
+        console.print_line("  ${palette.start_text()}•${palette.reset()} ${std.text.join(names, ", ")} ${palette.start_dim()}(${group[0].reason})${palette.reset()}")
+        let again = build_reinstall_commands(source, [item.skill.reinstall() for item in group], true, shell)
+        for command in again.commands { console.print_line("    ${palette.start_dim()}To update: ${palette.start_text()}${command}${palette.reset()}") }
+        if again.omitted.len() == 0 { continue }
+        let omitted: Vec<str> = [bskills.skills.sanitize_metadata(skill.name) for skill in again.omitted]
+        let which = if again.commands.len() > 0 { " ${std.text.join(omitted, ", ")}" } else { "" }
+        console.print_line("    ${palette.start_dim()}To update: reinstall${which} manually; the source or skill name cannot be safely represented as a command.${palette.reset()}")
+    }
+}
+
+/// Lists project skills that were locked before their path was recorded. `shell` decides how the hints are quoted.
+pub fn print_legacy_project_skills(console: bskills.ui.Console, legacy: Vec<LockedSkill>, shell: std.path.PathFlavor) needs { std.sys.Stdio } {
+    if legacy.len() == 0 { return }
+    let palette = console.palette
+    console.print_line()
+    say_dim(console, "${legacy.len()} project skill(s) cannot be updated automatically (installed before skillPath tracking):")
+    for skill in legacy {
+        console.print_line("  ${palette.start_text()}•${palette.reset()} ${bskills.skills.sanitize_metadata(skill.name)}")
+        let hint = "reinstall using the original full Git URL; this lock entry only has an ambiguous shorthand."
+        if skill.source.local_install_source() is .Some(address) {
+            let again = build_reinstall_commands(address, [skill.reinstall()], false, shell)
+            hint = if again.commands.len() > 0 { "${palette.start_text()}${again.commands[0]}" } else { "reinstall manually; the source or skill name cannot be safely represented as a command." }
+        }
+        console.print_line("    ${palette.start_dim()}To refresh: ${hint}${palette.reset()}")
+    }
+}
+
+/// Where to install an uncheckable skill from again.
+priv fn reinstall_source(skill: LockedSkill) -> str {
+    let url = skill.source.source_url.clone()
+    if skill.source.source_type is .WellKnown {
+        let at: Option<u64> = try url.find("/.well-known/")
+        if at is .Some(end) { url = url[0..end].clone() }
+    }
+    format_source_input(url, skill.source.git_ref)
+}
+
+pub fn print_nothing_to_update(console: bskills.ui.Console, global: bool) needs { std.sys.Stdio } {
+    let palette = console.palette
+    say_dim(console, if global { "No global skills tracked in lock file." } else { "No project skills to update." })
+    console.print_line("${palette.start_dim()}Install ${if global { "" } else { "project " }}skills with${palette.reset()} ${palette.start_text()}bskills add <package>${if global { " -g" } else { "" }}${palette.reset()}")
+}
+
+/// Names the agents whose folders the project in `cwd` uses.
+pub fn print_project_agents(console: bskills.ui.Console, cwd: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let names: Vec<str> = []
+    if std.sys.Fs.exists(std.path.join(cwd, bskills.core.AGENTS_DIR)) ?? false { names.push("Universal") }
+    for id in bskills.agents.get_agent_ids() {
+        let spec = bskills.agents.get_agent(id) ?? continue
+        if !spec.is_universal() && !bskills.agents.should_skip_project_agent_dir(spec, cwd, bskills.agents.InstallOptions { }) { names.push(spec.display_name.clone()) }
+    }
+    if names.len() > 0 { say_text(console, "Updating for: ${std.text.join(names, ", ")}") }
+}

@@ -2,50 +2,51 @@
 /// `src/commands/add/add.ts`.
 namespace bskills.commands
 
-/// Offers the find-skills skill once, after an installation at a terminal. A failure to ask does not
-/// count against the installation. Returns the exit status.
-pub fn Context.offer_find_skills(mut ctx: Context, options: AddOptions, agents: Vec<str>) -> u8 needs { CommandServices } {
-    if !std.sys.Stdio.is_tty(0) || options.yes { return 0 }
-    try { ctx.ask_for_find_skills(options, agents)? } catch {
+/// Offers the find-skills skill once, after an installation at a terminal to `agents`, and installs
+/// it when the user wants it. A failure to ask does not count against the installation, and
+/// `bypass_audit` is as for that one. Returns the exit status.
+priv fn offer_find_skills(
+    mut console: bskills.ui.Console, host: bskills.agents.Host, policy: bskills.config.RuntimePolicy, mut checkouts: Checkouts, mut telemetry: bskills.utils.Telemetry,
+    mut github: bskills.sources.GitHubApi, running_agent: Option<str>, bypass_audit: bool, agents: Vec<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.sys.Random, http.Client, std.tasks.Tasks } {
+    if !std.sys.Stdio.is_tty(0) { return 0 }
+    try {
+        let chosen = ask_for_find_skills(mut console, host, agents)?
+        if chosen.len() == 0 { return 0 }
+        console.print_line()
+        console.log_step("Installing find-skills skill…")
+        // The config of the first installation, such as its exclusions, does not apply to this one.
+        add_skills(mut console, host, bskills.config.SkillsConfig { }, policy, mut checkouts, mut telemetry, mut github, running_agent, .Some("vercel-labs/skills"), AddOptions {
+            skills: ["find-skills"], global: .Some(true), yes: true, explicit_yes: .Some(false), bypass_audit, agents: chosen,
+        })?.status
+    } catch {
         bskills.core.Diag { .. } => 0,
         std.sys.IoError { .. } => 0,
     }
 }
 
-priv fn Context.ask_for_find_skills(mut ctx: Context, options: AddOptions, agents: Vec<str>) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
-    let prompt = bskills.lock.FIND_SKILLS_PROMPT
-    if bskills.lock.is_prompt_dismissed(prompt)? { return 0 }
-    let has_find_skills = bskills.agents.is_skill_installed("find-skills", bskills.agents.get_agent(bskills.agents.UNIVERSAL_AGENT_ID) ?? return 0, true, ctx.host)
-    for id in agents {
-        if bskills.agents.get_agent(id) is .Some(spec) { if bskills.agents.is_skill_installed("find-skills", spec, true, ctx.host) { has_find_skills = true } }
+/// Asks whether to install find-skills, unless the user answered before or has it. Gives the agents
+/// to install it to; none when it is not wanted.
+priv fn ask_for_find_skills(mut console: bskills.ui.Console, host: bskills.agents.Host, agents: Vec<str>) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Tty } fails { bskills.core.Diag, std.sys.IoError } {
+    if bskills.lock.is_prompt_dismissed(bskills.lock.FIND_SKILLS_PROMPT)? { return [] }
+    let has_find_skills = false
+    for id in union_of([bskills.agents.UNIVERSAL_AGENT_ID], agents) {
+        if bskills.agents.get_agent(id) is .Some(spec) && bskills.agents.is_skill_installed("find-skills", spec, true, host) { has_find_skills = true }
     }
     if has_find_skills {
-        ctx.dismiss_find_skills()?
-        return 0
+        dismiss_find_skills(console)?
+        return []
     }
-    let palette = ctx.console.palette
-    ctx.console.print_line()
-    ctx.console.log_message(palette.dim("One-time prompt - you won't be asked again if you dismiss."))
-    let answer = ctx.console.confirm("Install the ${palette.cyan("find-skills")} skill? It helps your agent discover and suggest skills.")
-    ctx.dismiss_find_skills()?
-    let .Some(wants) = answer else { return 0 }
-    if !wants {
-        ctx.console.log_message(palette.dim("You can install it later with: bskills add vercel-labs/skills@find-skills"))
-        return 0
-    }
-    let chosen: Vec<str> = [id.clone() for id in agents if !agent_has(id, { spec => spec.exclude_from_find_skills })]
-    if chosen.len() == 0 { return 0 }
-    ctx.console.print_line()
-    ctx.console.log_step("Installing find-skills skill…")
-    // The config of the first installation, such as its exclusions, does not apply to this one.
-    let config = ctx.config.clone()
-    ctx.config = bskills.config.SkillsConfig { }
-    defer ctx.config = config.clone()
-    ctx.add_skills(.Some("vercel-labs/skills"), AddOptions {
-        skills: ["find-skills"], global: .Some(true), yes: true, explicit_yes: .Some(false), bypass_audit: options.bypass_audit, agents: chosen,
-    })?
+    console.print_line()
+    console.log_message(console.palette.dim("One-time prompt - you won't be asked again if you dismiss."))
+    let answer = console.confirm("Install the ${console.palette.cyan("find-skills")} skill? It helps your agent discover and suggest skills.")
+    dismiss_find_skills(console)?
+    if answer == .Some(false) { console.log_message(console.palette.dim("You can install it later with: bskills add vercel-labs/skills@find-skills")) }
+    if answer != .Some(true) { return [] }
+    [id.clone() for id in agents if !agent_has(id, { spec => spec.exclude_from_find_skills })]
 }
 
-priv fn Context.dismiss_find_skills(ctx: Context) needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
-    if bskills.lock.dismiss_prompt(bskills.lock.FIND_SKILLS_PROMPT)? is .Some(warning) { ctx.console.warn(warning) }
+priv fn dismiss_find_skills(console: bskills.ui.Console) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bskills.core.Diag, std.sys.IoError } {
+    if bskills.lock.dismiss_prompt(bskills.lock.FIND_SKILLS_PROMPT)? is .Some(warning) { console.warn(warning) }
 }

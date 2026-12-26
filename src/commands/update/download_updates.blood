@@ -2,88 +2,94 @@
 /// `src/commands/update/update.ts`.
 namespace bskills.commands
 
-/// Downloads each URL once and installs what changed. Answers how many skills were up to date.
-pub fn Context.process_download_updates(mut ctx: Context, mut run: UpdateRun, items: Vec<LockedSkill>, lock: bskills.lock.LockDocument) -> u64
-    needs { CommandServices } fails { bskills.core.Diag } {
+/// How one locked skill stands against its download.
+pub enum DownloadFinding {
+    /// Installed, and the same as in the download.
+    Current,
+    /// The download does not hold the skill `name` any more.
+    Gone { name: str },
+    Changed { update: SkillUpdate },
+}
+
+/// Compares the locked skills `items` of one download with what it holds now, in their order.
+/// Changes nothing.
+pub fn plan_download(roots: bskills.sources.CloneRoots, fetched: FetchedSource, items: Vec<LockedSkill>, on_disk: Vec<str>) -> Vec<DownloadFinding>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let findings: Vec<DownloadFinding> = []
+    for item in items {
+        let named: Vec<SourceSkill> = [skill.clone() for skill in fetched.skills if skill.skill.name == item.source_name()]
+        if named.len() == 0 { findings.push(.Gone { name: item.name.clone() }); continue }
+        // Several skills may share the name; the one at the locked path is meant.
+        let at = named.find_index({ skill => fetched.origin.source_path(skill) == .Some(item.source.skill_path.clone()) }) ?? 0
+        let content = item.named(named[at])
+        let hash = source_skill_hash(roots, content)?
+        let is_changed = hash != item.hash
+        if !is_changed && on_disk.contains(item.name) { findings.push(.Current); continue }
+        findings.push(.Changed { update: SkillUpdate {
+            skill: item.clone(), reason: if is_changed { .Outdated } else { .Missing }, hash: .Some(hash),
+            skill_path: fetched.origin.source_path(named[at]) ?? item.source.skill_path.clone(), content: .Some(content),
+        } })
+    }
+    findings
+}
+
+/// Downloads each URL once, says what changed, and installs it unless this is `check`. Answers how
+/// many skills were up to date.
+pub fn update_download_skills(
+    console: bskills.ui.Console, host: bskills.agents.Host, github: bskills.sources.GitHubApi, mut checkouts: Checkouts, job: ScopeJob, mut log: ScopeLog,
+    items: Vec<LockedSkill>, lock: bskills.lock.LockDocument,
+) -> u64 needs { FetchServices } fails { bskills.core.Diag } {
     if items.len() == 0 { return 0 }
     let groups: Vec<Vec<LockedSkill>> = []
     for item in items {
         if groups.find_index({ group => group[0].source.source_url == item.source.source_url }) is .Some(at) { groups[at].push(item.clone()) } else { groups.push([item.clone()]) }
     }
-    let requests: Vec<SourceRequest> = []
-    for group in groups {
-        requests.push(SourceRequest {
-            parsed: bskills.core.ParsedSource { kind: .Download, url: group[0].source.source_url.clone() },
-            skills: [item.source_name() for item in group], full_depth: true,
-        })
-    }
-    let fetched = fetch_sources(ctx.console, ctx.github, ctx.policy, mut ctx.checkouts, requests)
-    let state = UpdateState { lock: lock.clone(), on_disk: ctx.installed_skill_names(run.global), planner: PlacementPlanner { global: run.global } }
+    let requests: Vec<SourceRequest> = [SourceRequest {
+        parsed: bskills.core.ParsedSource { kind: .Download, url: group[0].source.source_url.clone() }, skills: [item.source_name() for item in group], full_depth: true,
+    } for group in groups]
+    let fetched = fetch_sources(console, github, job.policy, mut checkouts, requests)
+    defer checkouts.release_all(move fetched)
+    let on_disk = installed_skill_names(host, job.global)
+    let planner = PlacementPlanner { global: job.global }
     let up_to_date: u64 = 0
-    let stopped: Option<bskills.core.Diag> = .None
-    let at: u64 = 0
-    // The loop gives every source back, so after a failure it goes on without work.
-    for source in move fetched {
-        let group = groups[at]
-        at += 1
-        match move source {
+    for at in 0..groups.len() {
+        let url = groups[at][0].source.source_url
+        print_checking_source(console, url)
+        match fetched[at] {
             .Err(error) => {
-                if stopped is .Some(_) { continue }
-                let url = group[0].source.source_url.clone()
-                ctx.print_checking_source(url)
-                let text = ctx.failure_text(error)
-                let detail = run.source_failure_detail(url, text)
-                for item in group { run.record_failed(item.name, detail) }
-                ctx.say_failure("Failed to check skills from ${url}: ${text}")
+                let text = failure_text(console.palette, error)
+                let detail = source_failure_detail(console.json, url, text)
+                for item in groups[at] { log.record_failed(item.name, detail) }
+                say_failure(console, "Failed to check skills from ${url}: ${text}")
             },
-            .Ok(held) => {
-                defer ctx.checkouts.release(move held)
-                if stopped is .Some(_) { continue }
-                ctx.print_checking_source(group[0].source.source_url)
-                try { up_to_date += ctx.update_from_download(mut run, mut state, group, held)? } catch {
-                    std.sys.IoError { kind, path } => stopped = .Some(io_diag(kind, path)),
-                    d => stopped = .Some(d),
+            .Ok(source) => {
+                up_to_date += update_from_download(console, host, checkouts.roots, job, mut planner, mut log, lock, source, groups[at], on_disk) catch {
+                    std.sys.IoError { kind, path } => fail io_diag(kind, path),
+                    _ => ?,
                 }
             },
         }
     }
-    if stopped is .Some(error) { fail error }
     up_to_date
 }
 
-/// Compares the locked skills of one download with `resolved` and installs what changed.
-pub fn Context.update_from_download(mut ctx: Context, mut run: UpdateRun, mut state: UpdateState, items: Vec<LockedSkill>, fetched: FetchedSource) -> u64
-    needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+/// Reports or installs what one download has. Answers how many of its skills were up to date.
+priv fn update_from_download(
+    console: bskills.ui.Console, host: bskills.agents.Host, roots: bskills.sources.CloneRoots, job: ScopeJob, mut planner: PlacementPlanner, mut log: ScopeLog,
+    lock: bskills.lock.LockDocument, fetched: FetchedSource, items: Vec<LockedSkill>, on_disk: Vec<str>,
+) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bskills.core.Diag, std.sys.IoError } {
     let up_to_date: u64 = 0
-    for item in items {
-        let named: Vec<SourceSkill> = [skill.clone() for skill in fetched.skills if skill.skill.name == item.source_name()]
-        if named.len() == 0 {
-            run.record_failed(item.name, "No longer in this download")
-            ctx.say_failure("${bskills.skills.sanitize_metadata(item.name)} is no longer in this download")
-            continue
+    for finding in plan_download(roots, fetched, items, on_disk)? {
+        match finding {
+            .Current => up_to_date += 1,
+            .Gone { name } => {
+                log.record_failed(name, "No longer in this download")
+                say_failure(console, "${bskills.skills.sanitize_metadata(name)} is no longer in this download")
+            },
+            .Changed { update } => {
+                if job.applies() { install_update(console, host, roots, job, mut planner, mut log, lock, update, .None)? } else { report_outdated(console, mut log, update.report()) }
+            },
         }
-        let chosen = named[0].clone()
-        for skill in named {
-            if fetched.origin.source_path(skill) == .Some(item.source.skill_path.clone()) { chosen = skill.clone(); break }
-        }
-        let locked = item.named(chosen)
-        let hash = source_skill_hash(ctx.checkouts.roots, locked)?
-        let changed = hash != item.hash
-        if !changed && state.on_disk.contains(item.name) { up_to_date += 1; continue }
-        if run.check_only {
-            ctx.report_outdated(mut run, SkillReport {
-                name: item.name.clone(), status: if changed { .Outdated } else { .Missing }, latest_hash: if changed { .Some(hash) } else { .None },
-            })
-            continue
-        }
-        ctx.say_text("Updating ${bskills.skills.sanitize_metadata(item.name)}…")
-        let placement = ctx.plan_placement(mut state.planner, .Some(item.name.clone()), item.subagents, item.copied)?
-        let outcome = target_outcome(install_to_targets(ctx.console, ctx.host, ctx.checkouts.roots, [locked], placement)?)
-        if outcome.ok {
-            let skill_path = fetched.origin.source_path(chosen) ?? item.source.skill_path.clone()
-            ctx.update_lock_entry(state.lock, item.name, run.global, LockChange { skill_path, hash: .Some(hash) })?
-        }
-        ctx.report_install(mut run, item.name, outcome)
     }
     up_to_date
 }

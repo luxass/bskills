@@ -23,24 +23,23 @@ priv fn record_skill_path(mut paths: Vec<bskills.utils.SyncedSkillPath>, rel_pat
 
 /// Updates `.gitignore`. A failure only warns, because the skills are installed all the same.
 /// `known_lock` counts when the lock cannot be read again.
-pub fn Context.sync_gitignore(ctx: Context, mode: bskills.utils.GitignoreMode, frozen: bool, known_lock: bskills.lock.LockDocument, plan: GitignorePlan)
+pub fn sync_gitignore(console: bskills.ui.Console, host: bskills.agents.Host, mode: bskills.utils.GitignoreMode, frozen: bool, known_lock: bskills.lock.LockDocument, plan: GitignorePlan)
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     if mode == .Never || (mode == .Auto && frozen) { return }
     let reason: str = try {
-        let update = bskills.utils.update_sync_gitignore(ctx.host.cwd, mode, ctx.synced_skills(frozen, known_lock, plan)?)?
-        log_gitignore_update(ctx.console, update, plan.dry_run)
+        let update = bskills.utils.update_sync_gitignore(host.cwd, mode, synced_skills(host, frozen, known_lock, plan)?)?
+        log_gitignore_update(console, update, plan.dry_run)
         ""
     } catch {
         bskills.core.Diag { why, .. } => why,
         std.sys.IoError { kind, path } => io_diag(kind, path).why,
     }
-    if reason != "" { ctx.console.log_warn("Could not update .gitignore: ${reason}") }
+    if reason != "" { console.log_warn("Could not update .gitignore: ${reason}") }
 }
 
-priv fn Context.synced_skills(ctx: Context, frozen: bool, known_lock: bskills.lock.LockDocument, plan: GitignorePlan) -> bskills.utils.SyncedSkills
+priv fn synced_skills(host: bskills.agents.Host, frozen: bool, known_lock: bskills.lock.LockDocument, plan: GitignorePlan) -> bskills.utils.SyncedSkills
     needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
-    let cwd = ctx.host.cwd.clone()
-    let read: Option<bskills.lock.LockDocument> = try bskills.lock.read_local_lock(cwd)
+    let read: Option<bskills.lock.LockDocument> = try bskills.lock.read_local_lock(host.cwd)
     let lock = read ?? known_lock.clone()
     let active: Vec<str> = []
     let preserved: Vec<str> = []
@@ -51,27 +50,59 @@ priv fn Context.synced_skills(ctx: Context, frozen: bool, known_lock: bskills.lo
         if is_owned_by_sync(entry) { add_name(mut active, folder) } else { add_name(mut preserved, folder) }
         entries.insert(folder, entry)
     }
-    for name in ctx.linked_package_skills() { add_name(mut active, name) }
+    for name in linked_package_skills(host) { add_name(mut active, name) }
     for name in plan.active { add_name(mut active, bskills.skills.sanitize_name(name)) }
     if plan.dry_run { active = [name.clone() for name in active if !plan.pruned.contains(name)] }
 
     let agents = bskills.agents.get_agent_ids()
     let paths: Vec<bskills.utils.SyncedSkillPath> = []
     for name in active {
-        let places = ctx.skill_destinations(name, agents)?
+        let places = skill_destinations(host, name, agents)?
         let entry = entries.lookup(name)
         for path in places.all {
             let .Some(kind) = entry_kind_at(path) else { continue }
-            if bskills.utils.has_symlink_parent_dir(path, cwd) { continue }
-            if ctx.foreign_reason(path, places.shared, entry) is .None { record_skill_path(mut paths, std.path.relative(cwd, path), kind == .Dir) }
+            if bskills.utils.has_symlink_parent_dir(path, host.cwd) { continue }
+            if foreign_reason(host.cwd, path, places.shared, entry) is .None { record_skill_path(mut paths, std.path.relative(host.cwd, path), kind == .Dir) }
         }
     }
     for planned in plan.planned_paths { record_skill_path(mut paths, planned.rel_path, planned.is_dir) }
 
-    let known_dirs: Vec<str> = [std.path.relative(cwd, bskills.agents.get_canonical_skills_dir(false, ctx.host))]
+    let known_dirs: Vec<str> = [std.path.relative(host.cwd, bskills.agents.get_canonical_skills_dir(false, host))]
     for id in agents { if bskills.agents.get_agent(id) is .Some(spec) { add_name(mut known_dirs, std.path.normalize(spec.skills_dir)) } }
     bskills.utils.SyncedSkills {
         synced_paths: paths, active_names: active, preserved_names: preserved, pruned_paths: plan.pruned_paths.clone(),
         known_skills_dirs: known_dirs, frozen, dry_run: plan.dry_run,
     }
+}
+
+/// What a dry run of `plan` would change in `.gitignore`.
+pub fn GitignorePlan.for_dry_run(host: bskills.agents.Host, plan: SyncPlan) -> GitignorePlan needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
+    let planned: Vec<bskills.utils.SyncedSkillPath> = []
+    let names: Vec<str> = []
+    for item in plan.skills {
+        names.push(item.skill.name.clone())
+        for id in plan.agents {
+            let .Some(spec) = bskills.agents.get_agent(id) else { continue }
+            let is_copy = plan.is_copy || spec.rewrites_skill_md
+            if !is_copy { plan_path(mut planned, host.cwd, bskills.agents.get_canonical_path(item.skill.name, false, host)?, false) }
+            if !bskills.agents.should_skip_project_agent_dir(spec, host.cwd, bskills.agents.InstallOptions { create_missing_agent_root: is_copy }) {
+                plan_path(mut planned, host.cwd, bskills.agents.get_install_path(item.skill.name, spec, false, host)?, is_copy)
+            }
+        }
+    }
+    for item in plan.cached {
+        names.push(item.skill.name.clone())
+        for id in item.agents {
+            let .Some(spec) = bskills.agents.get_agent(id) else { continue }
+            plan_path(mut planned, host.cwd, bskills.agents.get_install_path(item.skill.name, spec, false, host)?, plan.is_copy)
+        }
+    }
+    GitignorePlan {
+        dry_run: true, active: names, pruned: [item.name.clone() for item in plan.stale],
+        pruned_paths: stale_paths(host, plan.stale, plan.lock)?, planned_paths: planned,
+    }
+}
+
+priv fn plan_path(mut planned: Vec<bskills.utils.SyncedSkillPath>, cwd: str, path: str, is_dir: bool) needs { std.sys.Fs } {
+    if !bskills.utils.has_symlink_parent_dir(path, cwd) { record_skill_path(mut planned, std.path.relative(cwd, path), is_dir) }
 }

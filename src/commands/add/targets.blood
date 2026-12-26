@@ -1,0 +1,59 @@
+/// Where `add` installs, and how it closes an installation there.
+namespace bskills.commands
+
+/// The agents, scope and mode of an installation.
+pub struct AddTargets {
+    priv chosen: FinalTargets,
+    /// The user picked the agents in a prompt.
+    priv explicit: bool,
+    priv mode: bskills.agents.InstallMode,
+    priv lock_as_copied: bool,
+}
+
+/// Chooses where to install the skills `names`, and refuses names that cannot be installed together.
+/// `exclusive_prompt` is as in [[AgentRequest]].
+priv fn choose_add_targets(
+    mut console: bskills.ui.Console, host: bskills.agents.Host, config: bskills.config.SkillsConfig, request: AddRequest, names: Vec<str>, exclusive_prompt: str,
+) -> AddTargets needs { PromptServices } fails { AddEnded, InstallCancelled, bskills.core.Diag, std.sys.IoError } {
+    let picked = choose_target_agents(mut console, host, config, AgentRequest {
+        agents: request.agents.clone(), yes: request.yes, global: request.global, exclusive_prompt: exclusive_prompt.clone(), may_ask_exclusive: request.may_ask_exclusive,
+    })?
+    if picked.agents.len() == 0 && request.subagents.len() == 0 { fail end_with_error(console, no_target_agents()) }
+    let chosen = finalize_target_agents(mut console, host, picked, request.subagents, request.named_agents, request.yes)?
+    let locked: Vec<str> = if !request.writes_lock { [] } else if chosen.global { bskills.lock.read_global_lock()?.skill_names() } else {
+        bskills.lock.read_local_lock(host.cwd)?.skill_names()
+    }
+    bskills.agents.check_install_names(names, locked)?
+    let resolved = resolve_install_mode(mut console, host, chosen, request.mode, .None, request.yes)?
+    AddTargets { chosen, explicit: picked.explicit, mode: resolved.mode, lock_as_copied: resolved.lock_as_copied }
+}
+
+/// Where to write, without the skills and targets that `plan` found blocked.
+pub fn AddTargets.placement(targets: AddTargets, request: AddRequest, plan: InstallPlan) -> InstallPlacement {
+    InstallPlacement {
+        global: targets.chosen.global, targets: targets.chosen.targets.clone(), mode: targets.mode,
+        create_all_roots: targets.explicit, create_roots_of: request.named_agents.clone(), skip: plan.blocked(),
+    }
+}
+
+pub fn AddTargets.summary_options(targets: AddTargets, request: AddRequest, by_plugin: bool) -> SummaryOptions {
+    SummaryOptions { targets: targets.chosen.targets.clone(), mode: targets.mode, global: targets.chosen.global, interactive: !request.yes, by_plugin }
+}
+
+/// Prints the results, and the notice about updates of other skills. `installed` names the skills
+/// that this run wrote. Answers the exit status.
+priv fn finish_add(console: bskills.ui.Console, cwd: str, results: Vec<TargetInstallResult>, targets: AddTargets, plan: InstallPlan, installed: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, http.Client, std.tasks.Tasks } {
+    let status = report_install_results(console, cwd, results, targets.chosen.agents, targets.chosen.global)
+    warn_category_conflicts(console, plan)
+    finish_with_notice(console, cwd, targets.chosen.global, installed)
+    status
+}
+
+priv fn finish_with_notice(console: bskills.ui.Console, cwd: str, global: bool, installed: Vec<str>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, http.Client, std.tasks.Tasks } {
+    if !console.quiet {
+        if update_notice(global, cwd, installed) is .Some(notice) { console.log_info(notice) }
+    }
+    print_done(console)
+}

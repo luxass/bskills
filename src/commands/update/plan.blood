@@ -1,0 +1,54 @@
+/// The plan of an update: what a source has for its locked skills. Comparing a source with the lock
+/// gives a [[SourcePlan]] and changes nothing. `check` prints the plan with [[report_updates]];
+/// `update` carries it out with [[install_update]].
+namespace bskills.commands
+
+/// Why a locked skill is installed again.
+@derive(Eq, Show, Copy)
+pub enum UpdateReason {
+    /// The source has other content, or has it at another path.
+    Outdated,
+    /// The source has what the lock says, but the skill is not installed.
+    Missing,
+}
+
+/// One locked skill to install again.
+pub struct SkillUpdate {
+    pub skill: LockedSkill,
+    pub reason: UpdateReason,
+    /// Where the source has the skill now.
+    pub skill_path: str,
+    /// The hash that the source has now, when it is known.
+    pub hash: Option<str> = .None,
+    /// The page that shows what changed.
+    pub compare_url: Option<str> = .None,
+    /// The skill in the fetched source, under its locked name. `.None` for a global Git skill,
+    /// whose source is fetched again for the install.
+    pub content: Option<SourceSkill> = .None,
+    /// The locked hash covers only `SKILL.md`, so the lock gets the hash of the folder.
+    pub covers_skill_file: bool = false,
+}
+
+/// How `check` reports the update.
+pub fn SkillUpdate.report(update: SkillUpdate) -> SkillReport {
+    match update.reason {
+        .Outdated => SkillReport { name: update.skill.name.clone(), status: .Outdated, latest_hash: update.hash.clone(), compare_url: update.compare_url.clone() },
+        .Missing => SkillReport { name: update.skill.name.clone(), status: .Missing },
+    }
+}
+
+/// What one source has for its locked skills.
+pub struct SourcePlan {
+    pub updates: Vec<SkillUpdate> = [],
+    pub up_to_date: u64 = 0,
+    /// Global skills that are current at a path that the lock spells in another way: the name
+    /// and the path to write.
+    pub path_fixes: Vec<(str, str)> = [],
+    /// Current project skills whose lock entry has no commit yet.
+    pub unpinned: Vec<bskills.lock.NamedLocalEntry> = [],
+}
+
+/// Says for `check` what `updates` would install.
+pub fn report_updates(console: bskills.ui.Console, mut log: ScopeLog, updates: Vec<SkillUpdate>) needs { std.sys.Stdio } {
+    for update in updates { report_outdated(console, mut log, update.report()) }
+}

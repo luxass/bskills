@@ -19,20 +19,6 @@ priv enum Inspection {
     Found { entry: InstallEntry },
 }
 
-@derive(Copy)
-priv enum PathState { Missing, Unknown, Present { stat: std.sys.Stat } }
-
-priv fn path_state(path: str) -> PathState needs { std.sys.Fs } {
-    try { .Present { stat: std.sys.Fs.lstat(path)? } } catch {
-        std.sys.IoError { kind, .. } => if kind == .NotFound { .Missing } else { .Unknown },
-    }
-}
-
-/// `path` with all symlinks resolved, or `.None` when it leads nowhere.
-priv fn resolved_or_none(path: str) -> Option<str> needs { std.sys.Fs } {
-    try { .Some(bskills.utils.real_path(path)?) } catch { std.sys.IoError { .. } => .None }
-}
-
 /// Reads the entry `folder` that `path` ends with.
 priv fn inspect_install_path(path: str, folder: str) -> Inspection needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
     match path_state(path) {
@@ -40,7 +26,7 @@ priv fn inspect_install_path(path: str, folder: str) -> Inspection needs { std.s
         .Unknown => .Unknown,
         .Present { stat } => {
             let parent = bskills.utils.real_path(std.path.parent(path)?)?
-            .Found { entry: InstallEntry { kind: stat.kind, resolved_path: bskills.agents.join_path(parent, folder), target: resolved_or_none(path) } }
+            .Found { entry: InstallEntry { kind: stat.kind, resolved_path: bskills.agents.join_path(parent, folder), target: real_path_or_none(path) } }
         },
     }
 }
@@ -91,8 +77,6 @@ pub fn is_upstream_path_missing(checkout: str, skill_path: str) -> bool needs { 
     false
 }
 
-priv fn is_inside(root: str, path: str) -> bool { path == root || path.starts_with("${root}/") }
-
 /// Whether two lock entries record the same install.
 priv fn is_same_install(a: bskills.lock.LocalLockEntry, b: bskills.lock.LocalLockEntry) -> bool {
     a.source == b.source && a.source_url == b.source_url && a.source_type == b.source_type && a.git_ref == b.git_ref
@@ -102,7 +86,9 @@ priv fn is_same_install(a: bskills.lock.LocalLockEntry, b: bskills.lock.LocalLoc
 /// Why the locked skill `name` must stay although its source seems to have deleted it, or `.None`
 /// when every path that a removal deletes still is what the locked commit installed.
 /// `checkout` is the current clone of the source.
-pub fn Context.prune_skip_reason(ctx: Context, name: str, is_global: bool, lock: bskills.lock.LockDocument, checkout: Option<str>) -> Option<str>
+pub fn prune_skip_reason(
+    console: bskills.ui.Console, host: bskills.agents.Host, submodules: bskills.config.SubmodulesPolicy, name: str, is_global: bool, lock: bskills.lock.LockDocument, checkout: Option<str>,
+) -> Option<str>
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     if is_global { return .Some("the global lock does not contain a portable installed-content hash") }
     let .Some(current) = checkout else { return .Some("this source has no Git checkout to verify") }
@@ -123,10 +109,10 @@ pub fn Context.prune_skip_reason(ctx: Context, name: str, is_global: bool, lock:
     if !is_upstream_path_missing(current, skill_path) { return unverified }
 
     let clones = bskills.sources.GitClones.new()
-    clones.submodules = ctx.policy.submodules
+    clones.submodules = submodules
     let cloned: Result<str, bskills.core.Diag> = try bskills.sources.clone_repo(mut clones, clone_source, bskills.sources.CloneOptions { git_ref: .Some(commit.clone()) })
     let .Ok(original) = cloned else { return .Some("the original installed commit cannot be retrieved") }
-    let reason: Option<str> = try { ctx.installed_copy_problem(name, entry, commit, original, clones)? } catch {
+    let reason: Option<str> = try { installed_copy_problem(console, host, name, entry, commit, original, clones)? } catch {
         bskills.core.Diag { .. } => .Some(UNREADABLE),
         std.sys.IoError { .. } => .Some(UNREADABLE),
         std.NotFound { .. } => .Some(UNREADABLE),
@@ -136,11 +122,11 @@ pub fn Context.prune_skip_reason(ctx: Context, name: str, is_global: bool, lock:
 }
 
 /// Compares every place where `name` can be installed with the clone `original` of the locked commit.
-priv fn Context.installed_copy_problem(ctx: Context, name: str, entry: bskills.lock.LocalLockEntry, commit: str, original: str, clones: bskills.sources.GitClones) -> Option<str>
+priv fn installed_copy_problem(console: bskills.ui.Console, project: bskills.agents.Host, name: str, entry: bskills.lock.LocalLockEntry, commit: str, original: str, clones: bskills.sources.GitClones) -> Option<str>
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { bskills.core.Diag, std.sys.IoError, std.NotFound } {
     let warnings: Vec<bskills.core.Diag> = []
     let is_complete = bskills.sources.fetch_submodules(clones, original, bskills.sources.SubmoduleOptions { }, mut warnings)
-    for warning in warnings { ctx.console.warn(warning) }
+    for warning in warnings { console.warn(warning) }
     if !is_complete { std.sys.Stdio.eprintln(bskills.sources.SUBMODULES_FAILED_WARNING) }
     if bskills.sources.head_commit(original) != .Some(commit.clone()) { return .Some("the original installed commit cannot be verified") }
     let folder_in_repo = skill_folder_of(entry.skill_path ?? "")
@@ -150,7 +136,7 @@ priv fn Context.installed_copy_problem(ctx: Context, name: str, entry: bskills.l
         return .Some("the original installed contents cannot be verified")
     }
 
-    let host = ctx.host.clone()
+    let host = project.clone()
     host.cwd = bskills.utils.real_path(host.cwd)?
     let lock = bskills.lock.read_local_lock(host.cwd)?
     let is_unchanged = if lock.local_entry(name) is .Some(now) { is_same_install(now, entry) } else { false }
@@ -184,7 +170,7 @@ priv fn Context.installed_copy_problem(ctx: Context, name: str, entry: bskills.l
         if !is_inside(host.cwd, found.resolved_path) { return .Some("an install path resolves outside the project") }
         if found.kind == .Symlink {
             if path == canonical { return .Some("the canonical skill is a symlink") }
-            if found.target is .None || found.target != resolved_or_none(canonical) { return .Some("an agent link does not point to the canonical skill") }
+            if found.target is .None || found.target != real_path_or_none(canonical) { return .Some("an agent link does not point to the canonical skill") }
             continue
         }
         if found.kind != .Dir { return .Some("an install path is not a directory") }

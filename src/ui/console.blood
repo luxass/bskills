@@ -1,8 +1,9 @@
-/// What commands print and ask. Each line starts with two spaces and a mark; lines that belong to
-/// the one above have two more spaces. A blank line only separates parts, so little scrolls away.
+/// Where a command prints and asks: what decides its output, and the input that no prompt has used
+/// yet. `output.blood` has the lines that it prints.
 namespace bskills.ui
 
-/// Where a command prints and asks. Make one for each run and pass it on.
+/// Where a command prints and asks. Make one for each run and pass it on. The first four fields
+/// are its [[Output]]; they are fields here too, so that a command can set them.
 pub struct Console {
     pub palette: Palette,
     /// Only results, warnings, errors and questions.
@@ -20,149 +21,35 @@ pub fn new_console(args: Vec<str>) -> Console needs { std.sys.Env, std.sys.Stdio
     Console { palette: Palette { enabled: color_enabled(args) }, unread: [] }
 }
 
-/// Prints a result line, also when quiet. Fails when standard output is gone.
-pub fn Console.print_result(_console: Console, text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out("${text}\n")?
+/// What decides the output, without the input: for a function that only prints.
+pub fn Console.output(console: Console) -> Output {
+    Output { palette: console.palette, quiet: console.quiet, json: console.json, marks_warnings: console.marks_warnings }
 }
 
-/// Prints a plain line, unless quiet.
-pub fn Console.print_line(console: Console, text: str = "") needs { std.sys.Stdio } {
-    if !console.quiet { console.write(.Out, "${text}\n") }
+/// Makes the console print as `output` says. A command calls this once, before it prints.
+pub fn Console.print_as(mut console: Console, output: Output) {
+    console.palette = output.palette
+    console.quiet = output.quiet
+    console.json = output.json
+    console.marks_warnings = output.marks_warnings
 }
 
-/// Ends the output of a command.
-pub fn Console.outro(console: Console, message: str) needs { std.sys.Stdio } {
-    if !console.quiet { console.write_outro(message) }
-}
-
-priv fn Console.write_outro(console: Console, message: str) needs { std.sys.Stdio } {
-    console.write(.Out, "\n${indented(message)}\n")
-}
-
-/// Ends the output of a failed command; when quiet, on standard error and without the layout.
-pub fn Console.error_outro(console: Console, message: str) needs { std.sys.Stdio } {
-    if console.quiet { console.write(.Err, "${message}\n") } else { console.write_outro(message) }
-}
-
-/// Says that the user stopped the command.
-pub fn Console.cancel(console: Console, message: str) needs { std.sys.Stdio } {
-    console.marked(console.stream_when_quiet(), console.palette.red("✗"), message)
-}
-
-/// Standard error for a message that quiet output keeps.
-priv fn Console.stream_when_quiet(console: Console) -> OutputStream { if console.quiet { .Err } else { .Out } }
-
-pub fn Console.log_info(console: Console, message: str) needs { std.sys.Stdio } {
-    if !console.quiet { console.marked(.Out, console.palette.blue("•"), message) }
-}
-
-pub fn Console.log_message(console: Console, message: str) needs { std.sys.Stdio } {
-    if !console.quiet { console.marked(.Out, "", message) }
-}
-
-pub fn Console.log_step(console: Console, message: str) needs { std.sys.Stdio } {
-    if !console.quiet { console.marked(.Out, console.palette.green("✓"), message) }
-}
-
-pub fn Console.log_success(console: Console, message: str) needs { std.sys.Stdio } {
-    if !console.quiet { console.marked(.Out, console.palette.green("✓"), message) }
-}
-
-/// Also shown when quiet, on standard error.
-pub fn Console.log_warn(console: Console, message: str) needs { std.sys.Stdio } {
-    console.marked(console.stream_when_quiet(), console.palette.yellow("!"), message)
-}
-
-/// Also shown when quiet, on standard error.
-pub fn Console.log_error(console: Console, message: str) needs { std.sys.Stdio } {
-    console.marked(console.stream_when_quiet(), console.palette.red("✗"), message)
-}
-
-/// Prints the warning `d` on standard error.
-pub fn Console.warn(console: Console, d: bskills.core.Diag) needs { std.sys.Stdio } {
-    let text = console.palette.format_diag(d)
-    if console.marks_warnings { console.marked(.Err, console.palette.yellow("!"), text) } else { console.write(.Err, "${text}\n") }
-}
-
-/// More lines below an error. Also shown when quiet, on standard error.
-pub fn Console.diagnostic_detail(console: Console, message: str) needs { std.sys.Stdio } {
-    console.marked(console.stream_when_quiet(), "", message)
-}
-
-/// What the user is about to agree to. `required` shows it when quiet too.
-pub fn Console.confirmation_note(console: Console, message: str, title: str, required: bool) needs { std.sys.Stdio } {
-    if console.quiet && !required { return }
-    console.section(.Out, title, message)
-    console.print_line()
-}
-
-/// A security message. Also shown when quiet, on standard error.
-pub fn Console.security_note(console: Console, message: str, title: str) needs { std.sys.Stdio } {
-    console.section(console.stream_when_quiet(), title, message)
-}
-
-/// A title and lines that a question is about. Also shown when quiet, on standard error.
-pub fn Console.confirmation_lines(console: Console, title: str, lines: Vec<str>) needs { std.sys.Stdio } {
-    if console.quiet {
-        let all: Vec<str> = [title.clone()]
-        all.append_cloned(lines)
-        console.write(.Err, "${std.text.join(all, "\n")}\n")
-        return
-    }
-    console.log_info(title)
-    for line in lines { console.log_message(line) }
-}
-
-/// Says that an agent runs the command. `action` is `installing` or `removing`.
-pub fn Console.agent_detected_note(console: Console, agent_name: str, action: str) needs { std.sys.Stdio } {
-    let palette = console.palette
-    console.log_info("${palette.bg_cyan(palette.black(palette.bold(" ${agent_name} ")))} Agent detected — ${action} non-interactively")
-}
-
-/// A title with lines below it, unless quiet.
-pub fn Console.note(console: Console, message: str, title: str) needs { std.sys.Stdio, std.sys.Tty } {
-    if console.quiet { return }
-    let columns = screen_size().columns
-    let lines: Vec<str> = []
-    for line in message.split("\n") { lines.append_move(wrap_styled(line, if columns > 5 { columns - 4 } else { 1 })) }
-    console.section(.Out, title, std.text.join(lines, "\n"))
-    console.print_line()
-}
-
-/// A part of the output with a title of its own.
-priv fn Console.section(console: Console, stream: OutputStream, title: str, message: str) needs { std.sys.Stdio } {
-    let body = std.text.join(marked_lines("", message), "\n")
-    console.write(stream, "\n  ${console.palette.bold(title)}\n${body}\n")
-}
-
-@derive(Eq, Show, Copy)
-priv enum OutputStream { Out, Err }
-
-/// Writes progress text. A reader that has gone away is no reason to stop the command.
-priv fn write_progress(stream: OutputStream, text: str) needs { std.sys.Stdio } {
-    try {
-        match stream {
-            .Out => std.sys.Stdio.write_out(text)?,
-            .Err => std.sys.Stdio.write_err_bytes(text)?,
-        }
-    } catch { std.sys.IoError { .. } => {} }
-}
-
-priv fn Console.write(console: Console, stream: OutputStream, text: str) needs { std.sys.Stdio } {
-    write_progress(if console.json { .Err } else { stream }, text)
-}
-
-/// `message` with `mark` at its first line. "" as the mark indents all of it.
-priv fn Console.marked(console: Console, stream: OutputStream, mark: str, message: str) needs { std.sys.Stdio } {
-    console.write(stream, "${std.text.join(marked_lines(mark, message), "\n")}\n")
-}
-
-priv fn marked_lines(mark: str, message: str) -> Vec<str> {
-    let start = if mark == "" { "    " } else { "  ${mark} " }
-    let lines: Vec<str> = []
-    for line in message.split("\n") {
-        lines.push(if line == "" { "" } else { "${start}${line}" })
-        start = "    "
-    }
-    lines
-}
+// The console prints as its output does. See `output.blood` for what each of these prints.
+pub fn Console.print_result(console: Console, text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { console.output().print_result(text)? }
+pub fn Console.print_line(console: Console, text: str = "") needs { std.sys.Stdio } { console.output().print_line(text) }
+pub fn Console.outro(console: Console, message: str) needs { std.sys.Stdio } { console.output().outro(message) }
+pub fn Console.error_outro(console: Console, message: str) needs { std.sys.Stdio } { console.output().error_outro(message) }
+pub fn Console.cancel(console: Console, message: str) needs { std.sys.Stdio } { console.output().cancel(message) }
+pub fn Console.log_info(console: Console, message: str) needs { std.sys.Stdio } { console.output().log_info(message) }
+pub fn Console.log_message(console: Console, message: str) needs { std.sys.Stdio } { console.output().log_message(message) }
+pub fn Console.log_step(console: Console, message: str) needs { std.sys.Stdio } { console.output().log_step(message) }
+pub fn Console.log_success(console: Console, message: str) needs { std.sys.Stdio } { console.output().log_success(message) }
+pub fn Console.log_warn(console: Console, message: str) needs { std.sys.Stdio } { console.output().log_warn(message) }
+pub fn Console.log_error(console: Console, message: str) needs { std.sys.Stdio } { console.output().log_error(message) }
+pub fn Console.warn(console: Console, d: bskills.core.Diag) needs { std.sys.Stdio } { console.output().warn(d) }
+pub fn Console.diagnostic_detail(console: Console, message: str) needs { std.sys.Stdio } { console.output().diagnostic_detail(message) }
+pub fn Console.confirmation_note(console: Console, message: str, title: str, required: bool) needs { std.sys.Stdio } { console.output().confirmation_note(message, title, required) }
+pub fn Console.security_note(console: Console, message: str, title: str) needs { std.sys.Stdio } { console.output().security_note(message, title) }
+pub fn Console.confirmation_lines(console: Console, title: str, lines: Vec<str>) needs { std.sys.Stdio } { console.output().confirmation_lines(title, lines) }
+pub fn Console.agent_detected_note(console: Console, agent_name: str, action: str) needs { std.sys.Stdio } { console.output().agent_detected_note(agent_name, action) }
+pub fn Console.note(console: Console, message: str, title: str) needs { std.sys.Stdio, std.sys.Tty } { console.output().note(message, title) }
