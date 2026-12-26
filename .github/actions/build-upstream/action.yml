@@ -1,0 +1,34 @@
+name: Build upstream
+description: Builds the upstream skills CLI at the commit that bskills follows, and sets UPSTREAM_CLI to its entry file.
+
+runs:
+  using: composite
+  steps:
+    - id: pin
+      shell: bash
+      # The commit that bskills follows; see AGENTS.md.
+      run: echo "commit=cf40f6eb937e8ec9212250622e95d59b276f6802" >>"$GITHUB_OUTPUT"
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: 24
+        package-manager-cache: false
+    - id: cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        # Outside the checkout: Blood refuses a package folder that holds symbolic links, as node_modules does.
+        path: ${{ runner.temp }}/upstream
+        key: upstream-${{ runner.os }}-${{ runner.arch }}-node24-${{ steps.pin.outputs.commit }}
+    - if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        UPSTREAM_COMMIT: ${{ steps.pin.outputs.commit }}
+      run: |
+        git init -q "$RUNNER_TEMP/upstream"
+        cd "$RUNNER_TEMP/upstream"
+        git fetch -q --depth 1 https://github.com/vercel-labs/skills.git "$UPSTREAM_COMMIT"
+        git checkout -q FETCH_HEAD
+        corepack enable
+        pnpm install --frozen-lockfile --ignore-scripts
+        pnpm build
+    - shell: bash
+      run: echo "UPSTREAM_CLI=$RUNNER_TEMP/upstream/bin/cli.mjs" >>"$GITHUB_ENV"
