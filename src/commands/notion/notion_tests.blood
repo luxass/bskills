@@ -1,12 +1,15 @@
 namespace bskills.commands
 
 /// Notion's `ntn`, which answers a call with the text of the first of `replies` whose name is in the
-/// arguments, and fails without one. It writes its calls to `/ntn.log`.
+/// arguments, and fails without one. Calls can run at once, so each one claims a folder `/ntn-calls/<n>`
+/// of its own: creating a folder that exists fails.
 priv layer FakeNtn(replies: Vec<(str, str)>): std.sys.Process needs { std.sys.Process, std.sys.Fs } {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
         let call = std.text.join(cmd.args, " ")
-        let before: Option<str> = try std.sys.Fs.read_text("/ntn.log")
-        std.sys.Fs.write("/ntn.log", std.bytes.of_str("${before ?? ""}${call}\n"))?
+        std.sys.Fs.make_dir_all("/ntn-calls")?
+        let n: u64 = 0
+        while (try std.sys.Fs.create_dir("/ntn-calls/${n}")) is .Err(_) { n += 1 }
+        std.sys.Fs.write("/ntn-calls/${n}/call", std.bytes.of_str(call))?
         for (name, text) in replies {
             if call.contains(name) { return std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: text.clone(), stderr: "" } }
         }
@@ -17,8 +20,12 @@ priv layer FakeNtn(replies: Vec<(str, str)>): std.sys.Process needs { std.sys.Pr
 }
 
 priv fn ntn_calls() -> Vec<str> needs { std.sys.Fs } {
-    let log: Option<str> = try std.sys.Fs.read_text("/ntn.log")
-    [line.clone() for line in std.text.split(log ?? "", "\n") if line != ""]
+    let calls: Vec<str> = []
+    loop {
+        let call: Option<str> = try std.sys.Fs.read_text("/ntn-calls/${calls.len()}/call")
+        let .Some(text) = call else { return calls }
+        calls.push(text)
+    }
 }
 
 priv fn pack_json(id: str, name: str, digit: str) -> str { "{\"id\":\"${id}\",\"name\":\"${name}\",\"description\":\"\",\"version_id\":\"${digit.repeat(64)}\"}" }

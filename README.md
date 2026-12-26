@@ -17,6 +17,7 @@ Blood and its TLS are pre-alpha and unaudited. GitHub tokens pass through that T
 You need Blood 0.0.23, Clang 16 or later, and git:
 
 ```sh
+blood pkg fetch
 blood check
 blood test
 blood build bskills.main -o ./bskills

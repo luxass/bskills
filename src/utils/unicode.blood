@@ -74,13 +74,15 @@ pub fn to_lowercase(text: str) -> str {
 /// The position of `cp`'s combining class among all classes, or 0 for a starter.
 priv fn combining_rank(cp: u32) -> u32 {
     if cp < 0x300 { return 0 }
+    // A slice: in a dev build on macOS, each `COMBINING_RANK[i]` copies the whole table.
+    let table: [u32] = COMBINING_RANK
     let lo: u64 = 0
-    let hi = COMBINING_RANK.len() / 3
+    let hi = table.len() / 3
     while lo < hi {
         let mid = (lo + hi) / 2
-        if cp > COMBINING_RANK[mid * 3 + 1] { lo = mid + 1 } else { hi = mid }
+        if cp > table[mid * 3 + 1] { lo = mid + 1 } else { hi = mid }
     }
-    if lo * 3 < COMBINING_RANK.len() && COMBINING_RANK[lo * 3] <= cp { COMBINING_RANK[lo * 3 + 2] } else { 0 }
+    if lo * 3 < table.len() && table[lo * 3] <= cp { table[lo * 3 + 2] } else { 0 }
 }
 
 /// Appends the canonical decomposition of `cp`.
@@ -92,18 +94,19 @@ priv fn push_decomposed(mut out: Vec<u32>, cp: u32) {
         if s % 28 != 0 { out.push(0x11a7 + s % 28) }
         return
     }
+    let table: [u32] = DECOMPOSE
     let lo: u64 = 0
-    let hi = DECOMPOSE.len() / 5
+    let hi = table.len() / 5
     while lo < hi {
         let mid = (lo + hi) / 2
-        if DECOMPOSE[mid * 5] < cp { lo = mid + 1 } else { hi = mid }
+        if table[mid * 5] < cp { lo = mid + 1 } else { hi = mid }
     }
-    if lo * 5 >= DECOMPOSE.len() || DECOMPOSE[lo * 5] != cp {
+    if lo * 5 >= table.len() || table[lo * 5] != cp {
         out.push(cp)
         return
     }
     for k in 1..5 {
-        let part = DECOMPOSE[lo * 5 + k]
+        let part = table[lo * 5 + k]
         if part != 0 { out.push(part) }
     }
 }
@@ -116,14 +119,15 @@ priv fn composed(a: u32, b: u32) -> Option<u32> {
     if a >= 0xac00 && a <= 0xd7a3 && (a - 0xac00) % 28 == 0 && b > 0x11a7 && b < 0x11c3 {
         return .Some(a + b - 0x11a7)
     }
+    let table: [u32] = COMPOSE
     let lo: u64 = 0
-    let hi = COMPOSE.len() / 3
+    let hi = table.len() / 3
     while lo < hi {
         let mid = (lo + hi) / 2
-        let first = COMPOSE[mid * 3]
-        if first < a || (first == a && COMPOSE[mid * 3 + 1] < b) { lo = mid + 1 } else { hi = mid }
+        let first = table[mid * 3]
+        if first < a || (first == a && table[mid * 3 + 1] < b) { lo = mid + 1 } else { hi = mid }
     }
-    if lo * 3 < COMPOSE.len() && COMPOSE[lo * 3] == a && COMPOSE[lo * 3 + 1] == b { .Some(COMPOSE[lo * 3 + 2]) } else { .None }
+    if lo * 3 < table.len() && table[lo * 3] == a && table[lo * 3 + 1] == b { .Some(table[lo * 3 + 2]) } else { .None }
 }
 
 /// `text` in Unicode Normalization Form C.
