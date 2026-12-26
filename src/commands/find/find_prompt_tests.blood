@@ -273,7 +273,7 @@ test "installs an interactive search result from its repository when source is a
         // The `y` after Enter is for the next prompt.
         provide { PromptUser([("Start typing", "testing"), ("❯ ", "\ry")]) } {
             let ctx = new_context(["--no-color"], "/", "1.0.0")?
-            let .Picked { skill } = find_skills(mut ctx, ["--no-config"])? else { fail std.NotFound { } }
+            let .Some(skill) = search_and_pick(mut ctx.console, mut ctx.telemetry, .None)? else { fail std.NotFound { } }
             assert picked_add_args(skill, ["--no-config"]) == ["--skill=testing", "--no-config", "--", "owner/repo"]
             assert ctx.console.take_key() == .Some(.Text { text: "y" })
             let out = std.sys.Stdio.Capture.stdout_text()?
@@ -287,7 +287,7 @@ test "cancels the debounce before a search starts" {
     provide { std.sys.MemFs, std.sys.Env.Fixed(use_env()?), std.sys.Clock.Live, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
         provide { PromptUser([("Start typing", "re\x03")]) } {
             let ctx = new_context(["--no-color"], "/", "1.0.0")?
-            assert find_skills(mut ctx, [])? == .Done { status: 0 }
+            assert search_and_pick(mut ctx.console, mut ctx.telemetry, .None)? is .None
             assert std.sys.Stdio.Capture.stdout_text()?.contains("Searching…")
             assert std.sys.Stdio.Capture.stdout_text()?.contains("Search cancelled")
             assert http.ClientStubCtrl.requests().len() == 0
@@ -305,7 +305,7 @@ test "closes the prompt before a late answer and starts no more requests" {
                 provide { SilentServer(answered) } {
                     let ctx = new_context(["--no-color"], "/", "1.0.0")?
                     let started = std.sys.Clock.now()
-                    assert find_skills(mut ctx, [])? == .Done { status: 0 }
+                    assert search_and_pick(mut ctx.console, mut ctx.telemetry, .None)? is .None
                     assert std.sys.Clock.now() - started < 10_000 * NS_PER_MS
                     let parts = std.sys.Stdio.Capture.stdout_text()?.split("<asked>")
                     assert parts.len() == count + 1

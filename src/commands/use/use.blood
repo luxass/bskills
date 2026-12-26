@@ -6,7 +6,7 @@ pub fn run_use(mut ctx: Context, args: Vec<str>) -> u8 needs { CommandServices }
     use_with_spawner(mut ctx, args, spawn_on_terminal)?
 }
 
-/// [[run_use]] with `spawn` to start the agent.
+/// [[run_use]] with `spawn` to start the agent, so that a test can start none.
 priv fn use_with_spawner(mut ctx: Context, args: Vec<str>, spawn: |Vec<str>| -> Result<std.sys.Exit, std.sys.IoError> from {}) -> u8
     needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
     let options = parse_use_options(args)
@@ -29,23 +29,10 @@ priv fn use_with_spawner(mut ctx: Context, args: Vec<str>, spawn: |Vec<str>| -> 
     }
     if agent is .Some(spec) && spec.use_command is .None { fail agent_unsupported(spec) }
 
-    let source = UseSource { clones: bskills.sources.GitClones.new() }
-    source.clones.submodules = ctx.policy.submodules
-    let prepared: Option<MaterializedUseSkill> = try { ctx.prepare_use_skill(mut source, options, agent)? } catch {
-        bskills.core.Diag { code, why, fix } => {
-            source.cleanup()
-            fail bskills.core.Diag { code, why, fix }
-        },
-        std.sys.IoError { kind, path } => {
-            source.cleanup()
-            fail std.sys.IoError { kind, path }
-        },
-    }
-    // The agent may run for hours, so the clone goes before it starts.
-    source.cleanup()
-    let .Some(skill) = prepared else { return 0 }
+    let audience = UseAudience { agent, is_run_by_agent: ctx.running_agent is .Some(_) }
+    let .Some(skill) = prepare_use_skill(mut ctx.console, ctx.host, ctx.config, ctx.policy, ctx.telemetry, mut ctx.github, options, audience)? else { return 0 }
     let prompt = build_use_prompt(skill)
-    let .Some(spec) = agent else {
+    let .Some(spec) = audience.agent else {
         std.sys.Stdio.write_out(prompt)?
         return 0
     }
@@ -53,12 +40,20 @@ priv fn use_with_spawner(mut ctx: Context, args: Vec<str>, spawn: |Vec<str>| -> 
 }
 
 /// Finds the skill and copies it to its own temp folder. `.None` means that the user declined it.
-priv fn Context.prepare_use_skill(mut ctx: Context, mut source: UseSource, options: UseOptions, agent: Option<bskills.agents.AgentSpec>) -> Option<MaterializedUseSkill>
-    needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
-    let .Some(skill) = ctx.resolve_use_skill(mut source, options, agent)? else { return .None }
+/// The clone or download is gone when this returns, also after a failure: the agent may run for
+/// hours.
+priv fn prepare_use_skill(
+    mut console: bskills.ui.Console, host: bskills.agents.Host, config: bskills.config.SkillsConfig, policy: bskills.config.RuntimePolicy, telemetry: bskills.utils.Telemetry,
+    mut github: bskills.sources.GitHubApi, options: UseOptions, audience: UseAudience,
+) -> Option<MaterializedUseSkill> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.sys.Random, http.Client, std.tasks.Tasks }
+    fails { bskills.core.Diag, std.sys.IoError } {
+    let source = UseSource { clones: bskills.sources.GitClones.new() }
+    source.clones.submodules = policy.submodules
+    defer source.cleanup()
+    let .Some(skill) = resolve_use_skill(mut console, config, policy, telemetry, mut github, mut source, options, audience)? else { return .None }
     let warnings: Vec<bskills.core.Diag> = []
-    let materialized = try materialize_use_skill(skill, ctx.host, source.clones.roots, mut warnings)
-    for warning in warnings { ctx.console.warn(warning) }
+    let materialized = try materialize_use_skill(skill, host, source.clones.roots, mut warnings)
+    for warning in warnings { console.warn(warning) }
     .Some(materialized?)
 }
 
