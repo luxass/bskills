@@ -58,7 +58,9 @@ priv fn default_config_value(key: ConfigKey) -> std.json.Value {
         .Duplicates => bskills.lock.json_text(name_of(DUPLICATES_NAMES, DuplicatesPolicy.First)),
         .Symlinks => bskills.lock.json_text(name_of(SYMLINKS_NAMES, SymlinksPolicy.Follow)),
         .GitSubmodules => bskills.lock.json_text(name_of(SUBMODULES_NAMES, SubmodulesPolicy.SameHost)),
-        .Telemetry | .Lockfile | .Audit | .AuditEnabled => .Bool(true),
+        // Upstream sends events unless told not to. bskills asks first.
+        .Telemetry => .Bool(false),
+        .Lockfile | .Audit | .AuditEnabled => .Bool(true),
         .FullDepth | .IncludeInternal | .GitVerifiedOnly => .Bool(false),
         .GitMinimumAge => std.json.Value.from_u64(0),
         .MaxIndexSize => bskills.lock.json_text("1MiB"),

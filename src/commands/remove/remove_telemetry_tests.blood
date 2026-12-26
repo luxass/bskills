@@ -64,6 +64,7 @@ test "still reports when telemetry is enabled" {
         let root = td.path().clone()
         use_temp_home(root, path)?
         lock_reported(root, [("a", "owner/repo", "github")])?
+        write_file("$root/.config/skills/config.yaml", "telemetry: true\n")?
         assert cli(root, ["remove", "a", "-y"])?.status == 0
         let sent = urls_from(TELEMETRY)
         assert sent.len() == 1
