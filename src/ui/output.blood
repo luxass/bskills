@@ -1,0 +1,163 @@
+/// How a command prints. Each line starts with two spaces and a mark; lines that belong to the one
+/// above have two more spaces. A blank line only separates parts, so little scrolls away.
+namespace bskills.ui
+
+/// What decides where and how a line is printed. A function that only prints takes this; one that
+/// also asks takes the [[Console]], which adds the input to it.
+@derive(Eq, Show, Copy)
+pub struct Output {
+    pub palette: Palette,
+    /// Only results, warnings, errors and questions.
+    pub quiet: bool = false,
+    /// Standard output is for one JSON value; everything else goes to standard error.
+    pub json: bool = false,
+    /// Warnings get a mark and line up with the other lines of the command.
+    pub marks_warnings: bool = false,
+}
+
+/// Prints a result line, also when quiet. Fails when standard output is gone.
+pub fn Output.print_result(_out: Output, text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${text}\n")?
+}
+
+/// Prints a plain line, unless quiet.
+pub fn Output.print_line(out: Output, text: str = "") needs { std.sys.Stdio } {
+    if !out.quiet { out.write(.Out, "${text}\n") }
+}
+
+/// Ends the output of a command.
+pub fn Output.outro(out: Output, message: str) needs { std.sys.Stdio } {
+    if !out.quiet { out.write_outro(message) }
+}
+
+priv fn Output.write_outro(out: Output, message: str) needs { std.sys.Stdio } {
+    out.write(.Out, "\n${indented(message)}\n")
+}
+
+/// Ends the output of a failed command; when quiet, on standard error and without the layout.
+pub fn Output.error_outro(out: Output, message: str) needs { std.sys.Stdio } {
+    if out.quiet { out.write(.Err, "${message}\n") } else { out.write_outro(message) }
+}
+
+/// Says that the user stopped the command.
+pub fn Output.cancel(out: Output, message: str) needs { std.sys.Stdio } {
+    out.marked(out.stream_when_quiet(), out.palette.red("✗"), message)
+}
+
+/// Standard error for a message that quiet output keeps.
+priv fn Output.stream_when_quiet(out: Output) -> OutputStream { if out.quiet { .Err } else { .Out } }
+
+pub fn Output.log_info(out: Output, message: str) needs { std.sys.Stdio } {
+    if !out.quiet { out.marked(.Out, out.palette.blue("•"), message) }
+}
+
+pub fn Output.log_message(out: Output, message: str) needs { std.sys.Stdio } {
+    if !out.quiet { out.marked(.Out, "", message) }
+}
+
+pub fn Output.log_step(out: Output, message: str) needs { std.sys.Stdio } {
+    if !out.quiet { out.marked(.Out, out.palette.green("✓"), message) }
+}
+
+pub fn Output.log_success(out: Output, message: str) needs { std.sys.Stdio } {
+    if !out.quiet { out.marked(.Out, out.palette.green("✓"), message) }
+}
+
+/// Also shown when quiet, on standard error.
+pub fn Output.log_warn(out: Output, message: str) needs { std.sys.Stdio } {
+    out.marked(out.stream_when_quiet(), out.palette.yellow("!"), message)
+}
+
+/// Also shown when quiet, on standard error.
+pub fn Output.log_error(out: Output, message: str) needs { std.sys.Stdio } {
+    out.marked(out.stream_when_quiet(), out.palette.red("✗"), message)
+}
+
+/// Prints the warning `d` on standard error.
+pub fn Output.warn(out: Output, d: bskills.core.Diag) needs { std.sys.Stdio } {
+    let text = out.palette.format_diag(d)
+    if out.marks_warnings { out.marked(.Err, out.palette.yellow("!"), text) } else { out.write(.Err, "${text}\n") }
+}
+
+/// More lines below an error. Also shown when quiet, on standard error.
+pub fn Output.diagnostic_detail(out: Output, message: str) needs { std.sys.Stdio } {
+    out.marked(out.stream_when_quiet(), "", message)
+}
+
+/// What the user is about to agree to. `required` shows it when quiet too.
+pub fn Output.confirmation_note(out: Output, message: str, title: str, required: bool) needs { std.sys.Stdio } {
+    if out.quiet && !required { return }
+    out.section(.Out, title, message)
+    out.print_line()
+}
+
+/// A security message. Also shown when quiet, on standard error.
+pub fn Output.security_note(out: Output, message: str, title: str) needs { std.sys.Stdio } {
+    out.section(out.stream_when_quiet(), title, message)
+}
+
+/// A title and lines that a question is about. Also shown when quiet, on standard error.
+pub fn Output.confirmation_lines(out: Output, title: str, lines: Vec<str>) needs { std.sys.Stdio } {
+    if out.quiet {
+        let all: Vec<str> = [title.clone()]
+        all.append_cloned(lines)
+        out.write(.Err, "${std.text.join(all, "\n")}\n")
+        return
+    }
+    out.log_info(title)
+    for line in lines { out.log_message(line) }
+}
+
+/// Says that an agent runs the command. `action` is `installing` or `removing`.
+pub fn Output.agent_detected_note(out: Output, agent_name: str, action: str) needs { std.sys.Stdio } {
+    let palette = out.palette
+    out.log_info("${palette.bg_cyan(palette.black(palette.bold(" ${agent_name} ")))} Agent detected — ${action} non-interactively")
+}
+
+/// A title with lines below it, unless quiet.
+pub fn Output.note(out: Output, message: str, title: str) needs { std.sys.Stdio, std.sys.Tty } {
+    if out.quiet { return }
+    let columns = screen_size().columns
+    let lines: Vec<str> = []
+    for line in message.split("\n") { lines.append_move(wrap_styled(line, if columns > 5 { columns - 4 } else { 1 })) }
+    out.section(.Out, title, std.text.join(lines, "\n"))
+    out.print_line()
+}
+
+/// A part of the output with a title of its own.
+priv fn Output.section(out: Output, stream: OutputStream, title: str, message: str) needs { std.sys.Stdio } {
+    let body = std.text.join(marked_lines("", message), "\n")
+    out.write(stream, "\n  ${out.palette.bold(title)}\n${body}\n")
+}
+
+@derive(Eq, Show, Copy)
+priv enum OutputStream { Out, Err }
+
+/// Writes progress text. A reader that has gone away is no reason to stop the command.
+priv fn write_progress(stream: OutputStream, text: str) needs { std.sys.Stdio } {
+    try {
+        match stream {
+            .Out => std.sys.Stdio.write_out(text)?,
+            .Err => std.sys.Stdio.write_err_bytes(text)?,
+        }
+    } catch { std.sys.IoError { .. } => {} }
+}
+
+priv fn Output.write(out: Output, stream: OutputStream, text: str) needs { std.sys.Stdio } {
+    write_progress(if out.json { .Err } else { stream }, text)
+}
+
+/// `message` with `mark` at its first line. "" as the mark indents all of it.
+priv fn Output.marked(out: Output, stream: OutputStream, mark: str, message: str) needs { std.sys.Stdio } {
+    out.write(stream, "${std.text.join(marked_lines(mark, message), "\n")}\n")
+}
+
+priv fn marked_lines(mark: str, message: str) -> Vec<str> {
+    let start = if mark == "" { "    " } else { "  ${mark} " }
+    let lines: Vec<str> = []
+    for line in message.split("\n") {
+        lines.push(if line == "" { "" } else { "${start}${line}" })
+        start = "    "
+    }
+    lines
+}

@@ -11,9 +11,9 @@ pub struct Spinner {
     priv text: str = "",
 }
 
-pub fn Console.spinner(console: Console) -> Spinner {
-    Spinner { silent: console.quiet || console.json, palette: console.palette }
-}
+pub fn Output.spinner(out: Output) -> Spinner { Spinner { silent: out.quiet || out.json, palette: out.palette } }
+
+pub fn Console.spinner(console: Console) -> Spinner { console.output().spinner() }
 
 /// A spinner that shows nothing, for work in the background.
 pub fn Console.silent_spinner(console: Console) -> Spinner { Spinner { silent: true, palette: console.palette } }
