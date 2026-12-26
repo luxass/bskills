@@ -87,19 +87,14 @@ priv fn print_prune_tip(console: bskills.ui.Console) needs { std.sys.Stdio } {
 }
 
 /// Removes `name` as `bskills remove` does. A copy that must be removed and cannot be fails the run.
-///
-/// `Context.remove_for_update` of the remove command still takes a `Context`, so one is made here
-/// of the values. Call the function of values instead once that command has one.
 priv fn remove_deleted_skill(
     console: bskills.ui.Console, host: bskills.agents.Host, github: bskills.sources.GitHubApi, mut telemetry: bskills.utils.Telemetry, job: ScopeJob, mut log: ScopeLog,
     name: str, failed_copy: FailedCopyRule,
 ) needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
     console.print_line("${console.palette.start_dim()}Removing${console.palette.reset()} ${bskills.skills.sanitize_metadata(name)}…")
-    let ctx = Context {
-        console: console.clone(), host: host.clone(), config: job.config.clone(), policy: job.policy.clone(), checkouts: Checkouts.new(),
-        running_agent: job.running_agent.clone(), version: telemetry.version.clone(), telemetry: telemetry.clone(), github: github.clone(),
-    }
-    // The events of the removal belong to this run.
-    defer { telemetry = ctx.telemetry.clone() }
-    if ctx.remove_for_update(name, job.global, failed_copy)? != 0 { log.has_removal_error = true }
+    // The removal asks nothing, so it gets its own console and client and leaves the caller's as they are.
+    let own_console = console.clone()
+    let own_github = github.clone()
+    let status = remove_for_update(mut own_console, host, job.config, job.running_agent, mut telemetry, mut own_github, name, job.global, failed_copy)?
+    if status != 0 { log.has_removal_error = true }
 }

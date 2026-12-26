@@ -84,7 +84,8 @@ pub fn run_install(mut ctx: Context, args: Vec<str>, lock_only: bool) -> u8 need
         ctx.console.log_info("${skill_count_text(ctx.console.palette, plan.package_skills.len())} from node_modules")
         let failure: Option<str> = .None
         try {
-            let synced = ctx.sync_skills(SyncOptions { dry_run: options.dry_run, frozen_lockfile: .Some(frozen), yes: true, agents: plan.agents.clone(), copy: options.copy })?
+            let wanted = SyncOptions { dry_run: options.dry_run, frozen_lockfile: .Some(frozen), yes: true, agents: plan.agents.clone(), copy: options.copy }
+            let synced = sync_project(mut ctx.console, ctx.host, ctx.config, ctx.running_agent, mut ctx.github, ctx.policy, mut ctx.checkouts, mut ctx.telemetry, wanted)?
             if synced != 0 { outcome.has_errors = true }
         } catch {
             std.sys.IoError { kind, path } => failure = .Some(io_diag(kind, path).why),

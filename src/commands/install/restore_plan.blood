@@ -84,10 +84,6 @@ pub fn skill_names_text(palette: bskills.ui.Palette, names: Vec<str>) -> str {
     std.text.join([palette.cyan(bskills.skills.sanitize_metadata(name)) for name in names], ", ")
 }
 
-/// `sync` still calls this with its `Context`. Remove it when that command calls
-/// [[skill_names_text]].
-pub fn Context.skill_names_text(ctx: Context, names: Vec<str>) -> str { skill_names_text(ctx.console.palette, names) }
-
 priv fn skill_count_text(palette: bskills.ui.Palette, count: u64) -> str {
     "${palette.cyan("${count}")} ${if count == 1 { "skill" } else { "skills" }}"
 }

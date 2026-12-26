@@ -131,5 +131,5 @@ pub fn update_scope(
 /// Unlinks the symlinks in legacy agent folders that lead to the shared copies of updated skills.
 priv fn clean_updated_legacy_links(host: bskills.agents.Host, job: ScopeJob, log: ScopeLog) needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag, std.sys.IoError } {
     if !job.applies() { return }
-    let _ = cleanup_legacy_skill_dirs(host, log.updated_names, job.global)?
+    let _ = unlink_legacy_links(host, log.updated_names, job.global)
 }

@@ -146,9 +146,3 @@ pub fn unlink_legacy_links(host: bskills.agents.Host, names: Vec<str>, global: b
     if names.len() == 0 { return MigrationResult {} }
     execute_migration_plan(host, plan_legacy_migration(host, global, .LinksOf(names.clone())))
 }
-
-/// The old name of [[unlink_legacy_links]], which `update` still calls. It never fails.
-pub fn cleanup_legacy_skill_dirs(host: bskills.agents.Host, names: Vec<str>, global: bool) -> MigrationResult
-    needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag, std.sys.IoError } {
-    unlink_legacy_links(host, names, global)
-}

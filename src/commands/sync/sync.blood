@@ -12,12 +12,6 @@ pub fn run_sync(mut ctx: Context, args: Vec<str>) -> u8 needs { CommandServices 
     sync_project(mut ctx.console, ctx.host, ctx.config, ctx.running_agent, mut ctx.github, ctx.policy, mut ctx.checkouts, mut ctx.telemetry, options)?
 }
 
-/// The old way to call [[sync_project]], which `install` still uses. It has set
-/// `console.marks_warnings` already.
-pub fn Context.sync_skills(mut ctx: Context, options: SyncOptions) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
-    sync_project(mut ctx.console, ctx.host, ctx.config, ctx.running_agent, mut ctx.github, ctx.policy, mut ctx.checkouts, mut ctx.telemetry, options)?
-}
-
 /// Syncs the project: plans, asks, and carries the plan out. Answers the exit status.
 pub fn sync_project(
     mut console: bskills.ui.Console, host: bskills.agents.Host, config: bskills.config.SkillsConfig, running_agent: Option<str>,

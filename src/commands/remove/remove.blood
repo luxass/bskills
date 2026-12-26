@@ -106,10 +106,6 @@ pub fn remove_for_update(
     remove_requested(mut console, host, config, running_agent, mut telemetry, mut github, request, mut rows)?
 }
 
-/// The old way to call [[remove_for_update]], which `update` still uses.
-pub fn Context.remove_for_update(mut ctx: Context, name: str, global: bool, failed_copy: FailedCopyRule) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
-    remove_for_update(mut ctx.console, ctx.host, ctx.config, ctx.running_agent, mut ctx.telemetry, mut ctx.github, name, global, failed_copy)?
-}
 
 /// A removal that ended before it changed anything, because it was refused, was cancelled, or had
 /// nothing to do. The reason is already printed.
