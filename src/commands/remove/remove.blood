@@ -149,7 +149,7 @@ priv fn choose_removal(
     let found = scan_removable_skills(console, host, request.global)?
     let named = named_removals(console, request, found, mut rows)?
     let targets = removal_agents(console, config, request.agents, mut rows)?
-    let skills = choose_skills(mut console, request, found, named, mut rows)?
+    let skills = choose_skills_to_remove(mut console, request, found, named, mut rows)?
     check_removals(console, host, request, found, skills, mut rows)?
     if targets.len() == 0 { fail RemoveEnded { status: refuse(console, remove_no_target_agents(), mut rows) } }
     if !yes { confirm_removals(mut console, skills)? }
@@ -204,7 +204,7 @@ priv fn removal_agents(console: bskills.ui.Console, config: bskills.config.Skill
 }
 
 /// The skills to remove: the `named` ones, or the answer to a question when none are named.
-priv fn choose_skills(mut console: bskills.ui.Console, request: RemoveRequest, found: RemovableSkills, named: Vec<str>, mut rows: Vec<std.json.Value>) -> Vec<str>
+priv fn choose_skills_to_remove(mut console: bskills.ui.Console, request: RemoveRequest, found: RemovableSkills, named: Vec<str>, mut rows: Vec<std.json.Value>) -> Vec<str>
     needs { std.sys.Stdio, std.sys.Tty } fails { RemoveEnded } {
     let palette = console.palette
     if request.all {
