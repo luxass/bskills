@@ -1,5 +1,5 @@
-/// Security audits of skills, read from skills.sh. Mirrors upstream's `src/security/audit.ts`.
-/// Audits are advice: when they cannot be read, a command goes on without them.
+/// Security audits of skills, read from skills.sh. Audits are advice: when they cannot be read, a
+/// command goes on without them.
 namespace bskills.security
 
 priv const AUDIT_URL: str = "https://www.skills.sh/tele/audit"
@@ -11,22 +11,29 @@ pub const DEFAULT_AUDIT_TIMEOUT_MS: u64 = 3000
 /// The most bytes of an audit response that are read.
 priv const MAX_AUDIT_RESPONSE_BYTES: u64 = 4_194_304
 
-/// A company that audits skills. `key` names it in audit data, and `slug` in URLs.
-@derive(Eq, Show)
-pub struct AuditProvider {
-    pub key: str,
-    pub short_label: str,
-    pub label: str,
-    pub slug: str,
-}
+/// A company that audits skills.
+@derive(Eq, Show, Copy)
+pub enum AuditProvider { Gen, Socket, Snyk }
 
 /// The audit companies, in the order that they are shown.
-pub fn audit_providers() -> Vec<AuditProvider> {
-    [
-        AuditProvider { key: "ath", short_label: "Gen", label: "Gen Agent Trust Hub", slug: "agent-trust-hub" },
-        AuditProvider { key: "socket", short_label: "Socket", label: "Socket", slug: "socket" },
-        AuditProvider { key: "snyk", short_label: "Snyk", label: "Snyk", slug: "snyk" },
-    ]
+priv const AUDIT_PROVIDERS: [AuditProvider; 3] = [.Gen, .Socket, .Snyk]
+
+/// The name of the provider in audit data.
+pub fn AuditProvider.key(provider: AuditProvider) -> str {
+    match provider { .Gen => "ath", .Socket => "socket", .Snyk => "snyk" }
+}
+
+/// The name of the provider in URLs.
+pub fn AuditProvider.slug(provider: AuditProvider) -> str {
+    match provider { .Gen => "agent-trust-hub", .Socket => "socket", .Snyk => "snyk" }
+}
+
+pub fn AuditProvider.label(provider: AuditProvider) -> str {
+    match provider { .Gen => "Gen Agent Trust Hub", .Socket => "Socket", .Snyk => "Snyk" }
+}
+
+pub fn AuditProvider.short_label(provider: AuditProvider) -> str {
+    match provider { .Gen => "Gen", .Socket => "Socket", .Snyk => "Snyk" }
 }
 
 /// What one provider says about a skill. All text comes from the server and is not sanitized.
@@ -74,39 +81,6 @@ priv struct AuditDetails {
     priv audits: Vec<AuditDetail>,
 }
 
-/// A problem that one provider reports. Its text is safe to print.
-@derive(Eq, Show)
-pub struct AuditFinding {
-    pub provider_key: str,
-    pub provider: str,
-    /// Such as `Socket: 2 alerts`.
-    pub short_summary: str,
-    /// Such as `FAIL · HIGH`.
-    pub label: str,
-    pub status: str,
-    pub severity: str,
-    pub summary: str,
-    pub categories: Vec<str>,
-    /// Empty when the repository is not known.
-    pub review_url: str,
-}
-
-/// A skill that at least one provider flags.
-@derive(Eq, Show)
-pub struct FlaggedSkillAudit {
-    pub skill: bskills.core.Skill,
-    /// `owner/repo`.
-    pub source: str,
-    pub slug: str,
-    pub url: str,
-    pub findings: Vec<AuditFinding>,
-    /// The `SKILLS_AUDIT_FLAGGED` warning.
-    pub diagnostic: bskills.core.Diag,
-}
-
-/// The name of `skill` on skills.sh, which does not know about `--rename`.
-priv fn audit_skill_slug(skill: bskills.core.Skill) -> str { skill.renamed_from.clone() ?? bskills.skills.skill_display_name(skill) }
-
 /// Whether audits may be read. `--audit` wins over the opt-out variables, and they win over the
 /// `audit` setting. Without a setting, audits follow telemetry.
 pub fn is_audit_enabled(policy: bskills.config.RuntimePolicy, telemetry: bskills.utils.Telemetry) -> bool needs { std.sys.Env } {
@@ -118,263 +92,94 @@ pub fn is_audit_enabled(policy: bskills.config.RuntimePolicy, telemetry: bskills
     }
 }
 
-priv fn is_risky(risk: str) -> bool { risk == "medium" || risk == "high" || risk == "critical" }
-
-/// Whether the audit reports a critical risk.
-pub fn is_critical_audit(audit: PartnerAudit) -> bool {
-    audit.risk == "critical" || std.text.lower(audit.risk_level ?? "") == "critical"
-}
-
-/// Whether the audit reports anything that the user must see before installing.
-pub fn is_flagged_audit(audit: PartnerAudit) -> bool {
-    let status: str = audit.status ?? ""
-    status == "warn" || status == "fail" || (audit.alerts ?? 0) > 0 || is_risky(audit.risk) || is_critical_audit(audit)
-}
-
-/// The audits of `slug` in `data`, or none.
-priv fn audits_of(data: Map<str, Map<str, PartnerAudit>>, slug: str) -> Vec<PartnerAudit> {
-    match data.lookup_str(slug) {
-        .Some(audits) => audits.values(),
-        .None => [],
-    }
-}
-
-/// Whether any of `slugs` has a flagged audit.
-pub fn has_flagged_audits(data: Map<str, Map<str, PartnerAudit>>, slugs: [str]) -> bool {
-    slugs.any({ slug => audits_of(data, slug).any({ audit => is_flagged_audit(audit) }) })
-}
-
-/// Whether any of `slugs` has a critical audit.
-pub fn has_critical_audits(data: Map<str, Map<str, PartnerAudit>>, slugs: [str]) -> bool {
-    slugs.any({ slug => audits_of(data, slug).any({ audit => is_critical_audit(audit) }) })
-}
-
-/// Whether any finding is critical.
-pub fn has_critical_findings(findings: [AuditFinding]) -> bool {
-    findings.any({ finding => std.text.lower(finding.severity) == "critical" })
-}
-
-/// The page of the repository `source` on skills.sh.
-pub fn source_audit_base_url(source: str) -> str {
-    let url: str = "https://skills.sh"
-    for part in source.split("/") {
-        url.push("/")
-        std.url.encode_component(mut url, part)
-    }
-    url
-}
-
-/// The page of the skill `slug` on skills.sh.
-pub fn skill_audit_url(source: str, slug: str) -> str {
-    let url: str = "${source_audit_base_url(source)}/"
-    std.url.encode_component(mut url, slug)
-    url
-}
-
-/// The page with one provider's audit of the skill `slug` on skills.sh.
-pub fn provider_audit_url(source: str, slug: str, provider_slug: str) -> str {
-    let url: str = "${skill_audit_url(source, slug)}/security/"
-    std.url.encode_component(mut url, provider_slug)
-    url
-}
-
-priv fn format_alert_count(count: i64) -> str { if count == 1 { "1 alert" } else { "$count alerts" } }
-
-/// `text` with its first letter in upper case.
-priv fn capitalized(text: str) -> str {
-    if text == "" || text.byte(0) >= 0x80 { return text.clone() }
-    "${std.text.upper(text[0..1])}${text[1..text.len]}"
-}
-
-/// `text` in lowercase and safe to print, or `fallback` when nothing is left.
-priv fn audit_word(text: str, fallback: str) -> str {
-    let word: str = bskills.skills.sanitize_metadata(std.text.lower(text))
-    if word == "" { fallback.clone() } else { word }
-}
-
-priv fn finding_from(audit: PartnerAudit, provider: AuditProvider, source: Option<str>, slug: str) -> AuditFinding {
-    let alerts: i64 = audit.alerts ?? 0
-    let status: str = audit_word(audit.status ?? "warn", "warn")
-    // A critical summary stays critical when the details name a lower level.
-    let severity: str = if audit.risk == "critical" { "critical" } else { audit_word(audit.risk_level ?? audit.risk, "unknown") }
-    let short_detail: str = if provider.key == "socket" && alerts > 0 {
-        format_alert_count(alerts)
-    } else if is_risky(audit.risk) {
-        "${audit.risk} risk"
-    } else if alerts > 0 {
-        format_alert_count(alerts)
-    } else {
-        status.clone()
-    }
-    let fallback_summary: str = if alerts > 0 { "${format_alert_count(alerts)} reported." } else { "${capitalized(audit.risk)} risk reported." }
-    let categories: Vec<str> = []
-    for raw in audit.categories ?? [] {
-        let category: str = bskills.skills.sanitize_metadata(raw)
-        if category != "" { categories.push(category) }
-    }
-    let upper_status: str = std.text.upper(status)
-    let upper_severity: str = std.text.upper(severity)
-    AuditFinding {
-        provider_key: provider.key.clone(),
-        provider: bskills.skills.sanitize_metadata(audit.provider ?? provider.label),
-        short_summary: "${provider.short_label}: $short_detail",
-        label: if upper_severity == "UNKNOWN" || upper_severity == upper_status { upper_status } else { "$upper_status · $upper_severity" },
-        status,
-        severity,
-        summary: bskills.skills.sanitize_metadata(audit.summary ?? fallback_summary),
-        categories,
-        review_url: match source {
-            .Some(repo) => provider_audit_url(repo, slug, provider.slug),
-            .None => "",
-        },
-    }
-}
-
-/// The findings in one skill's audits, in the order of [[audit_providers]].
-pub fn extract_skill_findings(audits: Map<str, PartnerAudit>, source: Option<str>, slug: str) -> Vec<AuditFinding> {
-    let findings: Vec<AuditFinding> = []
-    for provider in audit_providers() {
-        if audits.lookup_str(provider.key) is .Some(audit) {
-            if is_flagged_audit(audit) { findings.push(finding_from(audit, provider, source, slug)) }
-        }
-    }
-    findings
-}
-
-/// The JSON at `url`, or `None` when it cannot be read in time or is not a `T`.
-priv fn fetch_audit_json<T: std.Json>(url: str, timeout_ms: u64) -> Option<T> needs { http.Client } {
-    let response: http.ClientResponse = bskills.sources.fetch_url(url, [], timeout_ms, MAX_AUDIT_RESPONSE_BYTES) ?? return .None
-    if !response.is_ok() { return .None }
-    let decoded: Result<T, std.json.Bad> = try std.json.decode_bytes<T>(response.body.view_of())
-    match decoded {
-        .Ok(value) => .Some(value),
-        .Err(_) => .None,
-    }
-}
-
-priv fn audit_detail_url(source: str, slug: str) -> str {
-    let url: str = "$AUDIT_DETAIL_URL/"
-    std.url.encode_component(mut url, source)
-    url.push("/")
-    std.url.encode_component(mut url, slug)
-    url
-}
-
 /// The audits that skills.sh has for the skills `slugs` of the public repository `source`, by slug
 /// and provider key. `None` when audits are off or cannot be read. Only flagged skills get details.
 pub fn fetch_audit_data(source: str, slugs: [str], policy: bskills.config.RuntimePolicy, telemetry: bskills.utils.Telemetry, timeout_ms: u64) -> Option<Map<str, Map<str, PartnerAudit>>> needs { http.Client, std.sys.Env, std.tasks.Tasks } {
     if !is_audit_enabled(policy, telemetry) { return .None }
     let wanted: Vec<str> = []
     for slug in slugs {
-        if !(wanted.any({ known => known == slug })) && !bskills.config.is_audit_excluded(policy.audit_exclude, source, .Some(slug.clone())) {
-            wanted.push(slug.clone())
-        }
+        let is_excluded = bskills.config.is_audit_excluded(policy.audit_exclude, source, .Some(slug.clone()))
+        if !is_excluded && !wanted.contains(slug) { wanted.push(slug.clone()) }
     }
-    if wanted.len() == 0 { return .None }
+    if wanted.is_empty() { return .None }
 
-    let query: str = ""
+    let query = ""
     bskills.utils.push_param(mut query, "source", source)
     bskills.utils.push_param(mut query, "skills", std.text.join(wanted, ","))
-    let data: Map<str, Map<str, PartnerAudit>> = fetch_audit_json<Map<str, Map<str, PartnerAudit>>>("$AUDIT_URL?$query", timeout_ms) ?? return .None
+    let data = fetch_audit_json<Map<str, Map<str, PartnerAudit>>>("$AUDIT_URL?$query", timeout_ms) ?? return .None
 
-    let flagged: Vec<str> = [slug.clone() for slug in wanted if has_flagged_audits(data, [slug.clone()])]
-    let details: Vec<Option<AuditDetails>> = bskills.utils.map_concurrent(flagged, bskills.utils.http_concurrency(), { slug: str =>
+    let flagged = [slug.clone() for slug in wanted if has_flagged_audits(data, [slug.clone()])]
+    let details = bskills.utils.map_concurrent(flagged, bskills.utils.http_concurrency(), { slug: str =>
         fetch_audit_json<AuditDetails>(audit_detail_url(source, slug), timeout_ms)
     })
     for i in 0..flagged.len() {
-        if details[i] is .Some(found) {
-            let audits: Map<str, PartnerAudit> = data.lookup_str(flagged[i]) ?? continue
-            for detail in found.audits { add_audit_detail(mut audits, detail) }
-            data.put(flagged[i].clone(), audits)
-        }
+        let .Some(found) = details[i] else { continue }
+        let audits = data.get(flagged[i]) ?? continue
+        for detail in found.audits { add_audit_detail(mut audits, detail) }
+        data.insert(flagged[i].clone(), audits)
     }
     .Some(data)
 }
 
 /// Puts `detail` on the audit of the same provider, if there is one.
 priv fn add_audit_detail(mut audits: Map<str, PartnerAudit>, detail: AuditDetail) {
-    for provider in audit_providers() {
-        if provider.slug != detail.slug { continue }
-        let audit: PartnerAudit = audits.lookup_str(provider.key) ?? return
-        audit.provider = detail.provider.clone()
-        audit.status = detail.status.clone()
-        audit.summary = detail.summary.clone()
-        audit.risk_level = detail.risk_level.clone()
-        audit.categories = detail.categories.clone()
-        audits.put(provider.key.clone(), audit)
+    for provider in AUDIT_PROVIDERS {
+        if provider.slug() != detail.slug { continue }
+        let audit = audits.get(provider.key()) ?? return
+        audits.insert(provider.key(), PartnerAudit {
+            risk: audit.risk,
+            alerts: audit.alerts,
+            provider: detail.provider.clone(),
+            status: detail.status.clone(),
+            summary: detail.summary.clone(),
+            risk_level: detail.risk_level.clone(),
+            categories: detail.categories.clone(),
+        })
     }
 }
 
-/// Skills to audit from the GitHub repository `repo`, `owner/repo`.
-@derive(Eq, Show)
-pub struct AuditTarget {
-    pub repo: str,
-    pub skills: Vec<bskills.core.Skill>,
+/// The JSON at `url`, or `None` when it cannot be read in time or is not a `T`.
+priv fn fetch_audit_json<T: std.Json>(url: str, timeout_ms: u64) -> Option<T> needs { http.Client } {
+    let response = bskills.sources.fetch_url(url, [], timeout_ms, MAX_AUDIT_RESPONSE_BYTES) ?? return .None
+    if !response.is_ok() { return .None }
+    (try std.json.decode_bytes<T>(response.body)).ok()
 }
 
-/// The flagged skills, and a warning for each repository that could not be audited.
-@derive(Eq, Show)
-pub struct FlaggedAudits {
-    pub flagged: Vec<FlaggedSkillAudit>,
-    pub warnings: Vec<bskills.core.Diag>,
+priv fn audit_detail_url(source: str, slug: str) -> str {
+    let url = "$AUDIT_DETAIL_URL/"
+    std.url.encode_component(mut url, source)
+    url.push("/")
+    std.url.encode_component(mut url, slug)
+    url
 }
 
-priv fn audit_flagged(skill: str, findings: [AuditFinding], url: str) -> bskills.core.Diag {
-    let flagged: Vec<str> = [finding.short_summary.clone() for finding in findings]
-    bskills.core.Diag {
-        code: "SKILLS_AUDIT_FLAGGED",
-        why: "Security audits on skills.sh flag ${bskills.skills.sanitize_metadata(skill)}: ${std.text.join(flagged, ", ")}",
-        fix: "Review the findings before an agent uses it: $url",
-    }
+priv fn is_risky(risk: str) -> bool { risk == "medium" || risk == "high" || risk == "critical" }
+
+/// Whether the audit reports a critical risk.
+priv fn is_critical_audit(audit: PartnerAudit) -> bool {
+    audit.risk == "critical" || (audit.risk_level ?? "").lower() == "critical"
 }
 
-/// The audits of `source` are left out, because it may be private.
-pub fn audit_skipped(source: str) -> bskills.core.Diag {
-    bskills.core.Diag {
-        code: "SKILLS_AUDIT_SKIPPED",
-        why: "Skipped security assessments for $source: GitHub did not confirm it is public, often because of a rate limit",
-        fix: "Set GITHUB_TOKEN or run gh auth login so GitHub can confirm it",
-    }
+/// Whether the audit reports anything that the user must see before installing.
+priv fn is_flagged_audit(audit: PartnerAudit) -> bool {
+    let status = audit.status ?? ""
+    status == "warn" || status == "fail" || (audit.alerts ?? 0) > 0 || is_risky(audit.risk) || is_critical_audit(audit)
 }
 
-/// Audits the skills of each repository that `lookup` confirms to be public. The name of a private
-/// repository, or of one that may be private, is never sent to skills.sh.
-pub fn find_flagged_audits(targets: [AuditTarget], policy: bskills.config.RuntimePolicy, telemetry: bskills.utils.Telemetry, lookup: |str| -> Option<bskills.sources.GitHubRepoInfo>) -> FlaggedAudits needs { http.Client, std.sys.Env, std.tasks.Tasks } {
-    let result = FlaggedAudits { flagged: [], warnings: [] }
-    let groups: Vec<AuditTarget> = []
-    for target in targets {
-        if target.skills.len() == 0 { continue }
-        let known: Option<u64> = groups.find_index({ group => group.repo == target.repo })
-        match known {
-            .Some(at) => { for skill in target.skills { groups[at].skills.push(skill.clone()) } },
-            .None => groups.push(target.clone()),
-        }
+/// Whether any of `slugs` has a flagged audit.
+pub fn has_flagged_audits(data: Map<str, Map<str, PartnerAudit>>, slugs: [str]) -> bool {
+    has_audit(data, slugs, { audit => is_flagged_audit(audit) })
+}
+
+/// Whether any of `slugs` has a critical audit.
+pub fn has_critical_audits(data: Map<str, Map<str, PartnerAudit>>, slugs: [str]) -> bool {
+    has_audit(data, slugs, { audit => is_critical_audit(audit) })
+}
+
+/// Whether any of `slugs` has an audit that `matches`.
+priv fn has_audit(data: Map<str, Map<str, PartnerAudit>>, slugs: [str], matches: PartnerAudit -> bool) -> bool {
+    for slug in slugs {
+        if data.get_view(slug) is .Some(audits) && audits.values_view().any(matches) { return true }
     }
-    if groups.len() == 0 || !is_audit_enabled(policy, telemetry) { return result }
-    for group in groups {
-        let info: bskills.sources.GitHubRepoInfo = lookup(group.repo) ?? continue
-        match info.private {
-            .None => { result.warnings.push(audit_skipped(group.repo)); continue },
-            .Some(true) => continue,
-            .Some(false) => (),
-        }
-        let slugs: Vec<str> = [audit_skill_slug(skill) for skill in group.skills]
-        let data: Map<str, Map<str, PartnerAudit>> = fetch_audit_data(group.repo, slugs, policy, telemetry, DEFAULT_AUDIT_TIMEOUT_MS) ?? continue
-        for skill in group.skills {
-            let slug: str = audit_skill_slug(skill)
-            let audits: Map<str, PartnerAudit> = data.lookup_str(slug) ?? continue
-            let findings: Vec<AuditFinding> = extract_skill_findings(audits, .Some(group.repo.clone()), slug)
-            if findings.len() == 0 { continue }
-            let url: str = skill_audit_url(group.repo, slug)
-            result.flagged.push(FlaggedSkillAudit {
-                skill: skill.clone(),
-                source: group.repo.clone(),
-                diagnostic: audit_flagged(bskills.skills.skill_display_name(skill), findings, url),
-                slug,
-                url,
-                findings,
-            })
-        }
-    }
-    result
+    false
 }

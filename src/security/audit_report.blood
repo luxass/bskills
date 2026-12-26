@@ -1,5 +1,4 @@
-/// Shows audit findings, and decides whether a flagged skill may be installed. Mirrors the report
-/// part of upstream's `src/security/audit.ts`.
+/// Shows audit findings, and decides whether a flagged skill may be installed.
 namespace bskills.security
 
 /// The widest line of findings, in characters.
@@ -17,7 +16,7 @@ priv fn pad_visible(text: str, width: u64) -> str {
 /// `text` split at spaces into lines of at most `max_width` characters. A longer word stays whole.
 priv fn wrap_text(text: str, max_width: u64) -> Vec<str> {
     let lines: Vec<str> = []
-    let current: str = ""
+    let current = ""
     for word in std.text.split_whitespace(bskills.skills.strip_terminal_escapes(text)) {
         if current != "" && std.text.char_count(current) + std.text.char_count(word) + 1 > max_width {
             lines.push(current.clone())
@@ -34,17 +33,17 @@ priv fn wrap_text(text: str, max_width: u64) -> Vec<str> {
 priv fn category_text(finding: AuditFinding) -> str { std.text.join(finding.categories, ", ").replace("_", " ") }
 
 priv fn severity_badge(palette: bskills.ui.Palette, finding: AuditFinding) -> str {
-    let severity: str = finding.severity.clone()
-    let text: str = capitalized(if severity != "" && severity != "unknown" { severity.clone() } else { finding.status.clone() })
+    let severity = finding.severity.clone()
+    let text = capitalized(if severity != "" && severity != "unknown" { severity.clone() } else { finding.status.clone() })
     if severity == "critical" { return palette.bold(palette.red(text)) }
     if severity == "high" || finding.status == "fail" { return palette.red(text) }
     palette.yellow(text)
 }
 
-priv fn audit_cell(palette: bskills.ui.Palette, audits: Map<str, PartnerAudit>, key: str) -> str {
-    let audit: PartnerAudit = audits.lookup_str(key) ?? return palette.dim("--")
-    if key == "socket" {
-        let alerts: i64 = audit.alerts ?? 0
+priv fn audit_cell(palette: bskills.ui.Palette, audits: Map<str, PartnerAudit>, provider: AuditProvider) -> str {
+    let .Some(audit) = audits.get_view(provider.key()) else { return palette.dim("--") }
+    if provider is .Socket {
+        let alerts = audit.alerts ?? 0
         return if alerts > 0 { palette.red(format_alert_count(alerts)) } else { palette.green("0 alerts") }
     }
     match audit.risk {
@@ -69,13 +68,13 @@ pub struct FindingsEntry {
 pub fn format_flagged_findings(palette: bskills.ui.Palette, entries: [FindingsEntry], heading: str) -> Vec<str> {
     let lines: Vec<str> = []
     for entry in entries {
-        if entry.findings.len() == 0 { continue }
-        if lines.len() == 0 && heading != "" { lines.push(palette.bold(palette.yellow(heading))) }
-        if lines.len() > 0 { lines.push("") }
+        if entry.findings.is_empty() { continue }
+        if lines.is_empty() && heading != "" { lines.push(palette.bold(palette.yellow(heading))) }
+        if !lines.is_empty() { lines.push("") }
         lines.push(palette.cyan(bskills.skills.sanitize_metadata(entry.display_name)))
         for finding in entry.findings {
-            let head: str = "  ${finding.provider} ${palette.dim("·")} ${severity_badge(palette, finding)}"
-            let categories: str = category_text(finding)
+            let head = "  ${finding.provider} ${palette.dim("·")} ${severity_badge(palette, finding)}"
+            let categories = category_text(finding)
             if categories == "" {
                 lines.push(head)
             } else if visible_width(head) + 3 + std.text.char_count(categories) <= REPORT_WIDTH {
@@ -86,7 +85,7 @@ pub fn format_flagged_findings(palette: bskills.ui.Palette, entries: [FindingsEn
             }
             for line in wrap_text(finding.summary, REPORT_WIDTH - 4) { lines.push("    ${palette.dim(line)}") }
         }
-        let url: str = if entry.review_url != "" { entry.review_url.clone() } else { entry.findings[0].review_url.clone() }
+        let url = if entry.review_url != "" { entry.review_url.clone() } else { entry.findings[0].review_url.clone() }
         if url != "" { lines.push("  ${palette.dim(url)}") }
     }
     lines
@@ -101,23 +100,24 @@ pub struct AuditedSkill {
 
 /// The table of audits for `skills` and the findings below it. Empty when no skill has an audit.
 pub fn build_security_lines(palette: bskills.ui.Palette, data: Map<str, Map<str, PartnerAudit>>, skills: [AuditedSkill], source: str) -> Vec<str> {
-    if !(skills.any({ skill => audits_of(data, skill.slug).len() > 0 })) { return [] }
-    let names: Vec<str> = [bskills.skills.sanitize_metadata(skill.display_name) for skill in skills]
+    if !has_audit(data, [skill.slug.clone() for skill in skills], { _ => true }) { return [] }
+    let names = [bskills.skills.sanitize_metadata(skill.display_name) for skill in skills]
     let widest: u64 = 0
-    for name in names {
-        let width: u64 = std.text.char_count(name)
-        if width > widest { widest = width }
-    }
-    let column: u64 = if widest > MAX_NAME_COLUMN { MAX_NAME_COLUMN } else { widest }
+    for name in names { widest = std.num.max(widest, std.text.char_count(name)) }
+    let column = std.num.min(widest, MAX_NAME_COLUMN)
 
     let lines: Vec<str> = [
         "${pad_visible("", column + 2)}${pad_visible(palette.dim("Gen"), 11)}${pad_visible(palette.dim("Socket"), 12)}${palette.dim("Snyk")}",
     ]
     let entries: Vec<FindingsEntry> = []
     for i in 0..skills.len() {
-        let audits: Map<str, PartnerAudit> = data.lookup_str(skills[i].slug) ?? Map.new()
-        let label: str = if std.text.char_count(names[i]) > column { "${first_chars(names[i], column - 1)}…" } else { names[i].clone() }
-        lines.push("${pad_visible(palette.cyan(label), column + 2)}${pad_visible(audit_cell(palette, audits, "ath"), 11)}${pad_visible(audit_cell(palette, audits, "socket"), 12)}${audit_cell(palette, audits, "snyk")}")
+        let audits = data.get(skills[i].slug) ?? Map.new()
+        let label = if std.text.char_count(names[i]) > column { "${first_chars(names[i], column - 1)}…" } else { names[i].clone() }
+        let row = pad_visible(palette.cyan(label), column + 2)
+        row.push(pad_visible(audit_cell(palette, audits, .Gen), 11))
+        row.push(pad_visible(audit_cell(palette, audits, .Socket), 12))
+        row.push(audit_cell(palette, audits, .Snyk))
+        lines.push(row)
         entries.push(FindingsEntry {
             display_name: skills[i].display_name.clone(),
             findings: extract_skill_findings(audits, .Some(source.clone()), skills[i].slug),
@@ -125,17 +125,17 @@ pub fn build_security_lines(palette: bskills.ui.Palette, data: Map<str, Map<str,
         })
     }
     lines.push("")
-    let flagged: Vec<str> = format_flagged_findings(palette, entries, "Review before installing:")
-    if flagged.len() == 0 { lines.push("${palette.dim("Details:")} ${palette.dim(source_audit_base_url(source))}") }
-    for line in flagged { lines.push(line.clone()) }
+    let flagged = format_flagged_findings(palette, entries, "Review before installing:")
+    if flagged.is_empty() { lines.push("${palette.dim("Details:")} ${palette.dim(source_audit_base_url(source))}") }
+    lines.append_move(flagged)
     lines
 }
 
 /// The first `count` characters of `text`.
 priv fn first_chars(text: str, count: u64) -> str {
-    let out: str = ""
-    let taken: u64 = 0
-    for c in std.text.chars(text) {
+    let out = ""
+    let taken = 0
+    for c in text.chars() {
         if taken == count { break }
         out.push_char(c)
         taken += 1
@@ -175,9 +175,9 @@ pub struct JsonSecurityInfo {
 
 /// The audits of the skill `slug` for `--json` output, or `None` when it has none.
 pub fn build_json_security(data: Map<str, Map<str, PartnerAudit>>, slug: str, source: Option<str>) -> Option<JsonSecurityInfo> {
-    let audits: Map<str, PartnerAudit> = data.lookup_str(slug) ?? return .None
+    let .Some(audits) = data.get_view(slug) else { return .None }
     if audits.is_empty() { return .None }
-    let findings: Vec<JsonFinding> = [JsonFinding {
+    let findings = [JsonFinding {
         provider: finding.provider.clone(),
         status: finding.status.clone(),
         severity: finding.severity.clone(),
@@ -186,37 +186,40 @@ pub fn build_json_security(data: Map<str, Map<str, PartnerAudit>>, slug: str, so
         categories: finding.categories.clone(),
     } for finding in extract_skill_findings(audits, source, slug)]
     .Some(JsonSecurityInfo {
-        gen: match audits.lookup_str("ath") { .Some(audit) => .Some(audit.risk.clone()), .None => .None },
-        socket: match audits.lookup_str("socket") { .Some(audit) => .Some(format_alert_count(audit.alerts ?? 0)), .None => .None },
-        snyk: match audits.lookup_str("snyk") { .Some(audit) => .Some(audit.risk.clone()), .None => .None },
-        flagged: findings.len() > 0,
+        gen: risk_of(audits, .Gen),
+        socket: if audits.get_view(AuditProvider.Socket.key()) is .Some(audit) { .Some(format_alert_count(audit.alerts ?? 0)) } else { .None },
+        snyk: risk_of(audits, .Snyk),
+        flagged: !findings.is_empty(),
         findings,
-        details: match source { .Some(repo) => .Some(source_audit_base_url(repo)), .None => .None },
+        details: if source is .Some(repo) { .Some(source_audit_base_url(repo)) } else { .None },
     })
+}
+
+priv fn risk_of(audits: Map<str, PartnerAudit>, provider: AuditProvider) -> Option<str> {
+    if audits.get_view(provider.key()) is .Some(audit) { .Some(audit.risk.clone()) } else { .None }
 }
 
 /// `summary` without a leading `Risk: HIGH · `, which the label already says.
 priv fn without_risk_prefix(summary: str) -> str {
-    let trimmed: str = summary.trim().clone()
-    if !std.text.ascii_lower_str(trimmed).starts_with("risk:") { return trimmed }
-    let rest: str = trimmed[5..trimmed.len].trim_start().clone()
-    let letters: u64 = 0
-    while letters < rest.len && std.text.is_ascii_alpha(rest.byte(letters)) { letters += 1 }
-    if letters == 0 { return trimmed }
-    let after: str = rest[letters..rest.len].trim_start().clone()
+    let trimmed = summary.trim()
+    if !trimmed.ascii_lower_str().starts_with("risk:") { return trimmed }
+    let rest = trimmed["risk:".len()..].trim_start()
+    let level_end = rest.skip_bytes(0, { b => std.text.is_ascii_alpha(b) })
+    if level_end == 0 { return trimmed }
+    let after = rest[level_end..].trim_start()
     for mark in ["·", ":", "-"] {
-        if after.starts_with(mark) { return after[mark.len..after.len].trim().clone() }
+        if (try after.strip_prefix(mark)) is .Ok(text) { return text.trim() }
     }
     trimmed
 }
 
 priv fn compact_finding(palette: bskills.ui.Palette, finding: AuditFinding) -> Vec<str> {
-    let summary: str = without_risk_prefix(finding.summary)
-    let categories: str = category_text(finding)
+    let summary = without_risk_prefix(finding.summary)
+    let categories = category_text(finding)
     if categories == "" && summary != "" && std.text.char_count(summary) <= 56 {
         return ["${finding.provider} ${palette.dim("·")} ${palette.dim(summary)}"]
     }
-    let lines: Vec<str> = [if categories == "" { finding.provider.clone() } else { "${finding.provider} ${palette.dim("·")} ${palette.dim(categories)}" }]
+    let lines = [if categories == "" { finding.provider.clone() } else { "${finding.provider} ${palette.dim("·")} ${palette.dim(categories)}" }]
     for line in wrap_text(summary, REPORT_WIDTH - 4) { lines.push("  ${palette.dim(line)}") }
     lines
 }
@@ -243,7 +246,7 @@ pub enum FlaggedDecision {
 /// must ask with "no" as the default answer.
 /// @fails bskills.core.Diag `SKILLS_AUDIT_BLOCKED` for a critical finding that nobody accepted.
 pub fn confirm_flagged_skill(palette: bskills.ui.Palette, flagged: FlaggedSkillAudit, decision: FlaggedDecision, confirm: |str| -> bool) -> bool needs { std.sys.Stdio } fails { bskills.core.Diag } {
-    let name: str = bskills.skills.sanitize_metadata(bskills.skills.skill_display_name(flagged.skill))
+    let name = bskills.skills.sanitize_metadata(bskills.skills.skill_display_name(flagged.skill))
     std.sys.Stdio.eprintln(flagged_audit_report(palette, flagged))
     match decision {
         .Ask => confirm(name),
@@ -256,7 +259,7 @@ pub fn confirm_flagged_skill(palette: bskills.ui.Palette, flagged: FlaggedSkillA
 
 /// `skills` have critical findings that nobody accepted; `url` shows them.
 pub fn audits_blocked(skills: Vec<str>, url: str) -> bskills.core.Diag {
-    let names: Vec<str> = [bskills.skills.sanitize_metadata(name) for name in skills]
+    let names = [bskills.skills.sanitize_metadata(name) for name in skills]
     bskills.core.Diag {
         code: "SKILLS_AUDIT_BLOCKED",
         why: "Blocked due to critical security audit findings on skills.sh: ${std.text.join(names, ", ")}",
