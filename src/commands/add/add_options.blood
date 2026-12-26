@@ -38,36 +38,60 @@ pub struct ParsedAddOptions {
     pub errors: Vec<bskills.core.Diag>,
 }
 
-priv fn add_option_specs() -> Vec<OptionSpec> {
-    [
-        switch_option("global", "g"), switch_option("project", "p"), switch_option("yes", "y"), switch_option("list", "l"),
-        switch_option("all"),
-        list_option("agent", "a", "an agent name"), list_option("skill", "s", "a skill name"),
-        list_option("exclude", "", "a skill name or pattern"),
-        value_option("metadata", "", "a JSON value"),
-        switch_option("full-depth"), switch_option("no-full-depth"),
-        switch_option("include-internal"), switch_option("no-include-internal"),
-        switch_option("no-lockfile"), switch_option("no-telemetry"), switch_option("no-config"),
-        switch_option("json"), switch_option("quiet", "q"), switch_option("copy"), switch_option("symlink"),
-        list_option("subagent", "", "a subagent name"),
-        value_option("rename", "", "a skill name"),
-        switch_option("bypass-audit"), switch_option("audit"), switch_option("gitignore"), switch_option("no-gitignore"),
-    ]
-}
-
-/// `.Some(true)` for the switch `on`, `.Some(false)` for `off`; `on` wins.
-priv fn switch_pair(parsed: ParsedArgs, on: str, off: str) -> Option<bool> {
-    if parsed.has(on) { .Some(true) } else if parsed.has(off) { .Some(false) } else { .None }
-}
-
-/// The last value of the option `name`.
-priv fn last_value(parsed: ParsedArgs, name: str) -> Option<str> {
-    let values = parsed.all(name)
-    if values.len() == 0 { .None } else { .Some(values[values.len() - 1].clone()) }
+pub fn add_command() -> CommandSpec {
+    CommandSpec {
+        name: "add",
+        aliases: ["a"],
+        operands: "<package>",
+        group: .Manage,
+        summary: "Add a skill package",
+        details: [
+            "A package is, for example:",
+            "  vercel-labs/agent-skills",
+            "  https://github.com/vercel-labs/agent-skills",
+            "  https://notion.so/<skill-page>",
+            "  notion",
+        ],
+        options: [
+            switch_option(.Global, "Install skill globally (user-level) instead of project-level"),
+            switch_option(.Project, "Install skill to the current project (overrides scope: global)"),
+            list_option(.Agent, "<agents>", "an agent name", "Specify agents to install to (use '*' for all agents)"),
+            list_option(.Skill, "<skills>", "a skill name", "Specify skill names or glob patterns (use '*' for all skills)"),
+            switch_option(.List, "List available skills in the repository without installing"),
+            switch_option(.Yes, "Skip confirmation prompts"),
+            switch_option(.Copy, "Copy files instead of symlinking to agent directories"),
+            switch_option(.Symlink, "Symlink to agent directories (overrides mode: copy)"),
+            value_option(.Rename, "<name>", "a skill name", "Install the one selected skill under a new name"),
+            value_option(.Metadata, "<json>", "a JSON value", "Attach valid JSON to the install telemetry event"),
+            list_option(.Subagent, "<names>", "a subagent name", "Install to Eve subagents (use 'root' for the root agent)"),
+            switch_option(.All, "Shorthand for --skill '*' --agent '*' -y"),
+            list_option(.Exclude, "<skills>", "a skill name or pattern", "Skip skill names or glob patterns"),
+            switch_option(.FullDepth, "Search all subdirectories even when a root SKILL.md exists"),
+            switch_option(.NoFullDepth, "Disable full-depth discovery (overrides fullDepth: true)"),
+            switch_option(.IncludeInternal, "Include skills that are marked as internal"),
+            switch_option(.NoIncludeInternal, "Leave out internal skills (overrides includeInternal: true)"),
+            switch_option(.NoLockfile, "Skip writing skills-lock.json or the global lock file"),
+            no_telemetry_option(),
+            no_config_option(),
+            switch_option(.Json, "Output results as JSON (machine-readable, no ANSI codes)"),
+            switch_option(.Quiet, "Suppress informational output"),
+            switch_option(.Audit, "Run skills.sh security audit checks (overrides audit: false)"),
+            switch_option(.BypassAudit, "Skip skills.sh security audit checks"),
+            switch_option(.Gitignore, "Add project-scoped installed skill paths to .gitignore"),
+            switch_option(.NoGitignore, "Do not modify .gitignore (overrides gitignore: always)"),
+        ],
+        examples: [
+            example("add vercel-labs/agent-skills"),
+            example("add vercel-labs/agent-skills -g"),
+            example("add vercel-labs/agent-skills --agent claude-code cursor"),
+            example("add vercel-labs/agent-skills --skill pr-review commit"),
+            example("add vercel-labs/agent-skills --json -y", "JSON output"),
+        ],
+    }
 }
 
 pub fn parse_add_options(args: Vec<str>) -> ParsedAddOptions {
-    let parsed = parse_args(args, add_option_specs())
+    let parsed = add_command().parse(args)
     let errors = parsed.errors.clone()
 
     // Here the last one wins.
@@ -79,17 +103,17 @@ pub fn parse_add_options(args: Vec<str>) -> ParsedAddOptions {
     }
 
     let exclude: Vec<str> = []
-    for value in parsed.all("exclude") {
+    for value in parsed.all(.Exclude) {
         for pattern in bskills.config.split_exclude_patterns(value) { exclude.push(pattern.clone()) }
     }
-    if parsed.has("exclude") && exclude.len() == 0 { errors.push(invalid_option_value("--exclude", "at least one skill name or pattern")) }
+    if parsed.has(.Exclude) && exclude.len() == 0 { errors.push(invalid_option_value("--exclude", "at least one skill name or pattern")) }
 
-    let rename = last_value(parsed, "rename")
+    let rename = parsed.last(.Rename)
     if rename is .Some(name) {
         let checked: Result<(), bskills.core.Diag> = try validate_rename(name)
         if checked is .Err(error) { errors.push(error.clone()); rename = .None }
     }
-    let metadata = last_value(parsed, "metadata")
+    let metadata = parsed.last(.Metadata)
     if metadata is .Some(text) {
         if (try std.json.Value.parse(text)) is .Err(_) { errors.push(invalid_option_value("--metadata", "valid JSON")); metadata = .None }
     }
@@ -98,25 +122,25 @@ pub fn parse_add_options(args: Vec<str>) -> ParsedAddOptions {
         sources: parsed.positionals.clone(),
         errors,
         options: AddOptions {
-            global: switch_pair(parsed, "global", "project"),
-            agents: parsed.all("agent"),
-            yes: parsed.has("yes"),
-            skills: parsed.all("skill"),
+            global: parsed.choice(.Global, .Project),
+            agents: parsed.all(.Agent),
+            yes: parsed.has(.Yes),
+            skills: parsed.all(.Skill),
             exclude,
             metadata,
-            list: parsed.has("list"),
-            all: parsed.has("all"),
-            full_depth: switch_pair(parsed, "full-depth", "no-full-depth"),
-            include_internal: switch_pair(parsed, "include-internal", "no-include-internal"),
-            lockfile: if parsed.has("no-lockfile") { .Some(false) } else { .None },
-            copy: parsed.has("copy"),
-            symlink: parsed.has("symlink"),
-            subagents: parsed.all("subagent"),
-            json: parsed.has("json"),
+            list: parsed.has(.List),
+            all: parsed.has(.All),
+            full_depth: parsed.choice(.FullDepth, .NoFullDepth),
+            include_internal: parsed.choice(.IncludeInternal, .NoIncludeInternal),
+            lockfile: if parsed.has(.NoLockfile) { .Some(false) } else { .None },
+            copy: parsed.has(.Copy),
+            symlink: parsed.has(.Symlink),
+            subagents: parsed.all(.Subagent),
+            json: parsed.has(.Json),
             rename,
-            quiet: parsed.has("quiet"),
-            bypass_audit: parsed.has("bypass-audit"),
-            audit: switch_pair(parsed, "audit", "bypass-audit"),
+            quiet: parsed.has(.Quiet),
+            bypass_audit: parsed.has(.BypassAudit),
+            audit: parsed.choice(.Audit, .BypassAudit),
             gitignore,
         },
     }

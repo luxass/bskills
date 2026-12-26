@@ -1,8 +1,8 @@
 /// What every command gets, and the services it may use.
 ///
-/// A command is one function, `run_<name>(mut ctx: Context, args: Vec<str>) -> u8`, in a file named
-/// after the upstream file. `src/main.blood` already calls each one, so porting a command means
-/// replacing the body of its function and nothing else.
+/// A command is a declaration, `<name>_command() -> CommandSpec`, and a function,
+/// `run_<name>(mut ctx: Context, args: Vec<str>) -> u8`, in a file named after the upstream file.
+/// `cli/command.blood` lists both.
 namespace bskills.commands
 
 /// The services a command may use. It is the same for all, so that a command that starts to need

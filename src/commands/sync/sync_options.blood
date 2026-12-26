@@ -26,6 +26,38 @@ pub struct SyncOptions {
 
 priv const GITIGNORE_VALUES: str = "'auto', 'always', or 'never'"
 
+pub fn sync_command() -> CommandSpec {
+    CommandSpec {
+        name: "sync",
+        old_names: ["experimental_sync"],
+        group: .Project,
+        summary: "Sync skills from node_modules",
+        details: ["Installs the skills that the project's npm packages ship or ask for into agent directories."],
+        options: [
+            list_option(.Agent, "<agents>", "an agent name", "Specify agents to install to (use '*' for all agents)"),
+            switch_option(.Yes, "Skip confirmation prompts"),
+            switch_option(.Copy, "Copy skills instead of linking them to node_modules"),
+            switch_option(.Symlink, "Link skills to node_modules (overrides mode: copy)"),
+            switch_option(.DryRun, "Show what would change without changing anything"),
+            switch_option(.NoCleanup, "Keep skills whose package no longer ships them"),
+            switch_option(.NoRemote, "Skip git sources listed in package.json skills fields"),
+            switch_option(.FrozenLockfile, "Fail instead of changing skills-lock.json (default in CI)"),
+            switch_option(.NoFrozenLockfile, "Allow skills-lock.json to change in CI"),
+            value_option(.Gitignore, "[mode]", GITIGNORE_VALUES, "Manage .gitignore for synced skills: auto, always, never (default: auto)"),
+            switch_option(.NoGitignore, "Do not modify .gitignore"),
+            switch_option(.Recursive, "Also sync the dependencies of each workspace package"),
+            list_option(.Include, "<patterns>", "a pattern", "Only sync matching packages (<pkg>) or skills (<pkg>#<skill>)"),
+            list_option(.Exclude, "<patterns>", "a pattern", "Skip matching packages (<pkg>) or skills (<pkg>#<skill>)"),
+            no_telemetry_option(),
+            no_config_option(),
+        ],
+        examples: [
+            example("sync", "sync from node_modules"),
+            example("sync -y", "sync without prompts"),
+        ],
+    }
+}
+
 pub fn parse_sync_options(args: Vec<str>) -> SyncOptions fails { bskills.core.Diag } {
     // `--gitignore` alone means `always`, and the last flag about it wins.
     let given: Vec<str> = []
@@ -42,14 +74,9 @@ pub fn parse_sync_options(args: Vec<str>) -> SyncOptions fails { bskills.core.Di
         }
         given.push(arg)
     }
-    let parsed = verify_args(given, [
-        switch_option("yes", "y"), switch_option("copy"), switch_option("symlink"), switch_option("dry-run"), switch_option("no-cleanup"),
-        switch_option("no-remote"), switch_option("frozen-lockfile"), switch_option("no-frozen-lockfile"),
-        value_option("gitignore", "", GITIGNORE_VALUES), switch_option("no-gitignore"), switch_option("no-telemetry"), switch_option("no-config"),
-        switch_option("recursive", "r"), list_option("agent", "a", "an agent name"), list_option("include", "", "a pattern"), list_option("exclude", "", "a pattern"),
-    ])?
+    let parsed = sync_command().verify(given)?
     let gitignore: Option<bskills.utils.GitignoreMode> = .None
-    for value in parsed.all("gitignore") {
+    for value in parsed.all(.Gitignore) {
         gitignore = match value {
             "auto" => .Some(.Auto),
             "always" | "true" | "on" => .Some(.Always),
@@ -59,9 +86,9 @@ pub fn parse_sync_options(args: Vec<str>) -> SyncOptions fails { bskills.core.Di
     }
     if is_gitignore_off { gitignore = .Some(.Never) }
     SyncOptions {
-        agents: parsed.all("agent"), yes: parsed.has("yes"), copy: parsed.has("copy"), symlink: parsed.has("symlink"), dry_run: parsed.has("dry-run"),
-        cleanup: !parsed.has("no-cleanup"), remote: !parsed.has("no-remote"), recursive: parsed.has("recursive"),
-        frozen_lockfile: if parsed.has("no-frozen-lockfile") { .Some(false) } else if parsed.has("frozen-lockfile") { .Some(true) } else { .None },
-        gitignore, include: parsed.all("include"), exclude: parsed.all("exclude"),
+        agents: parsed.all(.Agent), yes: parsed.has(.Yes), copy: parsed.has(.Copy), symlink: parsed.has(.Symlink), dry_run: parsed.has(.DryRun),
+        cleanup: !parsed.has(.NoCleanup), remote: !parsed.has(.NoRemote), recursive: parsed.has(.Recursive),
+        frozen_lockfile: if parsed.has(.NoFrozenLockfile) { .Some(false) } else if parsed.has(.FrozenLockfile) { .Some(true) } else { .None },
+        gitignore, include: parsed.all(.Include), exclude: parsed.all(.Exclude),
     }
 }

@@ -1,0 +1,203 @@
+/// The help texts and the banner, made from what the commands declare.
+namespace bskills.commands
+
+/// The help of `command`, or the main help when there is none or it is hidden.
+pub fn help_text(palette: bskills.ui.Palette, command: Option<Command> = .None) -> str {
+    if command is .Some(known) {
+        let spec = known.spec()
+        if spec.group != .Hidden { return render_help(palette, spec.help_blocks(palette)) }
+    }
+    render_help(palette, main_help_blocks(palette))
+}
+
+/// The usage line of the command, without `Usage:`.
+pub fn CommandSpec.usage(spec: CommandSpec) -> str { "bskills ${spec.synopsis()} [options]" }
+
+/// Prints the logo.
+pub fn print_logo(console: bskills.ui.Console) needs { std.sys.Stdio } {
+    console.print_line()
+    let reds = console.palette.logo_reds()
+    for i in 0..LOGO.len() { console.print_line("${reds[i]}${LOGO[i]}${console.palette.reset()}") }
+}
+
+/// Prints the logo and the list of commands.
+pub fn print_banner(console: bskills.ui.Console) needs { std.sys.Stdio } {
+    print_logo(console)
+    let palette = console.palette
+    let dim = palette.start_dim()
+    let text = palette.start_text()
+    let reset = palette.reset()
+    console.print_line()
+    console.print_line("${dim}The open agent skills ecosystem${reset}")
+    let specs = listed_specs()
+    let width = max_width([spec.synopsis() for spec in specs])
+    for (group, _) in LISTED_GROUPS {
+        console.print_line()
+        for spec in specs {
+            if spec.group != group { continue }
+            let operands = if spec.operands == "" { "" } else { " ${dim}${spec.operands}${reset}" }
+            let gap = std.text.repeat(" ", width - std.text.str_width(spec.synopsis()))
+            console.print_line("  ${dim}bskills${reset} ${text}${spec.name}${reset}${operands}${gap}  ${dim}${spec.summary}${reset}")
+        }
+    }
+    console.print_line()
+    if specs.get_view(0) is .Some(first) && first.examples.get_view(0) is .Some(shown) {
+        console.print_line("${dim}try:${reset} bskills ${shown.line}")
+        console.print_line()
+    }
+    console.print_line(site_line(palette))
+    console.print_line()
+}
+
+/// A part of a help text. Parts are an empty line apart.
+priv enum HelpBlock {
+    /// Lines that already have their colours.
+    Lines(Vec<str>),
+    /// The right column starts at the same place in every table of a text.
+    Table(HelpSection),
+    Examples(Vec<Example>),
+}
+
+priv const LISTED_GROUPS: [(CommandGroup, str); 3] = [(.Manage, "Manage Skills"), (.Updates, "Updates"), (.Project, "Project")]
+
+/// The declarations of the commands that the help shows.
+priv fn listed_specs() -> Vec<CommandSpec> {
+    [command.spec() for command in ALL_COMMANDS if command.spec().group != .Hidden]
+}
+
+priv fn main_help_blocks(palette: bskills.ui.Palette) -> Vec<HelpBlock> {
+    let specs = listed_specs()
+    let blocks: Vec<HelpBlock> = [.Lines([usage_line(palette, "bskills <command> [options]")])]
+    for (group, title) in LISTED_GROUPS {
+        blocks.push(.Table(HelpSection { title: title.clone(), rows: [(spec.synopsis(), spec.summary_with_aliases()) for spec in specs if spec.group == group] }))
+    }
+    blocks.append_move(option_tables(specs))
+    let global = [option.help_row() for option in global_options()]
+    global.push((std.text.join(help_flags(), ", "), "Show this help, or the help of the command before it"))
+    global.push((std.text.join(version_flags(), ", "), "Show version number"))
+    blocks.push(.Table(HelpSection { title: "Global Options", rows: global }))
+    let examples: Vec<Example> = []
+    for spec in specs { examples.append_cloned(spec.examples) }
+    blocks.push(.Examples(examples))
+    blocks.push(.Lines(["Run bskills <command> --help for the help of one command.", site_line(palette)]))
+    blocks
+}
+
+/// One table of options for each command. Commands with the same options share a table.
+priv fn option_tables(specs: Vec<CommandSpec>) -> Vec<HelpBlock> {
+    let shared: Vec<(Vec<str>, Vec<OptionSpec>)> = []
+    for spec in specs {
+        if spec.options.is_empty() { continue }
+        if shared.find_index({ entry => entry.1 == spec.options }) is .Some(at) {
+            shared[at].0.push(capitalized(spec.name))
+        } else {
+            shared.push(([capitalized(spec.name)], spec.options.clone()))
+        }
+    }
+    [.Table(HelpSection { title: "${std.text.join(names, " and ")} Options", rows: [option.help_row() for option in options] }) for (names, options) in shared]
+}
+
+priv fn CommandSpec.help_blocks(spec: CommandSpec, palette: bskills.ui.Palette) -> Vec<HelpBlock> {
+    let usage: Vec<str> = [usage_line(palette, spec.usage())]
+    if !spec.aliases.is_empty() { usage.push("${if spec.aliases.len() == 1 { "Alias" } else { "Aliases" }}: ${std.text.join(spec.aliases, ", ")}") }
+    let about: Vec<str> = [spec.summary.clone()]
+    about.append_cloned(spec.details)
+    let blocks: Vec<HelpBlock> = [.Lines(usage), .Lines(about)]
+    for section in spec.sections { blocks.push(.Table(section.clone())) }
+    // `use` declares the help flag itself; it is the last row for every command.
+    let options = [option.help_row() for option in spec.options if option.id != .Help]
+    for option in global_options() { options.push(option.help_row()) }
+    options.push((std.text.join(help_flags(), ", "), "Show this help message"))
+    blocks.push(.Table(HelpSection { title: "Options", rows: options }))
+    if !spec.examples.is_empty() { blocks.push(.Examples(spec.examples.clone())) }
+    blocks.push(.Lines([site_line(palette)]))
+    blocks
+}
+
+/// The name and what follows it, as in `add <package>`.
+priv fn CommandSpec.synopsis(spec: CommandSpec) -> str {
+    if spec.operands == "" { spec.name.clone() } else { "${spec.name} ${spec.operands}" }
+}
+
+priv fn CommandSpec.summary_with_aliases(spec: CommandSpec) -> str {
+    match spec.aliases.len() {
+        0 => spec.summary.clone(),
+        1 => "${spec.summary} (alias: ${spec.aliases[0]})",
+        _ => "${spec.summary} (aliases: ${std.text.join(spec.aliases, ", ")})",
+    }
+}
+
+/// The option as typed, and what it does. Long names start in the same column.
+priv fn OptionSpec.help_row(option: OptionSpec) -> (str, str) {
+    let short = option.id.short()
+    let flags = if short == "" { "    --${option.id.name()}" } else { "-${short}, --${option.id.name()}" }
+    if option.takes is .Value { shown, .. } { ("${flags} ${shown}", option.help.clone()) } else { (flags, option.help.clone()) }
+}
+
+/// The text of `blocks` in the colours of `palette`, with an empty line before and after.
+priv fn render_help(palette: bskills.ui.Palette, blocks: Vec<HelpBlock>) -> str {
+    let bold = palette.start_bold()
+    let dim = palette.start_dim()
+    let reset = palette.reset()
+    let terms: Vec<str> = []
+    let commands: Vec<str> = []
+    for block in blocks {
+        match block {
+            .Table(section) => for (term, _) in section.rows { terms.push(term.clone()) },
+            // A line without a note may be long, and must not push the notes away.
+            .Examples(examples) => for shown in examples { if shown.note != "" { commands.push(shown.line.clone()) } },
+            .Lines(_) => {},
+        }
+    }
+    let term_width = max_width(terms)
+    let command_width = max_width(commands)
+    let lines: Vec<str> = []
+    for block in blocks {
+        lines.push("")
+        match block {
+            .Lines(texts) => lines.append_cloned(texts),
+            .Table(section) => {
+                lines.push("${bold}${section.title}:${reset}")
+                for (term, meaning) in section.rows { lines.push("  ${padded(term, term_width)}  ${meaning}") }
+            },
+            .Examples(examples) => {
+                lines.push("${bold}Examples:${reset}")
+                for shown in examples {
+                    lines.push(if shown.note == "" {
+                        "  ${dim}$$${reset} bskills ${shown.line}"
+                    } else {
+                        "  ${dim}$$${reset} bskills ${padded(shown.line, command_width)}  ${dim}# ${shown.note}${reset}"
+                    })
+                }
+            },
+        }
+    }
+    lines.push("")
+    std.text.join(lines, "\n")
+}
+
+priv fn max_width(texts: Vec<str>) -> u64 {
+    let width: u64 = 0
+    for text in texts { width = std.num.max(width, std.text.str_width(text)) }
+    width
+}
+
+/// `text` with spaces after it up to `width` columns.
+priv fn padded(text: str, width: u64) -> str { "${text}${std.text.repeat(" ", width - std.text.str_width(text))}" }
+
+priv fn capitalized(name: str) -> str { "${std.text.ascii_upper_str(name[0..1].clone())}${name[1..name.len()]}" }
+
+priv fn usage_line(palette: bskills.ui.Palette, usage: str) -> str { "${palette.start_bold()}Usage:${palette.reset()} ${usage}" }
+
+priv fn site_line(palette: bskills.ui.Palette) -> str {
+    "Discover more skills at ${palette.start_text()}https://skills.sh/${palette.reset()}"
+}
+
+priv const LOGO: [str; 6] = [
+    "███████╗██╗  ██╗██╗██╗     ██╗     ███████╗",
+    "██╔════╝██║ ██╔╝██║██║     ██║     ██╔════╝",
+    "███████╗█████╔╝ ██║██║     ██║     ███████╗",
+    "╚════██║██╔═██╗ ██║██║     ██║     ╚════██║",
+    "███████║██║  ██╗██║███████╗███████╗███████║",
+    "╚══════╝╚═╝  ╚═╝╚═╝╚══════╝╚══════╝╚══════╝",
+]

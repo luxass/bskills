@@ -1,8 +1,19 @@
 /// Creates a skill: `bskills init`. Mirrors upstream's `src/commands/init.ts`.
 namespace bskills.commands
 
+pub fn init_command() -> CommandSpec {
+    CommandSpec {
+        name: "init",
+        operands: "[name]",
+        group: .Project,
+        summary: "Create a new skill",
+        details: ["Writes a starter <name>/SKILL.md, or ./SKILL.md without a name."],
+        examples: [example("init my-skill")],
+    }
+}
+
 pub fn run_init(mut ctx: Context, args: Vec<str>) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
-    let parsed = verify_args(args, [])?
+    let parsed = init_command().verify(args)?
     ctx.console.print_line()
     init_skill(ctx, if parsed.positionals.len() > 0 { parsed.positionals[0].clone() } else { "" })?
     0

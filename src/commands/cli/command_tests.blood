@@ -1,0 +1,69 @@
+namespace bskills.commands
+
+test "every name, alias and old name runs its command" {
+    let names: Vec<(Command, Vec<str>)> = [
+        (.Add, ["add", "a"]),
+        (.Use, ["use"]),
+        (.Remove, ["remove", "rm", "r"]),
+        (.List, ["list", "ls"]),
+        (.Find, ["find", "search", "f", "s"]),
+        (.Check, ["check"]),
+        (.Update, ["update", "upgrade"]),
+        (.Migrate, ["migrate"]),
+        (.Install, ["install", "i"]),
+        (.ExperimentalInstall, ["experimental_install"]),
+        (.Init, ["init"]),
+        (.Sync, ["sync", "experimental_sync"]),
+        (.Config, ["config"]),
+    ]
+    assert [command for (command, _) in names] == [command for command in ALL_COMMANDS]
+    for (command, typed) in names {
+        let spec = command.spec()
+        let declared: Vec<str> = [spec.name.clone()]
+        declared.append_cloned(spec.aliases)
+        declared.append_cloned(spec.old_names)
+        assert declared == typed
+        for name in typed { assert Command.named(name) == .Some(command) }
+    }
+    for name in ["", "ad", "Add", "--add", "experimental_add"] { assert Command.named(name) == .None }
+}
+
+test "no command declares a name or a letter twice" {
+    for command in ALL_COMMANDS {
+        let seen: Vec<str> = []
+        for option in command.spec().options {
+            for flag in [option.id.name(), option.id.short()] {
+                if flag == "" { continue }
+                assert !seen.contains(flag)
+                seen.push(flag.clone())
+            }
+            assert option.help != ""
+        }
+    }
+}
+
+test "reads what a command line asks for" {
+    let lines: Vec<(Vec<str>, Request)> = [
+        ([], .Banner),
+        (["-v"], .Version),
+        (["--version", "add"], .Version),
+        (["-h"], .Help(.None)),
+        (["--help", "add"], .Help(.None)),
+        (["add", "src", "-h"], .Help(.Some(.Add))),
+        (["rm", "--", "--help"], .Help(.Some(.Remove))),
+        (["nope", "--help"], .Help(.None)),
+        (["rm", "-y", "one"], .Run { command: .Remove, args: ["-y", "one"] }),
+        (["experimental_sync"], .Run { command: .Sync, args: [] }),
+        // Only the flag alone asks for help, and only after the command does a version flag mean nothing.
+        (["add", "-gh", "--help=1", "-v"], .Run { command: .Add, args: ["-gh", "--help=1", "-v"] }),
+        (["nope", "-y"], .Unknown { name: "nope" }),
+    ]
+    for (args, wanted) in lines { assert Request.from_args(args) == wanted }
+}
+
+test "an unknown command names the program to ask" {
+    let d = unknown_command("nope")
+    assert d.code == "SKILLS_UNKNOWN_COMMAND"
+    assert d.why == "Unknown command: nope"
+    assert d.fix.contains("bskills --help") && !d.fix.contains("Run skills")
+}

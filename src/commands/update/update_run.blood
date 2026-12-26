@@ -16,30 +16,58 @@ pub struct UpdateOptions {
     pub skills: Vec<str> = [],
 }
 
+pub fn update_command() -> CommandSpec {
+    CommandSpec {
+        name: "update",
+        aliases: ["upgrade"],
+        operands: "[skills...]",
+        group: .Updates,
+        summary: "Update skills to their latest versions",
+        options: [
+            switch_option(.Global, "Global skills only"),
+            switch_option(.Project, "Project skills only"),
+            switch_option(.Yes, "Skip scope prompt (auto-detect: project if in a project, else global)"),
+            single_value_option(.Source, "<source>", "a skill source", "Only check or update skills from this lock source"),
+            switch_option(.Prune, "Remove verified project skills deleted upstream (update only)"),
+            switch_option(.Discover, "Install new skills from tracked Git sources (update only)"),
+            switch_option(.Audit, "Run skills.sh security audit checks (overrides audit: false)"),
+            switch_option(.BypassAudit, "Skip skills.sh security audit checks"),
+            switch_option(.Json, "Output check or update results as JSON (update requires -y)"),
+            no_telemetry_option(),
+            no_config_option(),
+        ],
+        examples: [
+            example("update"),
+            example("update my-skill", "update a single skill"),
+            example("update -g", "update global skills only"),
+        ],
+    }
+}
+
+/// `check` reads the options of `update`, and then never asks, installs or removes anything.
+pub fn check_command() -> CommandSpec {
+    CommandSpec {
+        name: "check",
+        aliases: [],
+        summary: "Check for updates without installing them",
+        details: ["Also reports skills that were changed locally."],
+        examples: [example("check", "show what update would change")],
+        ..update_command()
+    }
+}
+
 pub fn parse_update_options(args: Vec<str>) -> UpdateOptions fails { bskills.core.Diag } {
-    let parsed = verify_args(args, [
-        switch_option("global", "g"),
-        switch_option("project", "p"),
-        switch_option("yes", "y"),
-        switch_option("prune"),
-        switch_option("discover"),
-        switch_option("bypass-audit"),
-        switch_option("audit"),
-        switch_option("no-telemetry"),
-        switch_option("no-config"),
-        switch_option("json"),
-        single_value_option("source", "", "a skill source"),
-    ])?
+    let parsed = update_command().verify(args)?
     UpdateOptions {
-        global: parsed.has("global"),
-        project: parsed.has("project"),
-        yes: parsed.has("yes"),
-        prune: parsed.has("prune"),
-        discover: parsed.has("discover"),
-        bypass_audit: parsed.has("bypass-audit"),
-        audit: parsed.has("audit"),
-        json: parsed.has("json"),
-        source: parsed.first("source"),
+        global: parsed.has(.Global),
+        project: parsed.has(.Project),
+        yes: parsed.has(.Yes),
+        prune: parsed.has(.Prune),
+        discover: parsed.has(.Discover),
+        bypass_audit: parsed.has(.BypassAudit),
+        audit: parsed.has(.Audit),
+        json: parsed.has(.Json),
+        source: parsed.first(.Source),
         skills: parsed.positionals.clone(),
     }
 }

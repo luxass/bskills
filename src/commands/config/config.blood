@@ -29,16 +29,74 @@ pub fn ConfigTarget.path(target: ConfigTarget, cwd: str) -> str needs { std.sys.
     if bskills.config.discover_config_file(path)? is .Some(found) { found.path.clone() } else { path }
 }
 
+pub fn config_command() -> CommandSpec {
+    CommandSpec {
+        name: "config",
+        operands: "[subcommand]",
+        group: .Project,
+        summary: "View, edit and validate YAML configuration",
+        details: [
+            "Write commands target local (./skills.config.yaml) by default; pass -g, --global",
+            "to target global config (~/.config/skills/config.yaml), mirroring git config.",
+        ],
+        sections: [
+            HelpSection { title: "Subcommands", rows: [
+                ("list (default)", "Show effective merged config with source origin"),
+                ("get <key>", "Print a single config value (dot-notation, e.g. agents.default)"),
+                ("set <key> <value...>", "Set a config key (preserves YAML comments)"),
+                ("unset <key>", "Remove a config key (preserves YAML comments)"),
+                ("edit", "Open config in $$VISUAL / $$EDITOR and validate on close"),
+                ("path", "Print resolved config file path(s)"),
+                ("init", "Create a commented starter config file"),
+                ("validate", "Validate config file(s) strictly (exits 1 on any warning or error)"),
+            ] },
+            HelpSection { title: "Keys", rows: [
+                ("scope", "'project' | 'global' (global only)"),
+                ("telemetry", "true | false (global only)"),
+                ("mode", "'auto' | 'symlink' | 'copy'"),
+                ("lockfile", "true | false"),
+                ("gitignore", "'auto' | 'always' | false (true aliases 'auto')"),
+                ("audit", "true | false (global only)"),
+                ("audit.enabled", "true | false (global only)"),
+                ("audit.exclude", "<owner/repo | owner/repo@skill>... (global only)"),
+                ("fullDepth", "true | false"),
+                ("includeInternal", "true | false"),
+                ("exclude", "<skill | glob>..."),
+                ("duplicates", "'first' | 'error'"),
+                ("symlinks", "'follow' | 'reject'"),
+                ("git.submodules", "'same-host' | 'all' (global only)"),
+                ("git.minimumAge", "Whole minutes, enables verification when positive (global only)"),
+                ("git.verifiedOnly", "Require GitHub-verified commits (global only)"),
+                ("agents.include", "<agent>..."),
+                ("agents.exclude", "<agent>..."),
+                ("agents.default", "<agent>..."),
+                ("wellKnown.maxIndexSize", "<size> (e.g. '8MiB', '512KiB', or bytes; max 64MiB)"),
+            ] },
+        ],
+        options: [
+            switch_option(.Local, "Target local project config (./skills.config.yaml)"),
+            switch_option(.Global, "Target global user config (~/.config/skills/config.yaml)"),
+            switch_option(.Json, "Output as JSON (for list / get / path / validate)"),
+            switch_option(.Force, "Overwrite existing file (for init)"),
+        ],
+        examples: [
+            example("config", "show effective configuration"),
+            example("config set -g scope global", "set global default scope"),
+            example("config set mode copy"),
+            example("config set agents.default claude-code codex"),
+            example("config set audit.exclude acme-org/internal-skills"),
+            example("config get agents.default"),
+            example("config edit"),
+            example("config validate"),
+        ],
+    }
+}
+
 pub fn run_config(mut ctx: Context, args: Vec<str>) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
-    let parsed = verify_args(args, [
-        switch_option("local", "l"),
-        switch_option("global", "g"),
-        switch_option("json"),
-        switch_option("force"),
-    ])?
+    let parsed = config_command().verify(args)?
     let command = if parsed.positionals.len() > 0 { parsed.positionals[0].clone() } else { "list" }
     let words: Vec<str> = [parsed.positionals[i].clone() for i in 1..parsed.positionals.len()]
-    let json = parsed.has("json")
+    let json = parsed.has(.Json)
     match command {
         "list" | "ls" => ctx.config_list(config_target(parsed)?, json)?,
         "get" => ctx.config_get(parsed, words, json)?,
@@ -49,7 +107,7 @@ pub fn run_config(mut ctx: Context, args: Vec<str>) -> u8 needs { CommandService
         "init" => {
             let target = config_target(parsed)?
             let path = target.path(ctx.host.cwd)?
-            bskills.config.init_config_file(path, target.scope(), parsed.has("force"))?
+            bskills.config.init_config_file(path, target.scope(), parsed.has(.Force))?
             let palette = ctx.console.palette
             ctx.console.print_result("${palette.green("Created")} ${target.id()} config at ${palette.start_cyan()}${path}${palette.reset()}")?
             0
@@ -60,8 +118,8 @@ pub fn run_config(mut ctx: Context, args: Vec<str>) -> u8 needs { CommandService
 }
 
 priv fn config_target(parsed: ParsedArgs) -> ConfigTarget fails { bskills.core.Diag } {
-    let local = parsed.has("local")
-    let global = parsed.has("global")
+    let local = parsed.has(.Local)
+    let global = parsed.has(.Global)
     if local && global { fail bskills.config.invalid_option("--local / --global", "only one of --local or --global") }
     ConfigTarget { global, is_explicit: local || global }
 }

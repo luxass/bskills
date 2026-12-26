@@ -17,7 +17,7 @@ priv fn use_with_spawner(mut ctx: Context, args: Vec<str>, spawn: |Vec<str>| -> 
     }
     if options.sources.len() == 0 {
         print_error(ctx.console.palette, bskills.core.diag("SKILLS_MISSING_ARGUMENT", "Missing required argument: source"))
-        std.sys.Stdio.eprintln("\n${use_help()}\n")
+        std.sys.Stdio.eprintln(help_text(ctx.console.palette, .Some(.Use)))
         return 1
     }
     if options.sources.len() > 1 {

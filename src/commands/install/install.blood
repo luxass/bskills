@@ -14,19 +14,42 @@ pub struct InstallFromLockOptions {
     pub force: bool = false,
 }
 
+pub fn install_command() -> CommandSpec {
+    CommandSpec {
+        name: "install",
+        aliases: ["i"],
+        operands: "[package]",
+        group: .Project,
+        summary: "Restore skills from skills-lock.json",
+        details: ["With a package, it works like add and takes the options of add."],
+        options: [
+            list_option(.Agent, "<agents>", "an agent name", "Link to these agents (default: last selected, else detected)"),
+            switch_option(.Copy, "Copy skills into agent directories instead of linking them"),
+            switch_option(.DryRun, "Show what would be restored without installing anything"),
+            switch_option(.FrozenLockfile, "Fail instead of changing skills-lock.json (default in CI)"),
+            switch_option(.NoFrozenLockfile, "Allow skills-lock.json to change in CI"),
+            switch_option(.Force, "Reinstall skills that are already installed"),
+            no_config_option(),
+            no_telemetry_option(),
+        ],
+        examples: [example("install", "restore from skills-lock.json")],
+    }
+}
+
+/// The name from before 1.9. It never works like add.
+pub fn experimental_install_command() -> CommandSpec {
+    CommandSpec { name: "experimental_install", aliases: [], operands: "", group: .Hidden, details: [], ..install_command() }
+}
+
 pub fn parse_install_options(args: Vec<str>) -> InstallFromLockOptions fails { bskills.core.Diag } {
-    let parsed = verify_args(args, [
-        list_option("agent", "a", "an agent name"), switch_option("copy"), switch_option("dry-run"),
-        switch_option("frozen-lockfile"), switch_option("no-frozen-lockfile"), switch_option("force"),
-        switch_option("no-config"), switch_option("no-telemetry"),
-    ])?
+    let parsed = install_command().verify(args)?
     InstallFromLockOptions {
-        agents: parsed.all("agent"),
-        copy: parsed.has("copy"),
-        dry_run: parsed.has("dry-run"),
+        agents: parsed.all(.Agent),
+        copy: parsed.has(.Copy),
+        dry_run: parsed.has(.DryRun),
         // The refusal wins when both are given.
-        frozen_lockfile: if parsed.has("no-frozen-lockfile") { .Some(false) } else if parsed.has("frozen-lockfile") { .Some(true) } else { .None },
-        force: parsed.has("force"),
+        frozen_lockfile: if parsed.has(.NoFrozenLockfile) { .Some(false) } else if parsed.has(.FrozenLockfile) { .Some(true) } else { .None },
+        force: parsed.has(.Force),
     }
 }
 

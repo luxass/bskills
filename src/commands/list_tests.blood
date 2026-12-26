@@ -99,9 +99,10 @@ test "should show error for invalid agent filter" {
 
 test "should include list examples in help" {
     provide { std.sys.Env.Fixed(list_env()?), std.sys.Stdio.Capture } {
-        print_help(bskills.ui.new_console([]))?
-        let out = std.sys.Stdio.Capture.stdout_text()?
-        for example in ["bskills list", "bskills ls -g", "bskills ls -a claude-code"] { assert out.contains(example) }
+        let palette = bskills.ui.new_console([]).palette
+        for out in [help_text(palette), help_text(palette, .Some(.List))] {
+            for example in ["bskills list", "bskills ls -g", "bskills ls -a claude-code"] { assert out.contains(example) }
+        }
     }
 }
 

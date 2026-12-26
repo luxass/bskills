@@ -112,6 +112,6 @@ test "quotes a name that YAML would read as something else" {
 }
 
 test "takes a name that starts with a dash after --" {
-    assert verify_args(["--", "-my-skill"], [])?.positionals == ["-my-skill"]
-    assert verify_args([], [])?.positionals == []
+    assert init_command().verify(["--", "-my-skill"])?.positionals == ["-my-skill"]
+    assert init_command().verify([])?.positionals == []
 }

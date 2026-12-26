@@ -15,7 +15,9 @@ test "prints the version" {
 test "refuses an unknown command" {
     provide { std.sys.MemFs, std.sys.Env.Fixed(person_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
         assert run_here(["nope"]) == 1
-        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("[SKILLS_UNKNOWN_COMMAND] Unknown command: nope\n")
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.starts_with("[SKILLS_UNKNOWN_COMMAND] Unknown command: nope\n")
+        assert out.contains("bskills --help")
     }
 }
 
@@ -23,6 +25,19 @@ test "experimental_install --help routes to top-level help" {
     provide { std.sys.MemFs, std.sys.Env.Fixed(person_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
         assert run_here(["experimental_install", "--help"]) == 0
         assert std.sys.Stdio.Capture.stdout_text()?.contains("Usage: bskills <command> [options]")
+    }
+}
+
+test "every command answers --help with its own usage and runs nothing" {
+    for name in ["add", "a", "use", "remove", "list", "ls", "find", "check", "update", "upgrade", "migrate", "install", "i", "init", "sync", "experimental_sync", "config"] {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(person_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+            let .Some(command) = bskills.commands.Command.named(name) else { fail std.NotFound { } }
+            assert run_here([name.clone(), "some-name", "--help"]) == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.starts_with("\nUsage: bskills ${command.spec().name}")
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+            assert std.sys.Fs.list("/")? == []
+            assert http.ClientStubCtrl.requests().len() == 0
+        }
     }
 }
 

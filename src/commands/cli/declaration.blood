@@ -1,0 +1,194 @@
+/// What a command declares about itself: its names, its options and its help.
+///
+/// The dispatch, the option parser and every help text read these values, so a flag is added in
+/// one place: the `options` of its command.
+///
+/// ```
+/// CommandSpec {
+///     name: "list", aliases: ["ls"], group: .Manage, summary: "List installed skills",
+///     options: [switch_option(.Global, "List global skills")],
+///     examples: [example("ls -g", "list global skills")],
+/// }
+/// ```
+namespace bskills.commands
+
+pub struct CommandSpec {
+    pub name: str,
+    pub aliases: Vec<str> = [],
+    /// Names from before 1.9. They run the command, but no help shows them.
+    pub old_names: Vec<str> = [],
+    /// What follows the name in the usage line, such as `<package>`.
+    pub operands: str = "",
+    /// One line, short enough for the banner.
+    pub summary: str,
+    pub group: CommandGroup,
+    /// More lines for the command's own help.
+    pub details: Vec<str> = [],
+    pub options: Vec<OptionSpec> = [],
+    /// Tables for the command's own help, such as its subcommands.
+    pub sections: Vec<HelpSection> = [],
+    pub examples: Vec<Example> = [],
+}
+
+/// Where the main help lists a command.
+@derive(Eq, Show, Copy)
+pub enum CommandGroup {
+    Manage,
+    Updates,
+    Project,
+    /// In no list. Its `--help` is the main help.
+    Hidden,
+}
+
+/// A table in a help text: a title, and rows of a term and its meaning.
+@derive(Eq, Show)
+pub struct HelpSection {
+    pub title: str,
+    pub rows: Vec<(str, str)>,
+}
+
+/// A command line to copy. `line` is without the program's name.
+@derive(Eq, Show)
+pub struct Example {
+    pub line: str,
+    pub note: str,
+}
+
+pub fn example(line: str, note: str = "") -> Example { Example { line: line.clone(), note: note.clone() } }
+
+/// An option that a command knows.
+@derive(Eq, Show)
+pub struct OptionSpec {
+    pub id: OptionId,
+    pub takes: Takes,
+    /// One line for the help.
+    pub help: str,
+}
+
+/// What follows an option on the command line.
+@derive(Eq, Show)
+pub enum Takes {
+    /// The option is on or off. `--flag=value` is refused.
+    Nothing,
+    /// `shown` stands for the value in the help, as in `<agents>`. `wants` names it in the error
+    /// for a missing value, as in `an agent name`.
+    Value { repeat: Repeat, shown: str, wants: str },
+}
+
+/// How an option gets more than one value.
+@derive(Eq, Show, Copy)
+pub enum Repeat {
+    /// One value for each use of the flag.
+    EachUse,
+    /// One value, and one use of the flag.
+    Once,
+    /// `--flag a b` takes every word up to the next option; `--flag=a` takes one.
+    List,
+}
+
+pub fn switch_option(id: OptionId, help: str) -> OptionSpec { OptionSpec { id, takes: .Nothing, help: help.clone() } }
+
+pub fn value_option(id: OptionId, shown: str, wants: str, help: str) -> OptionSpec {
+    valued_option(id, .EachUse, shown, wants, help)
+}
+
+pub fn single_value_option(id: OptionId, shown: str, wants: str, help: str) -> OptionSpec {
+    valued_option(id, .Once, shown, wants, help)
+}
+
+pub fn list_option(id: OptionId, shown: str, wants: str, help: str) -> OptionSpec {
+    valued_option(id, .List, shown, wants, help)
+}
+
+priv fn valued_option(id: OptionId, repeat: Repeat, shown: str, wants: str, help: str) -> OptionSpec {
+    OptionSpec { id, takes: .Value { repeat, shown: shown.clone(), wants: wants.clone() }, help: help.clone() }
+}
+
+/// The options that every command takes. `bskills.ui.color_enabled` reads them.
+pub fn global_options() -> Vec<OptionSpec> {
+    [
+        switch_option(.Color, "Use colors also when the output is not a terminal"),
+        switch_option(.NoColor, "Never use colors"),
+    ]
+}
+
+/// For a command that calls `Context.load_config`, which reads this flag.
+pub fn no_config_option() -> OptionSpec { switch_option(.NoConfig, "Ignore YAML config files") }
+
+/// For a command that calls `Context.load_config`, which reads this flag.
+pub fn no_telemetry_option() -> OptionSpec { switch_option(.NoTelemetry, "Disable telemetry for this invocation") }
+
+/// The name of an option. A command asks for its options by these, so a misspelled name does not
+/// compile. A name has the same letter in every command.
+@derive(Eq, Show, Copy)
+pub enum OptionId {
+    Agent, All, Audit, BypassAudit, Color, Copy, Discover, DryRun, Exclude, Force, FrozenLockfile, FullDepth,
+    Gitignore, Global, Help, Include, IncludeInternal, Json, List, Local, Metadata, NoCleanup, NoColor, NoConfig,
+    NoFrozenLockfile, NoFullDepth, NoGitignore, NoIncludeInternal, NoLockfile, NoRemote, NoTelemetry, Owner,
+    Project, Prune, Quiet, Recursive, Rename, Skill, Source, Subagent, Symlink, Yes,
+}
+
+/// The option as typed after `--`.
+pub fn OptionId.name(id: OptionId) -> str {
+    match id {
+        .Agent => "agent",
+        .All => "all",
+        .Audit => "audit",
+        .BypassAudit => "bypass-audit",
+        .Color => "color",
+        .Copy => "copy",
+        .Discover => "discover",
+        .DryRun => "dry-run",
+        .Exclude => "exclude",
+        .Force => "force",
+        .FrozenLockfile => "frozen-lockfile",
+        .FullDepth => "full-depth",
+        .Gitignore => "gitignore",
+        .Global => "global",
+        .Help => "help",
+        .Include => "include",
+        .IncludeInternal => "include-internal",
+        .Json => "json",
+        .List => "list",
+        .Local => "local",
+        .Metadata => "metadata",
+        .NoCleanup => "no-cleanup",
+        .NoColor => "no-color",
+        .NoConfig => "no-config",
+        .NoFrozenLockfile => "no-frozen-lockfile",
+        .NoFullDepth => "no-full-depth",
+        .NoGitignore => "no-gitignore",
+        .NoIncludeInternal => "no-include-internal",
+        .NoLockfile => "no-lockfile",
+        .NoRemote => "no-remote",
+        .NoTelemetry => "no-telemetry",
+        .Owner => "owner",
+        .Project => "project",
+        .Prune => "prune",
+        .Quiet => "quiet",
+        .Recursive => "recursive",
+        .Rename => "rename",
+        .Skill => "skill",
+        .Source => "source",
+        .Subagent => "subagent",
+        .Symlink => "symlink",
+        .Yes => "yes",
+    }
+}
+
+/// The letter that stands for the option after one dash, or "" when it has none.
+pub fn OptionId.short(id: OptionId) -> str {
+    match id {
+        .Agent => "a",
+        .Global => "g",
+        .Help => "h",
+        // `add` lists and `config` is local: no command has both.
+        .List | .Local => "l",
+        .Project => "p",
+        .Quiet => "q",
+        .Recursive => "r",
+        .Skill => "s",
+        .Yes => "y",
+        _ => "",
+    }
+}
