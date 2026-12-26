@@ -1,33 +1,26 @@
 /// Changes config files for `bskills config`.
 namespace bskills.config
 
-/// Fails when `bskills config` does not know `key`.
-pub fn assert_config_key(key: str) fails { bskills.core.Diag } {
-    if !config_key_paths().contains(key) { fail unknown_set_key(key) }
-}
-
 /// Sets `key` in the config file `path`, creating the file when needed, and answers the value.
-pub fn set_config_value(path: str, key: str, values: Vec<str>, scope: Scope, agent_ids: Vec<str>) -> std.json.Value
+pub fn set_config_value(path: str, key: ConfigKey, values: Vec<str>, scope: Scope, agent_ids: Vec<str>) -> std.json.Value
     needs { std.sys.Fs, std.sys.Clock } fails { bskills.core.Diag, std.sys.IoError } {
-    assert_config_key(key)?
-    if scope is .Project && is_global_only_key(key) { fail key_is_global_only(key) }
+    if scope is .Project && key.is_global_only() { fail key_is_global_only(key.path()) }
     let value = parse_config_set_value(key, values, agent_ids)?
     with_config_lock(path, scope) { target =>
         let content = existing_config_text(target)? ?? "${schema_line()}\n{}\n"
-        let edited = edit_yaml(target, content, key.split("."), .Some(value.clone()))? ?? content
+        let edited = edit_yaml(target, content, key.path().split("."), .Some(value.clone()))? ?? content
         bskills.lock.write_file_atomic(target, edited, 0o600)?
     }?
     value
 }
 
 /// Removes `key` from the config file `path`; answers whether it was there.
-pub fn unset_config_value(path: str, key: str, scope: Scope) -> bool
+pub fn unset_config_value(path: str, key: ConfigKey, scope: Scope) -> bool
     needs { std.sys.Fs, std.sys.Clock } fails { bskills.core.Diag, std.sys.IoError } {
-    assert_config_key(key)?
     if !(std.sys.Fs.exists(path)?) { return false }
     with_config_lock(path, scope) { target =>
         let content = existing_config_text(target)? ?? ""
-        let edited = edit_yaml(target, content, key.split("."), .None)?
+        let edited = edit_yaml(target, content, key.path().split("."), .None)?
         if edited is .Some(text) { bskills.lock.write_file_atomic(target, text, 0o600)? }
         edited is .Some(_)
     }?
@@ -44,45 +37,45 @@ pub fn init_config_file(path: str, scope: Scope, force: bool)
 }
 
 /// The value that the command-line words `values` stand for as the setting `key`.
-pub fn parse_config_set_value(key: str, values: Vec<str>, agent_ids: Vec<str>) -> std.json.Value fails { bskills.core.Diag } {
-    assert_config_key(key)?
-    if values.len() == 0 { fail bskills.core.diag("SKILLS_OPTION_REQUIRES_VALUE", "${key} requires a value") }
+pub fn parse_config_set_value(key: ConfigKey, values: Vec<str>, agent_ids: Vec<str>) -> std.json.Value fails { bskills.core.Diag } {
+    let name = key.path()
+    if values.len() == 0 { fail bskills.core.diag("SKILLS_OPTION_REQUIRES_VALUE", "${name} requires a value") }
     match key {
-        "scope" => choice_option(key, values, SCOPE_NAMES)?,
-        "mode" => choice_option(key, values, MODE_NAMES)?,
-        "gitignore" => match std.text.ascii_lower_str(single_value(key, values)?.trim()) {
+        .Scope => choice_option(name, values, SCOPE_NAMES)?,
+        .Mode => choice_option(name, values, MODE_NAMES)?,
+        .Duplicates => choice_option(name, values, DUPLICATES_NAMES)?,
+        .Symlinks => choice_option(name, values, SYMLINKS_NAMES)?,
+        .GitSubmodules => choice_option(name, values, SUBMODULES_NAMES)?,
+        .Telemetry | .Lockfile | .Audit | .AuditEnabled | .FullDepth | .IncludeInternal | .GitVerifiedOnly => boolean_option(name, single_value(name, values)?)?,
+        .Gitignore => match std.text.ascii_lower_str(single_value(name, values)?.trim()) {
             "auto" | "true" => bskills.lock.json_text("auto"),
             "always" => bskills.lock.json_text("always"),
             "false" | "never" => .Bool(false),
-            _ => fail invalid_option(key, "'auto', 'always', true, or false"),
+            _ => fail invalid_option(name, "'auto', 'always', true, or false"),
         },
-        "duplicates" => choice_option(key, values, DUPLICATES_NAMES)?,
-        "symlinks" => choice_option(key, values, SYMLINKS_NAMES)?,
-        "git.submodules" => choice_option(key, values, SUBMODULES_NAMES)?,
-        "git.minimumAge" => {
-            let text = single_value(key, values)?.trim()
+        .GitMinimumAge => {
+            let text = single_value(name, values)?.trim()
             if is_digits(text) && whole_minutes(text) is .Some(minutes) { return std.json.Value.from_u64(minutes) }
-            fail invalid_option(key, "a non-negative integer in minutes")
+            fail invalid_option(name, "a non-negative integer in minutes")
         },
-        "audit.exclude" => list_option(key, comma_separated(values), "one or more owner/repo or owner/repo@skill entries")?,
-        "exclude" => {
+        .AuditExclude => list_option(name, comma_separated(values), "one or more owner/repo or owner/repo@skill entries")?,
+        .Exclude => {
             let patterns: Vec<str> = []
             for value in values { patterns.append_move(split_exclude_patterns(value)) }
-            list_option(key, patterns, "one or more skill names or glob patterns")?
+            list_option(name, patterns, "one or more skill names or glob patterns")?
         },
-        "agents.include" | "agents.exclude" | "agents.default" => {
+        .AgentsInclude | .AgentsExclude | .AgentsDefault => {
             let ids = comma_separated(values)
-            let list = list_option(key, ids, "one or more valid agent IDs")?
+            let list = list_option(name, ids, "one or more valid agent IDs")?
             let invalid: Vec<str> = [id.clone() for id in ids if !agent_ids.contains(id)]
             if invalid.len() > 0 { fail invalid_agents(invalid, agent_ids) }
             list
         },
-        "wellKnown.maxIndexSize" => {
-            let text = single_value(key, values)?.trim()
-            let .Some(bytes) = parse_well_known_max_index_bytes(bskills.lock.json_text(text)) else { fail invalid_option(key, MAX_INDEX_SIZE_EXPECTED) }
+        .MaxIndexSize => {
+            let text = single_value(name, values)?.trim()
+            let .Some(bytes) = parse_well_known_max_index_bytes(bskills.lock.json_text(text)) else { fail invalid_option(name, MAX_INDEX_SIZE_EXPECTED) }
             if is_digits(text) { std.json.Value.from_u64(bytes) } else { bskills.lock.json_text(text) }
         },
-        _ => boolean_option(key, single_value(key, values)?)?,
     }
 }
 

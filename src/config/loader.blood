@@ -26,13 +26,13 @@ pub struct LoadedConfig {
     pub global_file: Option<str> = .None,
     pub explicit_file: Option<str> = .None,
     /// The key paths that a layer set.
-    priv origins: Map<str, ConfigSource>,
+    priv origins: Map<ConfigKey, ConfigSource>,
     /// What was wrong, for the caller to print.
     pub warnings: Vec<bskills.core.Diag> = [],
 }
 
-/// Where the value of the key path `key` comes from.
-pub fn LoadedConfig.origin(loaded: LoadedConfig, key: str) -> ConfigSource { loaded.origins.get_cloned(key) ?? .Default }
+/// Where the value of `key` comes from.
+pub fn LoadedConfig.origin(loaded: LoadedConfig, key: ConfigKey) -> ConfigSource { loaded.origins.get_cloned(key) ?? .Default }
 
 /// What to load.
 @derive(Eq)
@@ -126,41 +126,41 @@ priv fn LoadedConfig.apply_environment(mut loaded: LoadedConfig) needs { std.sys
     loaded.merge(move settings, .Env)
 }
 
-/// Lays the settings of one layer over those merged so far, key path by key path.
+/// Lays the settings of one layer over those merged so far, key by key.
 priv fn LoadedConfig.merge(mut loaded: LoadedConfig, move next: SkillsConfig, source: ConfigSource) {
     let layer = LayerMerge { source, origins: std.mem.replace(mut loaded.origins, Map.new()) }
-    layer.set("scope", mut loaded.config.scope, move next.scope)
-    layer.set("telemetry", mut loaded.config.telemetry, move next.telemetry)
-    layer.set("mode", mut loaded.config.mode, move next.mode)
-    layer.set("lockfile", mut loaded.config.lockfile, move next.lockfile)
-    layer.set("gitignore", mut loaded.config.gitignore, move next.gitignore)
-    layer.set("fullDepth", mut loaded.config.full_depth, move next.full_depth)
-    layer.set("includeInternal", mut loaded.config.include_internal, move next.include_internal)
-    layer.set("exclude", mut loaded.config.exclude, move next.exclude)
-    layer.set("duplicates", mut loaded.config.duplicates, move next.duplicates)
-    layer.set("symlinks", mut loaded.config.symlinks, move next.symlinks)
-    layer.set("wellKnown.maxIndexSize", mut loaded.config.max_index_size, move next.max_index_size)
+    layer.set(.Scope, mut loaded.config.scope, move next.scope)
+    layer.set(.Telemetry, mut loaded.config.telemetry, move next.telemetry)
+    layer.set(.Mode, mut loaded.config.mode, move next.mode)
+    layer.set(.Lockfile, mut loaded.config.lockfile, move next.lockfile)
+    layer.set(.Gitignore, mut loaded.config.gitignore, move next.gitignore)
+    layer.set(.FullDepth, mut loaded.config.full_depth, move next.full_depth)
+    layer.set(.IncludeInternal, mut loaded.config.include_internal, move next.include_internal)
+    layer.set(.Exclude, mut loaded.config.exclude, move next.exclude)
+    layer.set(.Duplicates, mut loaded.config.duplicates, move next.duplicates)
+    layer.set(.Symlinks, mut loaded.config.symlinks, move next.symlinks)
+    layer.set(.MaxIndexSize, mut loaded.config.max_index_size, move next.max_index_size)
     if next.audit is .Some(_) {
         let merged = loaded.config.audit.take() ?? AuditConfig { }
         let audit = next.audit.take() ?? AuditConfig { }
-        layer.origins.insert("audit", source)
-        layer.set("audit.enabled", mut merged.enabled, move audit.enabled)
-        layer.set("audit.exclude", mut merged.exclude, move audit.exclude)
+        layer.origins.insert(.Audit, source)
+        layer.set(.AuditEnabled, mut merged.enabled, move audit.enabled)
+        layer.set(.AuditExclude, mut merged.exclude, move audit.exclude)
         loaded.config.audit = .Some(move merged)
     }
     if next.git is .Some(git) {
         let merged = loaded.config.git ?? GitConfig { }
-        layer.set("git.submodules", mut merged.submodules, git.submodules)
-        layer.set("git.minimumAge", mut merged.minimum_age, git.minimum_age)
-        layer.set("git.verifiedOnly", mut merged.verified_only, git.verified_only)
+        layer.set(.GitSubmodules, mut merged.submodules, git.submodules)
+        layer.set(.GitMinimumAge, mut merged.minimum_age, git.minimum_age)
+        layer.set(.GitVerifiedOnly, mut merged.verified_only, git.verified_only)
         loaded.config.git = .Some(merged)
     }
     if next.agents is .Some(_) {
         let merged = loaded.config.agents.take() ?? AgentsConfig { }
         let agents = next.agents.take() ?? AgentsConfig { }
-        layer.set("agents.include", mut merged.include, move agents.include)
-        layer.set("agents.exclude", mut merged.exclude, move agents.exclude)
-        layer.set("agents.default", mut merged.default, move agents.default)
+        layer.set(.AgentsInclude, mut merged.include, move agents.include)
+        layer.set(.AgentsExclude, mut merged.exclude, move agents.exclude)
+        layer.set(.AgentsDefault, mut merged.default, move agents.default)
         loaded.config.agents = .Some(move merged)
     }
     loaded.origins = move layer.origins
@@ -169,12 +169,12 @@ priv fn LoadedConfig.merge(mut loaded: LoadedConfig, move next: SkillsConfig, so
 /// One layer on its way into the merged settings.
 priv struct LayerMerge {
     source: ConfigSource,
-    origins: Map<str, ConfigSource>,
+    origins: Map<ConfigKey, ConfigSource>,
 }
 
 /// Puts `value` in `setting` when the layer has one, and records where it came from.
-priv fn LayerMerge.set<T>(mut layer: LayerMerge, key: str, mut setting: Option<T>, move value: Option<T>) {
+priv fn LayerMerge.set<T>(mut layer: LayerMerge, key: ConfigKey, mut setting: Option<T>, move value: Option<T>) {
     if value is .None { return }
     setting = move value
-    layer.origins.insert(key.clone(), layer.source)
+    layer.origins.insert(key, layer.source)
 }

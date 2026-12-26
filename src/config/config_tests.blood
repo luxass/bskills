@@ -33,7 +33,7 @@ priv fn set(path: str, key: str, values: Vec<str>) -> str needs { std.sys.Fs, st
     let scope: Scope = if path == GLOBAL_FILE { .Global } else { .Project }
     std.sys.Fs.make_dir_all("/project")?
     try {
-        bskills.lock.stringify_lock(set_config_value(path, key, values, scope, known_agents())?)
+        bskills.lock.stringify_lock(set_config_value(path, ConfigKey.parse(key)?, values, scope, known_agents())?)
     } catch {
         bskills.core.Diag { code, .. } => code.clone(),
         _ => ?,
@@ -87,15 +87,15 @@ test "merges global -> local -> curated env with per-subkey merging for agents a
             agents: .Some(AgentsConfig { exclude: .Some(["windsurf"]), default: .Some(["claude-code"]) }),
         }
         assert loaded.config == expected
-        assert loaded.origin("scope") == .Global
-        assert loaded.origin("mode") == .Local
-        assert loaded.origin("telemetry") == .Env
-        assert loaded.origin("includeInternal") == .Env
-        assert loaded.origin("exclude") == .Local
-        assert loaded.origin("agents.exclude") == .Global
-        assert loaded.origin("agents.default") == .Local
-        assert loaded.origin("audit.enabled") == .Global
-        assert loaded.origin("audit.exclude") == .Global
+        assert loaded.origin(.Scope) == .Global
+        assert loaded.origin(.Mode) == .Local
+        assert loaded.origin(.Telemetry) == .Env
+        assert loaded.origin(.IncludeInternal) == .Env
+        assert loaded.origin(.Exclude) == .Local
+        assert loaded.origin(.AgentsExclude) == .Global
+        assert loaded.origin(.AgentsDefault) == .Local
+        assert loaded.origin(.AuditEnabled) == .Global
+        assert loaded.origin(.AuditExclude) == .Global
     }
 }
 
@@ -112,13 +112,13 @@ test "allows exclude in both global and local config and lets local override glo
         write_config(GLOBAL_FILE, "exclude:\n  - alpha\n  - beta\n")?
         let global_only = load()?
         assert global_only.config.exclude == .Some(["alpha", "beta"])
-        assert global_only.origin("exclude") == .Global
+        assert global_only.origin(.Exclude) == .Global
         assert global_only.warnings.len() == 0
 
         write_config(LOCAL_FILE, "exclude: []\n")?
         let overridden = load()?
         assert overridden.config.exclude == .Some([])
-        assert overridden.origin("exclude") == .Local
+        assert overridden.origin(.Exclude) == .Local
         assert overridden.warnings.len() == 0
     }
 }
@@ -142,7 +142,7 @@ test "loads git.submodules: all from global config and applies/resets runtime po
         write_config(GLOBAL_FILE, "git:\n  submodules: all\n")?
         let loaded = load()?
         assert loaded.config.git == .Some(GitConfig { submodules: .Some(.All) })
-        assert loaded.origin("git.submodules") == .Global
+        assert loaded.origin(.GitSubmodules) == .Global
         assert runtime_policy(loaded.config, false, .None).submodules == .All
 
         let disabled = load_config_layers(LoadConfigOptions { cwd: "/project", agent_ids: known_agents(), disable_files: true })?
@@ -181,7 +181,7 @@ test "honors SKILLS_NO_CONFIG=1 and SKILLS_CONFIG=<path>" {
             assert explicit.config == (SkillsConfig { scope: .Some(.Global), mode: .Some(.Symlink) })
             assert explicit.explicit_file == .Some("/custom.yaml")
             assert explicit.local_file is .None
-            assert explicit.origin("scope") == .File
+            assert explicit.origin(.Scope) == .File
         }
         write_config("/custom.yaml", "mode: [\n")?
         let both = std.sys.EnvMap.from([("HOME", "/home"), ("SKILLS_CONFIG", "/custom.yaml"), ("SKILLS_NO_CONFIG", "1"), ("INSTALL_INTERNAL_SKILLS", "1")])?
@@ -237,7 +237,7 @@ test "preserves comments when setting and unsetting keys" {
         let _ = set(LOCAL_FILE, "agents.exclude", ["windsurf"])?
         let after_set = std.sys.Fs.read_text(LOCAL_FILE)?
         assert after_set == "${before.replace("mode: symlink", "mode: copy")}  exclude:\n    - windsurf\n"
-        assert unset_config_value(LOCAL_FILE, "agents.exclude", .Project)?
+        assert unset_config_value(LOCAL_FILE, .AgentsExclude, .Project)?
         assert std.sys.Fs.read_text(LOCAL_FILE)? == before.replace("mode: symlink", "mode: copy")
     }
 }
@@ -248,11 +248,11 @@ test "sets and unsets exclude in both local and global config while preserving g
         let _ = set(LOCAL_FILE, "exclude", ["draft-{one,two}", "beta", "beta"])?
         let loaded = load()?
         assert loaded.config.exclude == .Some(["draft-{one,two}", "beta"])
-        assert loaded.origin("exclude") == .Local
-        assert unset_config_value(LOCAL_FILE, "exclude", .Project)?
+        assert loaded.origin(.Exclude) == .Local
+        assert unset_config_value(LOCAL_FILE, .Exclude, .Project)?
         let after_unset = load()?
         assert after_unset.config.exclude == .Some(["global-one", "global-two"])
-        assert after_unset.origin("exclude") == .Global
+        assert after_unset.origin(.Exclude) == .Global
         assert set(LOCAL_FILE, "exclude", [" , "])? == "SKILLS_INVALID_OPTION_VALUE"
     }
 }
@@ -268,14 +268,14 @@ test "expands scalar audit: false when setting audit.exclude in global config" {
 test "keeps the Git age policy global and distinguishes omitted verification from false" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Fixed(home_env()?) } {
         let verified = "git.verifiedOnly"
-        assert value_text(effective_config_value(load()?.config, verified)) == "false"
+        assert bskills.lock.stringify_lock(effective_config_value(load()?.config, .GitVerifiedOnly)) == "false"
         assert set(GLOBAL_FILE, "git.minimumAge", ["60"])? == "60"
         write_config(LOCAL_FILE, "git:\n  verifiedOnly: false\n  minimumAge: 0\n")?
-        assert value_text(effective_config_value(load()?.config, verified)) == "true"
+        assert bskills.lock.stringify_lock(effective_config_value(load()?.config, .GitVerifiedOnly)) == "true"
         let _ = set(GLOBAL_FILE, verified, ["false"])?
         assert load()?.config.git == .Some(GitConfig { minimum_age: .Some(60), verified_only: .Some(false) })
-        assert unset_config_value(GLOBAL_FILE, verified, .Global)?
-        assert value_text(effective_config_value(load()?.config, verified)) == "true"
+        assert unset_config_value(GLOBAL_FILE, .GitVerifiedOnly, .Global)?
+        assert bskills.lock.stringify_lock(effective_config_value(load()?.config, .GitVerifiedOnly)) == "true"
         for value in ["-1", "1.5", "1d", "9007199254740992"] {
             assert set(GLOBAL_FILE, "git.minimumAge", [value.clone()])? == "SKILLS_INVALID_OPTION_VALUE"
         }
@@ -287,7 +287,7 @@ test "sets, unsets, and validates global-only git.submodules" {
         assert set(LOCAL_FILE, "git.submodules", ["all"])? == "SKILLS_CONFIG_KEY_GLOBAL_ONLY"
         assert !(std.sys.Fs.exists(LOCAL_FILE)?)
         assert set(GLOBAL_FILE, "git.submodules", ["all"])? == "\"all\""
-        assert unset_config_value(GLOBAL_FILE, "git.submodules", .Global)?
+        assert unset_config_value(GLOBAL_FILE, .GitSubmodules, .Global)?
         assert !std.sys.Fs.read_text(GLOBAL_FILE)?.contains("git:")
         assert set(GLOBAL_FILE, "git.submodules", ["invalid"])? == "SKILLS_INVALID_OPTION_VALUE"
     }
@@ -299,20 +299,20 @@ test "supports local and global config with local overriding global, and ignores
         write_config(GLOBAL_FILE, "wellKnown:\n  maxIndexSize: 4MiB\n")?
         let from_global = load()?
         assert value_text(from_global.config.max_index_size) == "\"4MiB\""
-        assert from_global.origin("wellKnown.maxIndexSize") == .Global
-        assert value_text(effective_config_value(from_global.config, "wellKnown.maxIndexSize")) == "\"4MiB\""
+        assert from_global.origin(.MaxIndexSize) == .Global
+        assert bskills.lock.stringify_lock(effective_config_value(from_global.config, .MaxIndexSize)) == "\"4MiB\""
         write_config(LOCAL_FILE, "wellKnown:\n  maxIndexSize: 2097152\n")?
         let from_local = load()?
         assert value_text(from_local.config.max_index_size) == "2097152"
-        assert from_local.origin("wellKnown.maxIndexSize") == .Local
+        assert from_local.origin(.MaxIndexSize) == .Local
     }
 }
 
 test "accepts valid string units up to 64MiB and defaults to 1MiB when unset" {
     provide { std.sys.MemFs, std.sys.Env.Fixed(home_env()?) } {
         let empty = load()?
-        assert empty.origin("wellKnown.maxIndexSize") == .Default
-        assert value_text(effective_config_value(empty.config, "wellKnown.maxIndexSize")) == "\"1MiB\""
+        assert empty.origin(.MaxIndexSize) == .Default
+        assert bskills.lock.stringify_lock(effective_config_value(empty.config, .MaxIndexSize)) == "\"1MiB\""
         for (value, expected) in [("512KiB", "\"512KiB\""), ("8MiB", "\"8MiB\""), ("64MiB", "\"64MiB\""), ("67108864", "67108864")] {
             write_config(LOCAL_FILE, "wellKnown:\n  maxIndexSize: ${value}\n")?
             let loaded = load()?
@@ -345,10 +345,10 @@ test "supports setConfigValue and unsetConfigValue in both local and global conf
         assert value_text(load()?.config.max_index_size) == "\"8MiB\""
         assert set(LOCAL_FILE, key, ["65MiB"])? == "SKILLS_INVALID_OPTION_VALUE"
         assert set(LOCAL_FILE, key, ["8constructor"])? == "SKILLS_INVALID_OPTION_VALUE"
-        assert unset_config_value(LOCAL_FILE, key, .Project)?
+        assert unset_config_value(LOCAL_FILE, .MaxIndexSize, .Project)?
         let after_unset = load()?
         assert value_text(after_unset.config.max_index_size) == "2097152"
-        assert after_unset.origin(key) == .Global
+        assert after_unset.origin(.MaxIndexSize) == .Global
     }
 }
 
@@ -361,7 +361,7 @@ test "applies local and explicit wellKnown.maxIndexSize via loadCliConfig and re
                 let disabled = load_config_layers(LoadConfigOptions { cwd: "/project", agent_ids: known_agents(), disable_files: true })?
                 assert disabled.local_file is .None && disabled.explicit_file is .None
                 assert disabled.config.include_internal == .Some(true)
-                assert disabled.origin("includeInternal") == .Env
+                assert disabled.origin(.IncludeInternal) == .Env
                 assert runtime_policy(disabled.config, false, .None).max_index_bytes == DEFAULT_MAX_INDEX_BYTES
             }
         }
@@ -370,7 +370,7 @@ test "applies local and explicit wellKnown.maxIndexSize via loadCliConfig and re
 
 priv fn sets_on_disk(path: str, key: str, value: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
     try {
-        let _ = set_config_value(path, key, [value.clone()], .Project, [])?
+        let _ = set_config_value(path, ConfigKey.parse(key)?, [value.clone()], .Project, [])?
         true
     } catch { bskills.core.Diag { .. } | std.sys.IoError { .. } => false }
 }

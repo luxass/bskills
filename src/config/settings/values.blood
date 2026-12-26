@@ -1,63 +1,68 @@
 /// Settings as the JSON values that `bskills config` prints.
 namespace bskills.config
 
-/// The value of the key path `key` as set, for printing; `.None` when it is not set.
-pub fn raw_config_value(config: SkillsConfig, key: str) -> Option<std.json.Value> {
+/// The value of `key` as set, for printing; `.None` when it is not set.
+pub fn raw_config_value(config: SkillsConfig, key: ConfigKey) -> Option<std.json.Value> {
     let audit = config.audit.clone() ?? AuditConfig { }
     let git = config.git ?? GitConfig { }
     let agents = config.agents.clone() ?? AgentsConfig { }
     match key {
-        "scope" => choice_value(config.scope, SCOPE_NAMES),
-        "telemetry" => bool_value(config.telemetry),
-        "mode" => choice_value(config.mode, MODE_NAMES),
-        "lockfile" => bool_value(config.lockfile),
-        "gitignore" => match config.gitignore {
+        .Scope => choice_value(config.scope, SCOPE_NAMES),
+        .Telemetry => bool_value(config.telemetry),
+        .Mode => choice_value(config.mode, MODE_NAMES),
+        .Lockfile => bool_value(config.lockfile),
+        .Gitignore => match config.gitignore {
             .Some(.Auto) => .Some(bskills.lock.json_text("auto")),
             .Some(.Always) => .Some(bskills.lock.json_text("always")),
             .Some(.Never) => .Some(.Bool(false)),
             .None => .None,
         },
-        "audit" => audit_value(audit),
-        "audit.enabled" => bool_value(audit.enabled),
-        "audit.exclude" => texts_value(audit.exclude),
-        "fullDepth" => bool_value(config.full_depth),
-        "includeInternal" => bool_value(config.include_internal),
-        "exclude" => texts_value(config.exclude),
-        "duplicates" => choice_value(config.duplicates, DUPLICATES_NAMES),
-        "symlinks" => choice_value(config.symlinks, SYMLINKS_NAMES),
-        "git.submodules" => choice_value(git.submodules, SUBMODULES_NAMES),
-        "git.minimumAge" => .Some(std.json.Value.from_u64(git.minimum_age?)),
-        "git.verifiedOnly" => bool_value(git.verified_only),
-        "agents.include" => texts_value(agents.include),
-        "agents.exclude" => texts_value(agents.exclude),
-        "agents.default" => texts_value(agents.default),
-        "wellKnown.maxIndexSize" => config.max_index_size.clone(),
-        _ => .None,
+        .Audit => audit_value(audit),
+        .AuditEnabled => bool_value(audit.enabled),
+        .AuditExclude => texts_value(audit.exclude),
+        .FullDepth => bool_value(config.full_depth),
+        .IncludeInternal => bool_value(config.include_internal),
+        .Exclude => texts_value(config.exclude),
+        .Duplicates => choice_value(config.duplicates, DUPLICATES_NAMES),
+        .Symlinks => choice_value(config.symlinks, SYMLINKS_NAMES),
+        .GitSubmodules => choice_value(git.submodules, SUBMODULES_NAMES),
+        .GitMinimumAge => .Some(std.json.Value.from_u64(git.minimum_age?)),
+        .GitVerifiedOnly => bool_value(git.verified_only),
+        .AgentsInclude => texts_value(agents.include),
+        .AgentsExclude => texts_value(agents.exclude),
+        .AgentsDefault => texts_value(agents.default),
+        .MaxIndexSize => config.max_index_size.clone(),
     }
 }
 
-/// The value of the key path `key`, or its default; `.None` for an unknown key.
-pub fn effective_config_value(config: SkillsConfig, key: str) -> Option<std.json.Value> {
-    if key == "git.verifiedOnly" { return .Some(.Bool(requires_verified_commit(config.git ?? GitConfig { }))) }
-    if key == "audit" {
-        let audit = config.audit.clone() ?? AuditConfig { }
-        audit.enabled = .Some(audit.enabled ?? true)
-        if audit.exclude == .Some([]) { audit.exclude = .None }
-        return audit_value(audit)
-    }
-    if raw_config_value(config, key) is .Some(value) { return .Some(value.clone()) }
+/// The value that `key` has in effect: the one set, or its default.
+pub fn effective_config_value(config: SkillsConfig, key: ConfigKey) -> std.json.Value {
     match key {
-        "scope" => .Some(bskills.lock.json_text("project")),
-        "mode" | "gitignore" => .Some(bskills.lock.json_text("auto")),
-        "telemetry" | "lockfile" | "audit.enabled" => .Some(.Bool(true)),
-        "fullDepth" | "includeInternal" => .Some(.Bool(false)),
-        "duplicates" => .Some(bskills.lock.json_text("first")),
-        "symlinks" => .Some(bskills.lock.json_text("follow")),
-        "git.submodules" => .Some(bskills.lock.json_text("same-host")),
-        "git.minimumAge" => .Some(std.json.Value.from_u64(0)),
-        "wellKnown.maxIndexSize" => .Some(bskills.lock.json_text("1MiB")),
-        "exclude" | "audit.exclude" | "agents.include" | "agents.exclude" | "agents.default" => .Some(texts_list([])),
-        _ => .None,
+        // Not a default: a minimum age asks for verification.
+        .GitVerifiedOnly => .Bool(requires_verified_commit(config.git ?? GitConfig { })),
+        .Audit => {
+            let audit = config.audit.clone() ?? AuditConfig { }
+            audit.enabled = .Some(audit.enabled ?? true)
+            if audit.exclude == .Some([]) { audit.exclude = .None }
+            audit_value(audit) ?? .Bool(true)
+        },
+        _ => raw_config_value(config, key) ?? default_config_value(key),
+    }
+}
+
+priv fn default_config_value(key: ConfigKey) -> std.json.Value {
+    match key {
+        .Scope => bskills.lock.json_text(name_of(SCOPE_NAMES, Scope.Project)),
+        .Mode => bskills.lock.json_text(name_of(MODE_NAMES, PlacementMode.Auto)),
+        .Gitignore => bskills.lock.json_text("auto"),
+        .Duplicates => bskills.lock.json_text(name_of(DUPLICATES_NAMES, DuplicatesPolicy.First)),
+        .Symlinks => bskills.lock.json_text(name_of(SYMLINKS_NAMES, SymlinksPolicy.Follow)),
+        .GitSubmodules => bskills.lock.json_text(name_of(SUBMODULES_NAMES, SubmodulesPolicy.SameHost)),
+        .Telemetry | .Lockfile | .Audit | .AuditEnabled => .Bool(true),
+        .FullDepth | .IncludeInternal | .GitVerifiedOnly => .Bool(false),
+        .GitMinimumAge => std.json.Value.from_u64(0),
+        .MaxIndexSize => bskills.lock.json_text("1MiB"),
+        .Exclude | .AuditExclude | .AgentsInclude | .AgentsExclude | .AgentsDefault => texts_list([]),
     }
 }
 

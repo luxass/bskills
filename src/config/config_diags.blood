@@ -67,8 +67,9 @@ priv fn key_is_global_only(key: str) -> bskills.core.Diag {
     }
 }
 
+/// For a key path that is no `ConfigKey`.
 priv fn unknown_set_key(key: str) -> bskills.core.Diag {
-    let valid = config_key_paths()
+    let valid = [key.path() for key in ConfigKey.all()]
     bskills.core.Diag {
         code: "SKILLS_CONFIG_UNKNOWN_SET_KEY",
         why: "Unknown config key: ${key}",

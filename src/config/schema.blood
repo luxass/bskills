@@ -24,7 +24,7 @@ pub fn validate_raw_config(raw: std.json.Value, path: str, layer: ConfigLayer, a
         let value = bskills.lock.member(raw, key) ?? .Null
         if !std.slice.any(TOP_LEVEL_KEYS, { known => known == key }) {
             checker.warnings.push(unknown_key(path, bskills.skills.sanitize_metadata(key), TOP_LEVEL_KEYS))
-        } else if layer is .Local && is_global_only_key(key) {
+        } else if layer is .Local && is_global_only_section(key) {
             checker.warnings.push(local_key_ignored(path, key))
         } else if value is .Null {
             checker.warnings.push(invalid_value(path, key, "a non-null value (omit the key to use the default)"))
