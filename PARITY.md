@@ -46,7 +46,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `src/utils/test-utils.test.ts` | 7 | 0 | n/a | tests upstream's vitest helpers |
 | `tests/agent-profile-paths.test.ts` | 2 | 2 | ported | tested with the commands `add` and `remove`; the Node API is not ported |
 | `tests/antigravity-global-install.test.ts` | 14 | 14 | ported |  |
-| `tests/api.test.ts` | 34 | 29 | ported | the behavior that the CLI shares is in `src/commands/library_behavior_tests.blood`, for clone errors in `src/sources/git_tests.blood`, and for colliding names in `src/commands/add/add_option_tests.blood`. Five cases are n/a without the JavaScript API: `isDiagnostic`, cancellation in `install:start`, `dispose` during an install, a renamed duplicate with `duplicates: error`, and silence on a GitHub rate limit (the CLI warns, tested in `add_snapshot_tests`). The symlink case is ported too, but not counted, since it is a `unixOnly(` call. The CLI ignores `duplicates: error` and `symlinks: reject`, as upstream's CLI does |
+| `tests/api.test.ts` | 34 | 29 | ported | the behavior that the CLI shares is in `src/commands/library_behavior_tests.blood`, for clone errors in `src/sources/git/clone_tests.blood`, and for colliding names in `src/commands/add/add_option_tests.blood`. Five cases are n/a without the JavaScript API: `isDiagnostic`, cancellation in `install:start`, `dispose` during an install, a renamed duplicate with `duplicates: error`, and silence on a GitHub rate limit (the CLI warns, tested in `add_snapshot_tests`). The symlink case is ported too, but not counted, since it is a `unixOnly(` call. The CLI ignores `duplicates: error` and `symlinks: reject`, as upstream's CLI does |
 | `tests/blob-fallback-output.test.ts` | 5 | 5 | ported |  |
 | `tests/blob-fallback-reason.test.ts` | 1 | 1 | ported |  |
 | `tests/blob-fetch-tree-auth.test.ts` | 16 | 16 | ported | the two private-repository 404 cases have the same title and share one test |
@@ -80,7 +80,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `tests/remove-telemetry-source.test.ts` | 4 | 4 | ported | in `src/commands/remove/remove_telemetry_tests.blood` |
 | `tests/rename-telemetry.test.ts` | 9 | 9 | ported |  |
 | `tests/rename.test.ts` | 3 | 3 | ported |  |
-| `tests/sanitize-terminal.test.ts` | 9 | 9 | ported | the archive path case is in `src/sources/archive_tests.blood`, without its time limit |
+| `tests/sanitize-terminal.test.ts` | 9 | 9 | ported | the archive path case is in `src/sources/archive/limits_tests.blood`, without its time limit |
 | `tests/skill-discovery.test.ts` | 13 | 13 | ported |  |
 | `tests/skill-hash.test.ts` | 4 | 4 | ported |  |
 | `tests/skill-matching.test.ts` | 4 | 4 | ported |  |

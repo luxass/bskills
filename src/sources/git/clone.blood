@@ -1,5 +1,5 @@
-/// Clones repositories into temp folders. Submodules are in `git_submodules.blood`, and reading a clone
-/// is in `git_objects.blood`.
+/// Clones repositories into temp folders. Submodules are in `submodules.blood`, and reading a clone
+/// is in `objects.blood`.
 namespace bskills.sources
 
 priv const MAX_SPARSE_SUBPATH_LENGTH: u64 = 4096
