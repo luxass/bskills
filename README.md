@@ -8,7 +8,7 @@ bskills follows upstream commit `cf40f6e` (v1.12.2 plus the `git.minimumAge` and
 settings). It reads and writes the same lock files and install paths, and takes the same flags, so
 you can use both on one project. Message wording differs.
 
-It is also an example of a real program in Blood: about 30,000 lines of code and 1066 tests, with a
+It is also an example of a real program in Blood: about 30,000 lines of code and over 1,100 tests, with a
 terminal interface, HTTP, git, YAML and archives.
 
 > [!WARNING]
@@ -76,11 +76,11 @@ it installs from a public repository. The audit request names the repository and
 
 ## Differences from upstream
 
-Every upstream command works. Of upstream's 912 test cases, 878 are ported. The other 34 do not apply,
-mostly because they test the JavaScript API or npm packaging. [PARITY.md](PARITY.md) lists every test
-file, and the places where bskills behaves differently on purpose.
+bskills implements all upstream CLI commands. [PARITY.md](PARITY.md) lists all 96 upstream test files
+and explains the intentional differences. Of the 919 test definitions, 885 cover behavior that applies
+to the CLI. The other 34 mostly test the JavaScript API or npm packaging.
 
-On every pull request, CI runs 106 scenarios through both programs and compares the files, exit codes
+On every pull request, CI runs 111 scenarios through both programs and compares the files, exit codes
 and JSON output. Each night, it installs from the real GitHub.
 
 Not tried: Windows, GitLab, private repositories, and Notion with a real account.

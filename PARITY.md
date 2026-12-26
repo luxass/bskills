@@ -1,7 +1,8 @@
 # Parity with upstream commit `cf40f6e` (v1.12.2 plus one commit)
 
-Cases are counted by `it(` and `test(` calls, so a table-driven case counts once.
-States: `pending`, `partial`, `ported`, `n/a`.
+Each upstream test definition counts once, including `it.each`, conditional tests and the `unixOnly` helper.
+A table or loop can run one definition many times. The numbers below count definitions, not runs.
+For a test that also uses the JavaScript API, `ported` covers only the behavior that the CLI shares.
 
 | Upstream test file | Cases | Ported | State | Notes |
 | --- | ---: | ---: | --- | --- |
@@ -38,22 +39,22 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `src/security/commit-policy.test.ts` | 4 | 4 | ported |  |
 | `src/skills/frontmatter.test.ts` | 11 | 11 | ported | time limits became large inputs without a clock |
 | `src/sources/git.test.ts` | 63 | 62 | ported | the other case checks options of the simple-git library |
-| `src/sources/parser.test.ts` | 7 | 7 | ported | lookups take a fetch function until the GitHub API is ported |
+| `src/sources/parser.test.ts` | 7 | 7 | ported | see `src/sources/parser_tests.blood` |
 | `src/ui/color.test.ts` | 7 | 6 | ported | n/a: the import check for `picocolors`, which this port does not use |
 | `src/ui/prompts.test.ts` | 3 | 3 | ported | warnings go through `Console` in place of a global handler |
 | `src/ui/search-multiselect.test.ts` | 11 | 11 | ported |  |
 | `src/utils/gitignore.test.ts` | 9 | 9 | ported | the time limit became large inputs without a clock |
 | `src/utils/test-utils.test.ts` | 7 | 0 | n/a | tests upstream's vitest helpers |
 | `tests/agent-profile-paths.test.ts` | 2 | 2 | ported | tested with the commands `add` and `remove`; the Node API is not ported |
-| `tests/antigravity-global-install.test.ts` | 14 | 14 | ported |  |
-| `tests/api.test.ts` | 34 | 29 | ported | the behavior that the CLI shares is in `src/commands/library_behavior_tests.blood`, for clone errors in `src/sources/git/clone_tests.blood`, and for colliding names in `src/commands/add/add_option_tests.blood`. Five cases are n/a without the JavaScript API: `isDiagnostic`, cancellation in `install:start`, `dispose` during an install, a renamed duplicate with `duplicates: error`, and silence on a GitHub rate limit (the CLI warns, tested in `add_snapshot_tests`). The symlink case is ported too, but not counted, since it is a `unixOnly(` call. The CLI ignores `duplicates: error` and `symlinks: reject`, as upstream's CLI does |
+| `tests/antigravity-global-install.test.ts` | 15 | 15 | ported |  |
+| `tests/api.test.ts` | 35 | 30 | ported | See `src/commands/library_behavior_tests.blood` for shared behavior, including the default handling of symlinks. See `src/sources/git/clone_tests.blood` for clone errors and `src/commands/add/option_tests.blood` for name collisions. Five cases require the JavaScript API: `isDiagnostic`, cancellation in `install:start`, `dispose` during an install, a renamed duplicate with `duplicates: error`, and silence on a GitHub rate limit. The CLI warns on rate limits (`src/commands/add/snapshot_tests.blood`). Both CLIs ignore `duplicates: error` and `symlinks: reject`. |
 | `tests/blob-fallback-output.test.ts` | 5 | 5 | ported |  |
 | `tests/blob-fallback-reason.test.ts` | 1 | 1 | ported |  |
 | `tests/blob-fetch-tree-auth.test.ts` | 16 | 16 | ported | the two private-repository 404 cases have the same title and share one test |
 | `tests/blob-project-lock-hash.test.ts` | 1 | 1 | ported | the `restore` rows are in `src/commands/install/install_tests.blood`, the updates in `src/commands/update/update_source_tests.blood` |
 | `tests/blob-root-skill.test.ts` | 2 | 2 | ported |  |
 | `tests/blob-snapshot-consistency.test.ts` | 5 | 5 | ported | the case that updates is in `src/commands/update/update_source_tests.blood` |
-| `tests/clone-submodules.test.ts` | 15 | 15 | ported |  |
+| `tests/clone-submodules.test.ts` | 20 | 20 | ported |  |
 | `tests/concurrency.test.ts` | 5 | 5 | ported |  |
 | `tests/direct-download-add.test.ts` | 13 | 13 | ported |  |
 | `tests/dist.test.ts` | 1 | 0 | n/a | npm build output |
@@ -104,7 +105,8 @@ States: `pending`, `partial`, `ported`, `n/a`.
 
 ## Differences on purpose
 
-Files, flags, exit codes, `--json` output and `SKILLS_*` codes are the same. These are not:
+The compatibility tests compare files, flags, exit codes, `--json` output and `SKILLS_*` codes.
+The following differences are intentional.
 
 **Telemetry**
 
@@ -114,6 +116,7 @@ Files, flags, exit codes, `--json` output and `SKILLS_*` codes are the same. The
 **What you see**
 
 - The output has its own compact layout, a red logo, and names `bskills` in hints.
+- `bskills <command> --help` shows help for that command. Upstream shows general help for most commands.
 - Errors start with `Error: `. Parser errors for JSON and YAML, system errors and an invalid search response have other wording.
 - The version is that of bskills, not upstream's.
 - The notice about updates of other skills is checked after the install, for at most 1.5 seconds.

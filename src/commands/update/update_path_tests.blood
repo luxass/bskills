@@ -282,6 +282,48 @@ test "check reports local changes and update reinstalls a skill whose folder was
     }
 }
 
+test "retries only the failed skill after a partial update from one Git source" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-update-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        let names = ["alpha", "beta", "gamma"]
+        publish(root, [team_skill(name, "v1") for name in names])?
+        for scope in ["-p", "-g"] { add_team(root, [scope.clone(), "-a", "claude-code", "--copy"])? }
+        publish(root, [team_skill(name, "v2") for name in names])?
+
+        for (scope, base, hash_key) in [("-p", "$root/project", "computedHash"), ("-g", root.clone(), "skillFolderHash")] {
+            let global = scope == "-g"
+            let dir = "$base/.claude/skills"
+            let before = std.json.encode(entry_of(root, "beta", global)?)
+            test_chmod("555", "$dir/beta")?
+            let partial = cli(root, ["update", scope.clone(), "-y", "--json"])?
+            test_chmod("755", "$dir/beta")?
+            assert partial.status == 1
+            assert row_of(partial.out, "beta")?.contains(r#""status":"failed","hash":null,"error":""#)
+            assert std.sys.Fs.read_text("$dir/beta/SKILL.md")? == team_skill("beta", "v1").1
+            assert std.json.encode(entry_of(root, "beta", global)?) == before
+            for name in ["alpha", "gamma"] {
+                assert row_of(partial.out, name)?.contains(r#""status":"updated""#)
+                assert std.sys.Fs.read_text("$dir/$name/SKILL.md")? == team_skill(name, "v2").1
+                assert locked_text(root, name, hash_key, global)? == folder_hash("$dir/$name")?
+            }
+            assert std.sys.Fs.list("$root/tmp")?.is_empty()
+
+            let retry = cli(root, ["update", scope.clone(), "-y", "--json"])?
+            assert retry.status == 0
+            assert row_of(retry.out, "beta")?.contains(r#""status":"updated""#)
+            for name in ["alpha", "gamma"] { assert row_of(retry.out, name)?.contains(r#""status":"up_to_date""#) }
+            assert std.sys.Fs.read_text("$dir/beta/SKILL.md")? == team_skill("beta", "v2").1
+            assert locked_text(root, "beta", hash_key, global)? == folder_hash("$dir/beta")?
+            assert cli(root, ["check", scope.clone(), "--json"])?.status == 0
+            assert std.sys.Fs.list("$root/tmp")?.is_empty()
+        }
+    }
+}
+
 test "keeps the old copy and lock entry when an update cannot be written" {
     let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
     provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.tasks.PoolTasks } {
