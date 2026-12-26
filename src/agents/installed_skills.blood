@@ -49,11 +49,158 @@ pub struct InstalledSkills {
     pub warnings: Vec<bskills.core.Diag> = [],
 }
 
-/// A skills folder to scan. The shared folder has no `agents` of its own.
-priv struct Scope {
+/// The skills installed in the project, the home folder, or both. `detected` holds the ids of the
+/// installed agents, from `detect_installed_agents`.
+pub fn list_installed_skills(host: Host, detected: Vec<str>, options: ListOptions) -> InstalledSkills
+    needs { std.sys.Env, std.sys.Fs } {
+    let listing = Listing { host, options, checked: [id.clone() for id in detected if passes_filter(options.agent_filter, id)] }
+    let cache = ScanCache {}
+    let found = InstalledSkills {}
+    let scopes: Vec<bool> = match options.global {
+        .Some(global) => [global],
+        .None => [false, true],
+    }
+    for global in scopes {
+        for folder in listing.folders(global) { listing.scan(folder, mut cache, mut found) }
+    }
+    found.warnings = cache.warnings
+    found
+}
+
+priv fn passes_filter(filter: Option<Vec<str>>, id: str) -> bool {
+    if filter is .Some(ids) { ids.contains(id) } else { true }
+}
+
+/// What one listing asks for.
+priv struct Listing {
+    host: view Host,
+    options: view ListOptions,
+    /// The detected agents that pass the filter.
+    checked: Vec<str>,
+}
+
+/// A skills folder to scan.
+priv struct ScanFolder {
     global: bool,
     path: str,
-    agents: Option<Vec<str>>,
+    /// The agents whose own folder this is. The shared folder has none.
+    owners: Vec<str> = [],
+}
+
+priv fn ScanFolder.is_shared(folder: ScanFolder) -> bool { folder.owners.is_empty() }
+
+/// The shared folder, the folders of the checked agents, and folders of other agents that exist.
+priv fn Listing.folders(listing: Listing, global: bool) -> Vec<ScanFolder> needs { std.sys.Env, std.sys.Fs } {
+    let host = listing.host
+    let folders: Vec<ScanFolder> = [ScanFolder { global, path: get_canonical_skills_dir(global, host) }]
+    let own_dirs = agent_skills_dirs(global, host)
+    for id in listing.checked {
+        let .Some(at) = own_dirs.find_index({ own => own.agent == id }) else { continue }
+        add_owner(mut folders, global, own_dirs[at].dir, id)
+        if global || !(get_agent(id) is .Some(spec) && spec.has_subagents) { continue }
+        for subagent in get_eve_subagents(host.cwd) { add_owner(mut folders, global, get_eve_subagent_skills_dir(subagent, host.cwd), id) }
+    }
+    for own in own_dirs {
+        if listing.checked.contains(own.agent) || !passes_filter(listing.options.agent_filter, own.agent) { continue }
+        // An agent that is not installed counts only where its folder exists. It joins a folder that
+        // is scanned anyway only when the details name every reader.
+        let is_scanned = folders.any({ folder => folder.path == own.dir })
+        if if is_scanned { listing.options.include_details } else { path_exists(own.dir) } { add_owner(mut folders, global, own.dir, own.agent) }
+    }
+    folders
+}
+
+/// Makes `agent` an owner of the folder `path`. The shared folder stays without owners.
+priv fn add_owner(mut folders: Vec<ScanFolder>, global: bool, path: str, agent: str) {
+    let .Some(at) = folders.find_index({ folder => folder.path == path }) else {
+        folders.push(ScanFolder { global, path: path.clone(), owners: [agent.clone()] })
+        return
+    }
+    if !folders[at].is_shared() { folders[at].owners.push(agent.clone()) }
+}
+
+/// Whether the agent `id` reads `folder` as the place for its skills.
+priv fn Listing.reads(listing: Listing, id: str, folder: ScanFolder) -> bool needs { std.sys.Env, std.sys.Fs } {
+    listing.base_dir(id, folder.global) == .Some(folder.path.clone())
+}
+
+/// Where the agent `id` keeps its skills in the scope, when it has that scope.
+priv fn Listing.base_dir(listing: Listing, id: str, global: bool) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(spec) = get_agent(id) else { return .None }
+    if global && !spec.supports_global_install() { .None } else { .Some(spec.base_dir(global, listing.host)) }
+}
+
+/// Adds the skills in `folder` to `found`.
+priv fn Listing.scan(listing: Listing, folder: ScanFolder, mut cache: ScanCache, mut found: InstalledSkills) needs { std.sys.Env, std.sys.Fs } {
+    let host = listing.host
+    let with_details = listing.options.include_details
+    // The agents that read this folder. For the shared one, a filter names them; without one, the
+    // checked agents do.
+    let readers = if !folder.is_shared() { folder.owners.clone() } else {
+        [id.clone() for id in listing.options.agent_filter ?? listing.checked.clone() if listing.reads(id, folder)]
+    }
+    if folder.is_shared() && listing.options.agent_filter is .Some(_) && readers.is_empty() { return }
+    // For the shared folder, where each checked agent keeps its skills: here, or in a folder of its
+    // own that may hold a copy.
+    let bases: Vec<(str, str)> = []
+    if folder.is_shared() {
+        for id in listing.checked {
+            if listing.base_dir(id, folder.global) is .Some(base) { bases.push((id.clone(), base)) }
+        }
+    }
+
+    let real_folder = bskills.utils.real_path(folder.path) ?? folder.path.clone()
+    let .Some(entries) = cache.list(real_folder) else { return }
+    let is_linked_folder = with_details && if folder.is_shared() {
+        has_directory_symlink(folder.path, if folder.global { host.home } else { host.cwd }, host)
+    } else {
+        links_to_canonical_dir(folder.path, get_canonical_skills_dir(folder.global, host), host)
+    }
+
+    for entry in entries {
+        let dir = join_path(folder.path, entry.name)
+        let real_dir = join_path(real_folder, entry.name)
+        if !is_skill_folder_entry(entry, real_dir) { continue }
+        let .Some(info) = cache.load(entry, real_dir) else {
+            found.directories.push(SkillDirectory { path: dir })
+            continue
+        }
+        found.directories.push(SkillDirectory { path: dir.clone(), name: .Some(info.name.clone()) })
+
+        let installed = [id.clone() for id in folder.owners if listing.checked.contains(id)]
+        for (id, base) in bases {
+            if base == folder.path || cache.folder_has_skill(base, entry.name, info.name) { installed.push(id.clone()) }
+        }
+        // A folder that only agents outside the check read still shows whose it is.
+        if installed.is_empty() && !folder.is_shared() { installed.push(folder.owners[0].clone()) }
+
+        let at = found.position_of(info, dir, folder.global, with_details)
+        for id in installed { push_unique(mut found.skills[at].agents, id) }
+        if with_details { add_targets(mut found.skills[at], dir, readers, entry.kind == .Symlink || is_linked_folder) }
+    }
+}
+
+/// The position of the skill in `found.skills`, which gets it when it is new.
+priv fn InstalledSkills.position_of(mut found: InstalledSkills, info: SkillInfo, path: str, global: bool, with_details: bool) -> u64 {
+    if found.skills.find_index({ skill => skill.global == global && skill.name == info.name }) is .Some(at) { return at }
+    found.skills.push(InstalledSkill {
+        name: info.name.clone(),
+        description: info.description.clone(),
+        path: path.clone(),
+        global,
+        metadata: if with_details { info.metadata.clone() } else { .None },
+    })
+    found.skills.len() - 1
+}
+
+/// Records that `readers` find the skill at `path`.
+priv fn add_targets(mut skill: InstalledSkill, path: str, readers: Vec<str>, is_linked: bool) needs { std.sys.Fs } {
+    let canonical_path: Option<str> = if is_linked { (try bskills.utils.real_path(path)).ok() } else { .None }
+    let mode: InstallMode = if is_linked { .Symlink } else { .Copy }
+    for id in readers {
+        if skill.targets.any({ target => target.agent == id && target.path == path }) { continue }
+        skill.targets.push(SkillTarget { agent: id.clone(), path: path.clone(), mode, canonical_path: canonical_path.clone() })
+    }
 }
 
 /// What listing needs from a `SKILL.md`.
@@ -65,172 +212,9 @@ priv struct SkillInfo {
 
 /// Skills and listings by real folder, so that linked agent folders share one read.
 priv struct ScanCache {
-    skills: std.Map<str, Option<SkillInfo>>,
-    listings: std.Map<str, Option<Vec<std.sys.DirEntry>>>,
-    warnings: Vec<bskills.core.Diag>,
-}
-
-/// The skills installed in the project, the home folder, or both. `detected` holds the ids of the
-/// installed agents, from `detect_installed_agents`.
-pub fn list_installed_skills(host: Host, detected: Vec<str>, options: ListOptions) -> InstalledSkills
-    needs { std.sys.Env, std.sys.Fs } {
-    let cache = ScanCache { skills: std.Map.new(), listings: std.Map.new(), warnings: [] }
-    let found = InstalledSkills {}
-    let checked: Vec<str> = []
-    for id in detected {
-        if passes_filter(options.agent_filter, id) { checked.push(id.clone()) }
-    }
-    let globals: Vec<bool> = match options.global {
-        .Some(global) => [global],
-        .None => [false, true],
-    }
-    for global in globals {
-        for scope in scopes_to_scan(global, host, checked, options) {
-            scan_scope(scope, host, checked, options, mut cache, mut found)
-        }
-    }
-    found.warnings = cache.warnings.clone()
-    found
-}
-
-priv fn passes_filter(filter: Option<Vec<str>>, id: str) -> bool {
-    match filter {
-        .Some(ids) => ids.contains(id),
-        .None => true,
-    }
-}
-
-/// The shared folder, the folders of the `checked` agents, and folders of other agents that exist.
-priv fn scopes_to_scan(global: bool, host: Host, checked: Vec<str>, options: ListOptions) -> Vec<Scope>
-    needs { std.sys.Env, std.sys.Fs } {
-    let scopes: Vec<Scope> = [Scope { global, path: get_canonical_skills_dir(global, host), agents: .None }]
-    let dirs = agent_skills_dirs(global, host)
-    for id in checked {
-        for entry in dirs {
-            if entry.agent != id { continue }
-            add_agent_dir(mut scopes, global, entry.dir, id, false, options.include_details)
-            if global { continue }
-            if get_agent(id) is .Some(spec) {
-                if !spec.has_subagents { continue }
-                for subagent in get_eve_subagents(host.cwd) {
-                    add_agent_dir(mut scopes, global, get_eve_subagent_skills_dir(subagent, host.cwd), id, false, options.include_details)
-                }
-            }
-        }
-    }
-    for entry in dirs {
-        if checked.contains(entry.agent) || !passes_filter(options.agent_filter, entry.agent) { continue }
-        add_agent_dir(mut scopes, global, entry.dir, entry.agent, true, options.include_details)
-    }
-    scopes
-}
-
-priv fn add_agent_dir(mut scopes: Vec<Scope>, global: bool, path: str, agent: str, only_if_present: bool, include_details: bool)
-    needs { std.sys.Fs } {
-    for i in 0..scopes.len() {
-        if scopes[i].path != path { continue }
-        if include_details || !only_if_present {
-            if scopes[i].agents is .Some(agents) {
-                let more = agents.clone()
-                more.push(agent.clone())
-                scopes[i].agents = .Some(more)
-            }
-        }
-        return
-    }
-    if !only_if_present || path_exists(path) {
-        scopes.push(Scope { global, path: path.clone(), agents: .Some([agent.clone()]) })
-    }
-}
-
-priv fn scan_scope(scope: Scope, host: Host, checked: Vec<str>, options: ListOptions, mut cache: ScanCache, mut found: InstalledSkills)
-    needs { std.sys.Env, std.sys.Fs } {
-    // The agents that read this folder. For the shared one, only a filter tells without a scan.
-    let readers: Vec<str> = []
-    if scope.agents is .Some(agents) {
-        readers = agents.clone()
-    } else if options.agent_filter is .Some(filter) {
-        for id in filter {
-            if get_agent(id) is .Some(spec) {
-                if (!scope.global || spec.supports_global_install()) && spec.base_dir(scope.global, host) == scope.path {
-                    readers.push(id.clone())
-                }
-            }
-        }
-        if readers.len() == 0 { return }
-    }
-
-    let real_scope = bskills.utils.real_path(scope.path) catch { std.sys.IoError { .. } => scope.path.clone() }
-    let .Some(entries) = cache.list(real_scope) else { return }
-    let linked_dir = options.include_details && match scope.agents {
-        .Some(_) => links_to_canonical_dir(scope.path, get_canonical_skills_dir(scope.global, host), host),
-        .None => has_directory_symlink(scope.path, if scope.global { host.home } else { host.cwd }, host),
-    }
-
-    for entry in entries {
-        let dir = join_path(scope.path, entry.name)
-        let real_dir = join_path(real_scope, entry.name)
-        if !is_skill_folder_entry(entry, real_dir) { continue }
-        let .Some(info) = cache.load(entry, real_dir) else {
-            found.directories.push(SkillDirectory { path: dir })
-            continue
-        }
-        found.directories.push(SkillDirectory { path: dir.clone(), name: .Some(info.name.clone()) })
-
-        let installed: Vec<str> = []
-        let entry_readers = readers.clone()
-        if scope.agents is .Some(agents) {
-            for id in agents {
-                if checked.contains(id) { installed.push(id.clone()) }
-            }
-            if installed.len() == 0 { installed.push(agents[0].clone()) }
-        } else {
-            for id in checked {
-                let .Some(spec) = get_agent(id) else { continue }
-                if scope.global && !spec.supports_global_install() { continue }
-                let base = spec.base_dir(scope.global, host)
-                if base == scope.path {
-                    installed.push(id.clone())
-                    if options.agent_filter is .None { entry_readers.push(id.clone()) }
-                } else if cache.folder_has_skill(base, entry.name, info.name) {
-                    installed.push(id.clone())
-                }
-            }
-        }
-        record_skill(mut found, info, dir, scope.global, installed, entry_readers, entry.kind == .Symlink || linked_dir, options)
-    }
-}
-
-priv fn record_skill(
-    mut found: InstalledSkills,
-    info: SkillInfo,
-    path: str,
-    global: bool,
-    installed: Vec<str>,
-    readers: Vec<str>,
-    symlinked: bool,
-    options: ListOptions,
-) needs { std.sys.Fs } {
-    let at = found.skills.find_index({ skill => skill.global == global && skill.name == info.name }) ?? found.skills.len()
-    if at == found.skills.len() {
-        let metadata: Option<std.json.Value> = if options.include_details { info.metadata.clone() } else { .None }
-        found.skills.push(InstalledSkill {
-            name: info.name.clone(),
-            description: info.description.clone(),
-            path: path.clone(),
-            global,
-            metadata,
-        })
-    }
-    for id in installed { push_unique(mut found.skills[at].agents, id) }
-    if !options.include_details { return }
-    let canonical: Option<str> = .None
-    if symlinked { canonical = try { .Some(bskills.utils.real_path(path)?) } catch { std.sys.IoError { .. } => .None } }
-    let mode: InstallMode = if symlinked { .Symlink } else { .Copy }
-    for id in readers {
-        if found.skills[at].targets.any({ target => target.agent == id && target.path == path }) { continue }
-        found.skills[at].targets.push(SkillTarget { agent: id.clone(), path: path.clone(), mode, canonical_path: canonical.clone() })
-    }
+    skills: Map<str, Option<SkillInfo>> = Map.new(),
+    listings: Map<str, Option<Vec<std.sys.DirEntry>>> = Map.new(),
+    warnings: Vec<bskills.core.Diag> = [],
 }
 
 priv fn is_skill_folder_entry(entry: std.sys.DirEntry, path: str) -> bool needs { std.sys.Fs } {
@@ -240,30 +224,30 @@ priv fn is_skill_folder_entry(entry: std.sys.DirEntry, path: str) -> bool needs 
 /// What `dir` holds, or `None` when it cannot be read.
 priv fn ScanCache.list(mut cache: ScanCache, dir: str) -> Option<Vec<std.sys.DirEntry>> needs { std.sys.Fs } {
     if cache.listings.get_view(dir) is .Some(known) { return known.to_owned() }
-    let entries: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(dir)?) } catch { std.sys.IoError { .. } => .None }
-    std.Map.insert(mut cache.listings, dir.clone(), entries.clone())
+    let entries = (try std.sys.Fs.list(dir)).ok()
+    cache.listings.insert(dir.clone(), entries.clone())
     entries
 }
 
 /// The skill in the folder `path` that `entry` names.
 priv fn ScanCache.load(mut cache: ScanCache, entry: std.sys.DirEntry, path: str) -> Option<SkillInfo> needs { std.sys.Fs } {
-    let dir = if entry.kind == .Symlink { bskills.utils.real_path(path) catch { std.sys.IoError { .. } => path.clone() } } else { path.clone() }
+    let dir = if entry.kind == .Symlink { bskills.utils.real_path(path) ?? path.clone() } else { path.clone() }
     if cache.skills.get_view(dir) is .Some(known) { return known.to_owned() }
-    let info: Option<SkillInfo> = match bskills.skills.find_skill_md_file(dir) {
-        .Some(file) => match bskills.skills.read_skill_md(file, true, mut cache.warnings) {
-            .Some(skill) => .Some(SkillInfo { name: skill.name.clone(), description: skill.description.clone(), metadata: skill.metadata.clone() }),
-            .None => .None,
-        },
-        .None => .None,
-    }
-    std.Map.insert(mut cache.skills, dir.clone(), info.clone())
+    let info = cache.read(dir)
+    cache.skills.insert(dir, info.clone())
     info
+}
+
+priv fn ScanCache.read(mut cache: ScanCache, dir: str) -> Option<SkillInfo> needs { std.sys.Fs } {
+    let file = bskills.skills.find_skill_md_file(dir)?
+    let skill = bskills.skills.read_skill_md(file, true, mut cache.warnings)?
+    .Some(SkillInfo { name: skill.name, description: skill.description, metadata: skill.metadata })
 }
 
 /// Whether the agent folder `base` holds the skill, as a folder of a likely name or as a skill of
 /// the same name in another folder.
 priv fn ScanCache.folder_has_skill(mut cache: ScanCache, base: str, folder: str, name: str) -> bool needs { std.sys.Fs } {
-    let real_base = bskills.utils.real_path(base) catch { std.sys.IoError { .. } => base.clone() }
+    let real_base = bskills.utils.real_path(base) ?? base.clone()
     let .Some(entries) = cache.list(real_base) else { return false }
     let names: Vec<str> = [folder.clone(), bskills.skills.sanitize_name(name), legacy_folder_name(name)]
     for entry in entries {
@@ -272,9 +256,7 @@ priv fn ScanCache.folder_has_skill(mut cache: ScanCache, base: str, folder: str,
     for entry in entries {
         let dir = join_path(real_base, entry.name)
         if !is_skill_folder_entry(entry, dir) { continue }
-        if cache.load(entry, dir) is .Some(info) {
-            if info.name == name { return true }
-        }
+        if cache.load(entry, dir) is .Some(info) && info.name == name { return true }
     }
     false
 }
@@ -294,8 +276,8 @@ priv fn legacy_folder_name(name: str) -> str {
 
 /// Whether the agent's folder is the shared folder through a symlink in its path.
 priv fn links_to_canonical_dir(agent_dir: str, canonical_dir: str, host: Host) -> bool needs { std.sys.Fs } {
-    let same = try { bskills.utils.real_path(agent_dir)? == bskills.utils.real_path(canonical_dir)? } catch { std.sys.IoError { .. } => false }
-    same && has_directory_symlink(agent_dir, canonical_dir, host)
+    let real = bskills.utils.real_path(agent_dir) ?? return false
+    (try bskills.utils.real_path(canonical_dir)) == .Ok(real) && has_directory_symlink(agent_dir, canonical_dir, host)
 }
 
 /// Whether `path`, below the folder it shares with `reference`, goes through a symlink.
