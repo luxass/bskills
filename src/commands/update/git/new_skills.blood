@@ -154,7 +154,7 @@ pub fn install_new_skills(
     console: bskills.ui.Console, host: bskills.agents.Host, roots: bskills.sources.CloneRoots, job: ScopeJob, mut planner: PlacementPlanner, mut log: ScopeLog, clone: ComparedClone,
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bskills.core.Diag, std.sys.IoError } {
     // Skills that this run installed from another ref of the source are tracked now.
-    let lock = read_scope_lock(host.cwd, job.global)?
+    let lock = read_scope_lock(job.global, host.cwd)?
     let tracked = tracked_source(clone.first, lock, job.global, .Some(clone.resolved_paths()))
     let warnings: Vec<bskills.core.Diag> = []
     let candidates = untracked_clone_skills(clone, tracked, true, mut warnings)?

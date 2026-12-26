@@ -167,7 +167,7 @@ priv fn collect_update_rows(
         failed += done.log.failed_count
         if done.log.has_removal_error { has_issue = true }
         // An update changed the lock, and the rows show the new hashes.
-        let lock = if job.mode is .Check { done.input.lock.clone() } else { read_scope_lock(host.cwd, global)? }
+        let lock = if job.mode is .Check { done.input.lock.clone() } else { read_scope_lock(global, host.cwd)? }
         for row in update_rows(done.input, done.log, done.modified, lock) {
             if job.mode is .Check && row.is_issue() { has_issue = true }
             rows.push(row.to_json())

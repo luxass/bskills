@@ -16,7 +16,7 @@ pub fn ScopeInput.selected_skill(input: ScopeInput, name: str) -> Option<view Lo
 
 /// Reads the lock of one scope and selects the skills that `job` asks for.
 pub fn read_scope(cwd: str, job: UpdateJob, global: bool) -> ScopeInput needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag, std.sys.IoError } {
-    let lock = read_scope_lock(cwd, global)?
+    let lock = read_scope_lock(global, cwd)?
     let scope_job = job.in_scope(global, lock.skill_names())
     let selected = select_scope_skills(lock, global, scope_job.options)?
     ScopeInput { job: scope_job, lock, selected }
@@ -93,7 +93,7 @@ pub fn update_scope(
     let quiet_sites = log.updated_count == 0 && log.failed_count == 0
     let current_downloads = update_download_skills(console, host, github, mut checkouts, job, mut log, work.downloads, lock)?
     // The installs above wrote to the project lock.
-    let current_lock = if job.global { lock.clone() } else { read_scope_lock(host.cwd, false)? }
+    let current_lock = if job.global { lock.clone() } else { read_scope_lock(false, host.cwd)? }
     let git = update_git_skills(mut console, host, mut github, mut checkouts, mut telemetry, job, mut log, work.git_skills, current_lock)?
 
     if !job.global {

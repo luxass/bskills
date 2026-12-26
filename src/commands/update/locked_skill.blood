@@ -63,10 +63,6 @@ priv fn locked_skills_of(lock: bskills.lock.LockDocument, global: bool) -> Vec<L
     skills
 }
 
-pub fn read_scope_lock(cwd: str, global: bool) -> bskills.lock.LockDocument needs { std.sys.Fs, std.sys.Env } fails { bskills.core.Diag, std.sys.IoError } {
-    if global { bskills.lock.read_global_lock()? } else { bskills.lock.read_local_lock(cwd)? }
-}
-
 /// The locked skills that `options` asks for. Local and npm skills of a project have no upstream.
 pub fn select_scope_skills(lock: bskills.lock.LockDocument, global: bool, options: UpdateOptions) -> Vec<LockedSkill>
     needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
