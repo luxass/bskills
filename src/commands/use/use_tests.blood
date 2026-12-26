@@ -66,6 +66,34 @@ test "parses --bypass-audit for use" {
     assert options.errors == []
 }
 
+/// The search that `args` and `config` ask for.
+priv fn search_for(args: Vec<str>, config: bskills.config.SkillsConfig) -> UseSearch needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
+    let options = parse_use_options(args)
+    plan_use_search(options, bskills.sources.parse_add_source(options.sources[0])?, config)?
+}
+
+test "plan_use_search: one selector, from the source or --skill, and the config for the rest" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(use_env()?) } {
+        let plain = search_for(["acme/skills"], bskills.config.SkillsConfig { })?
+        assert plain.selector is .None
+        assert !plain.include_internal && !plain.full_depth
+
+        // A named skill may be an internal one.
+        let named = search_for(["acme/skills@beta"], bskills.config.SkillsConfig { })?
+        assert named.selector == .Some("beta")
+        assert named.include_internal
+        assert search_for(["acme/skills@Beta", "--skill", "beta"], bskills.config.SkillsConfig { })?.selector == .Some("beta")
+
+        let config = bskills.config.SkillsConfig { full_depth: .Some(true), include_internal: .Some(true) }
+        let configured = search_for(["acme/skills"], config)?
+        assert configured.include_internal && configured.full_depth
+        assert !search_for(["acme/skills", "--no-full-depth"], config)?.full_depth
+
+        let conflict: Result<UseSearch, bskills.core.Diag> = try search_for(["acme/skills@alpha", "--skill", "beta"], bskills.config.SkillsConfig { })
+        assert conflict is .Err(error) && error.code == "SKILLS_CONFLICTING_SKILL_SELECTORS"
+    }
+}
+
 /// Copies `skill` to a temp folder.
 priv fn materialize_here(skill: UseSkill) -> MaterializedUseSkill needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { bskills.core.Diag, std.sys.IoError } {
     std.sys.Fs.make_dir_all("/tmp")?

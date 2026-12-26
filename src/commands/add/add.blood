@@ -34,6 +34,7 @@ pub fn add_skills(
     let rows: Vec<std.json.Value> = []
     // Without a terminal, the tip comes first; otherwise only a failure shows it.
     let tip_first = running_agent is .None && !std.sys.Stdio.is_tty(0)
+    // Only a failure after the start names the source, and a run without one does not start.
     let from = source.clone() ?? ""
     let outcome = try {
         if source is .None { fail report_missing_source(console) }

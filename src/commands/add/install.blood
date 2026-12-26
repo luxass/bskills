@@ -73,7 +73,7 @@ priv fn install_chosen(
     }
     let hashes: Map<str, str> = if request.json || !global { hash_installed(roots, selected, results) } else { Map.new() }
     let status: u8 = if request.writes_lock {
-        write_lock_record(console, host.cwd, mut github, roots, fetched.origin, targets.lock_as_copied, LockRecord.plan(fetched.origin, from.is_download, global, selected, results, hashes))
+        write_lock_record(console, host.cwd, mut github, roots, fetched.origin, targets.lock_as_copied, plan_lock_record(fetched.origin, from.is_download, global, selected, results, hashes))
     } else { 0 }
     if request.updates_gitignore && !global { ignore_installed_skills(console, host.cwd, results) }
 
@@ -160,7 +160,7 @@ priv enum LockRecord {
 /// Decides what to record of the `selected` skills, from the `results` of their installation.
 /// `hashes` has the hash of each installed skill by name; a project skill without one is left out.
 /// The global lock takes only sources that an update can fetch again.
-priv fn LockRecord.plan(
+priv fn plan_lock_record(
     origin: SourceOrigin, is_download: bool, global: bool, selected: Vec<SourceSkill>, results: Vec<TargetInstallResult>, hashes: Map<str, str>,
 ) -> LockRecord {
     let successful: Vec<TargetInstallResult> = [r.clone() for r in results if r.result.succeeded()]

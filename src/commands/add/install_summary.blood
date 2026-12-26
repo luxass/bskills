@@ -41,7 +41,7 @@ priv fn InstallPlan.find(plan: InstallPlan, skill: str, target: InstallTarget) -
 pub fn project_exclusive_prompt(palette: bskills.ui.Palette, agent: str, skills: Vec<bskills.core.Skill>) -> str {
     let names: Vec<str> = [palette.cyan(bskills.skills.skill_display_name(skill)) for skill in skills]
     let listed = bskills.ui.format_list(names, 3)
-    let subject = if char_count(bskills.skills.strip_terminal_escapes(listed)) <= 80 { listed } else { "${skills.len()} selected skills" }
+    let subject = if std.text.char_count(bskills.skills.strip_terminal_escapes(listed)) <= 80 { listed } else { "${skills.len()} selected skills" }
     let name = agent_display_name(agent)
     if agent == "eve" { return "Detected an eve project. Install ${subject} for your eve agent to use?" }
     "Detected a ${name} project. Install ${subject} for ${name}?"
@@ -112,15 +112,6 @@ priv fn planned_paths(host: bskills.agents.Host, skill: str, targets: Vec<Instal
     paths
 }
 
-/// The lines that all of several groups have in common, when they are all the same.
-priv fn common_lines(groups: Vec<Vec<str>>) -> Option<Vec<str>> {
-    if groups.len() <= 1 || groups[0].len() == 0 { return .None }
-    for group in groups {
-        if group != groups[0] { return .None }
-    }
-    .Some(groups[0].clone())
-}
-
 /// The question before the install.
 pub fn confirm_proceed_message(plan: InstallPlan, flagged: bool = false) -> str {
     if flagged { return "Security findings flagged above. Proceed with installation anyway?" }
@@ -152,27 +143,6 @@ pub struct SummaryOptions {
     pub by_plugin: bool = false,
 }
 
-/// A skill in the tree of folders.
-priv struct SummaryEntry {
-    dir: str,
-    leaf: str,
-    plugin: str,
-    /// The other folders of the skill.
-    more_paths: Vec<str>,
-    details: Vec<str>,
-}
-
-priv fn trimmed_lines(lines: Vec<str>) -> Vec<str> { [std.text.trim_start(line).clone() for line in lines] }
-
-/// `leaf` with the plugin's name in a column of its own.
-priv fn plugin_column(palette: bskills.ui.Palette, leaf: str, plugin: str, width: u64) -> str {
-    if plugin == "" { return "" }
-    let gap = std.num.max(width + 2 - std.num.min(leaf.len(), width), 2)
-    let spaces = ""
-    for _i in 0..gap { spaces.push(" ") }
-    "${spaces}${palette.dim(plugin)}"
-}
-
 /// Looks up what is in the way of installing `items`, shows what will be installed where, and
 /// answers what it found.
 pub fn show_install_summary(console: bskills.ui.Console, host: bskills.agents.Host, items: Vec<SummaryItem>, options: SummaryOptions) -> InstallPlan
@@ -201,41 +171,13 @@ priv fn summary_lines(palette: bskills.ui.Palette, host: bskills.agents.Host, it
         if is_plain && agent_lines[0].len() > 0 { .Some(agent_lines[0].clone()) } else { .None }
     } else { common_lines(agent_lines) }
 
-    let dirs: Vec<str> = []
-    let entries: Vec<SummaryEntry> = []
+    let entries: Vec<SkillTreeEntry> = []
     for n in 0..order.len() {
-        let item = items[order[n]].clone()
-        let entry = summary_entry(palette, host, item, plan, options)?
-        let details = if shared is .None { agent_lines[n].clone() } else { [] }
-        for line in entry.details { details.push(line.clone()) }
-        entry.details = details
-        if !dirs.contains(entry.dir) { dirs.push(entry.dir.clone()) }
+        let entry = summary_entry(palette, host, items[order[n]], plan, options)?
+        if shared is .None { entry.details = joined_lines([agent_lines[n].clone(), entry.details]) }
         entries.push(entry)
     }
-
-    let lines: Vec<str> = []
-    for d in 0..dirs.len() {
-        if d > 0 { lines.push("") }
-        if dirs[d] != "" { lines.push(palette.dim(dirs[d])) }
-        let width: u64 = 0
-        for entry in entries { if entry.dir == dirs[d] { width = std.num.max(width, entry.leaf.len()) } }
-        let is_first = true
-        for entry in entries {
-            if entry.dir != dirs[d] { continue }
-            if !is_first && (shared is .None || entry.details.len() > 0) { lines.push("") }
-            is_first = false
-            lines.push("  ${palette.cyan(entry.leaf)}${plugin_column(palette, entry.leaf, entry.plugin, width)}")
-            let count = entry.more_paths.len()
-            for i in 0..(if count <= 3 { count } else { 2 }) { lines.push("    ${palette.dim("+ ${entry.more_paths[i]}")}") }
-            if count > 3 { lines.push("    ${palette.dim("… +${count - 2} more paths")}") }
-            for line in entry.details { lines.push("  ${line}") }
-        }
-    }
-    if shared is .Some(common) {
-        lines.push("")
-        for line in trimmed_lines(common) { lines.push(line.clone()) }
-    }
-    lines
+    skill_tree_lines(palette, entries, shared, .Planned)
 }
 
 priv fn is_blocked(plan: InstallPlan, skill: str, target: InstallTarget) -> bool {
@@ -243,7 +185,7 @@ priv fn is_blocked(plan: InstallPlan, skill: str, target: InstallTarget) -> bool
 }
 
 /// The entry of `item`, without how it gets to each agent.
-priv fn summary_entry(palette: bskills.ui.Palette, host: bskills.agents.Host, item: SummaryItem, plan: InstallPlan, options: SummaryOptions) -> SummaryEntry
+priv fn summary_entry(palette: bskills.ui.Palette, host: bskills.agents.Host, item: SummaryItem, plan: InstallPlan, options: SummaryOptions) -> SkillTreeEntry
     needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
     let paths = planned_paths(host, item.name, options.targets, options.mode, options.global)?
     let overwritten: Vec<str> = []
@@ -256,7 +198,7 @@ priv fn summary_entry(palette: bskills.ui.Palette, host: bskills.agents.Host, it
     }
     let first = if paths.len() > 0 { paths[0].clone() } else { "" }
     let plugin = item.plugin_name.clone() ?? ""
-    SummaryEntry {
+    SkillTreeEntry {
         dir: if first == "" { "" } else { bskills.ui.display_path(dir_name(first), host.cwd) },
         leaf: if first == "" { item.name.clone() } else { base_name(first) },
         plugin: if options.by_plugin && plugin != "" { bskills.ui.kebab_to_title(plugin) } else { "" },

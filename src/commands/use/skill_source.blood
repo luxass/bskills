@@ -45,7 +45,7 @@ priv struct UseSearch {
 /// Decides how to search `parsed`, the source of `options`. A skill may be named in the source or
 /// with `--skill`.
 /// @fails bskills.core.Diag when both name one, and not the same.
-priv fn UseSearch.plan(options: UseOptions, parsed: bskills.core.ParsedSource, config: bskills.config.SkillsConfig) -> UseSearch fails { bskills.core.Diag } {
+priv fn plan_use_search(options: UseOptions, parsed: bskills.core.ParsedSource, config: bskills.config.SkillsConfig) -> UseSearch fails { bskills.core.Diag } {
     if parsed.skill_filter is .Some(from_source) && options.skill is .Some(from_option) && std.text.lower(from_source) != std.text.lower(from_option) {
         fail bskills.core.diag("SKILLS_CONFLICTING_SKILL_SELECTORS", "Conflicting skill selectors: source selects \"${from_source}\" but --skill selects \"${from_option}\". Provide one selector.")
     }
@@ -74,7 +74,7 @@ priv fn resolve_use_skill(
 ) -> Option<UseSkill> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.sys.Random, http.Client, std.tasks.Tasks }
     fails { bskills.core.Diag, std.sys.IoError } {
     let parsed = bskills.sources.parse_add_source(options.sources[0])?
-    let search = UseSearch.plan(options, parsed, config)?
+    let search = plan_use_search(options, parsed, config)?
     if parsed.kind is .WellKnown {
         let found = bskills.sources.discover_well_known_skills(parsed.url, bskills.sources.WellKnownOptions {
             include_internal: search.include_internal,

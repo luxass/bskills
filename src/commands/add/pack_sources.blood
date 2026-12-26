@@ -119,7 +119,7 @@ priv fn install_pack_sources(
     let lines: Vec<str> = []
     let g: u64 = 0
     for answer in move sources {
-        let group = groups[g].clone()
+        let group = groups[g]
         g += 1
         let .Ok(fetched) = move answer else { continue }
         defer checkouts.release(move fetched)

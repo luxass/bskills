@@ -29,7 +29,7 @@ priv fn selectable_well_known(skills: Vec<bskills.sources.DiscoveredWellKnownSki
 
 /// `text`, cut to about 60 characters.
 priv fn short_hint(text: str) -> str {
-    if char_count(text) <= 60 { return text.clone() }
+    if std.text.char_count(text) <= 60 { return text.clone() }
     let out: str = ""
     let count: u64 = 0
     for c in std.text.chars(text) {
