@@ -26,8 +26,7 @@ method only in its own.
 `run_<name>(mut ctx: Context, args)` gets the values of the run in a `Context`
 (`src/commands/context.blood`). A `Context` only carries them. Below `run_<name>`, a function takes
 the values that it uses, not the `Context`: its signature then says what it reads and what it changes.
-`steps/` is written this way. The other commands still have `fn Context.x(ctx, ..)`; turn these into
-functions of the values when you work on them, and add no new one.
+Only `Context.load_config` is a method of it. Add no other.
 
 | Value | Type | Pass it |
 |---|---|---|
@@ -72,8 +71,9 @@ This is `install_all` in `src/commands/steps/steps_tests.blood`, which a test ru
 - `needs`: name the services. `blood lint` reports `unused_needs` for a service that is named
   itself, but not for one inside a bundle. `FetchServices` and `PromptServices` are for functions
   that use all of their services; `CommandServices` is for `run_<name>` and the dispatch.
-- Set `console.quiet` and `console.json` once, at the start of the command, and do not set them back.
-  Shared code never changes them: for silent work it takes `console.silent_spinner()`.
+- A `bskills.ui.Output` says how a command prints: quiet, JSON, the style of warnings. Set it once with
+  `console.print_as(output)`, at the start of the command, and do not set it back. Shared code never
+  changes it: for silent work it takes `console.silent_spinner()`.
 
 ## Rules
 

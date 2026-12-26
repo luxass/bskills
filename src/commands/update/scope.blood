@@ -97,7 +97,7 @@ pub fn update_scope(
     let git = update_git_skills(mut console, host, mut github, mut checkouts, mut telemetry, job, mut log, work.git_skills, current_lock)?
 
     if !job.global {
-        clean_updated_legacy_links(host, job, log)?
+        clean_updated_legacy_links(host, job, log)
         let up_to_date = current_downloads + git.up_to_date
         if up_to_date > 0 {
             if git.printed_notice { console.print_line() }
@@ -123,13 +123,13 @@ pub fn update_scope(
     } else {
         report_updates(console, mut log, git.global_updates)
     }
-    clean_updated_legacy_links(host, job, log)?
+    clean_updated_legacy_links(host, job, log)
     print_uncheckable_skills(console, work.uncheckable, std.path.host_flavor())
     log
 }
 
 /// Unlinks the symlinks in legacy agent folders that lead to the shared copies of updated skills.
-priv fn clean_updated_legacy_links(host: bskills.agents.Host, job: ScopeJob, log: ScopeLog) needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag, std.sys.IoError } {
+priv fn clean_updated_legacy_links(host: bskills.agents.Host, job: ScopeJob, log: ScopeLog) needs { std.sys.Env, std.sys.Fs } {
     if !job.applies() { return }
     let _ = unlink_legacy_links(host, log.updated_names, job.global)
 }
