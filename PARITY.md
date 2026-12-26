@@ -106,6 +106,11 @@ States: `pending`, `partial`, `ported`, `n/a`.
 
 Files, flags, exit codes, `--json` output and `SKILLS_*` codes are the same. These are not:
 
+**Telemetry**
+
+- Usage events go to skills.sh only when `telemetry` is set to `true`. Upstream sends them unless you opt out. `DISABLE_TELEMETRY`, `DO_NOT_TRACK` and `--no-telemetry` work as in upstream.
+- Security audits run by default, and stop when you refuse telemetry, as in upstream.
+
 **What you see**
 
 - The output has its own compact layout, a red logo, and names `bskills` in hints.

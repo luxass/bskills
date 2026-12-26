@@ -65,6 +65,15 @@ bskills find react                      # search skills.sh
 bskills --help                          # every command and flag
 ```
 
+## What goes to skills.sh
+
+bskills sends no usage events. Upstream does, unless you opt out. To send them, and to count on the
+skills.sh leaderboards, run `bskills config set telemetry true -g`.
+
+Two things use skills.sh as in upstream: `bskills find`, and the security audit that `add` shows before
+it installs from a public repository. The audit request names the repository and its skills.
+`bskills config set audit.enabled false -g`, `DISABLE_TELEMETRY=1` or `DO_NOT_TRACK=1` turns the audit off.
+
 ## Differences from upstream
 
 Every upstream command works. Of upstream's 912 test cases, 878 are ported. The other 34 do not apply,
