@@ -78,7 +78,7 @@ pub fn warn_category_conflicts(console: bskills.ui.Console, plan: InstallPlan) n
     for install in plan.installs {
         let .Some(conflict) = install.conflict else { continue }
         if warned.contains(conflict.path) { continue }
-        if warned.len() == 0 && !console.rail_warnings { console.print_line() }
+        if warned.len() == 0 && !console.marks_warnings { console.print_line() }
         console.warn(bskills.agents.category_dir_conflict(conflict.path, conflict.skills))
         warned.push(conflict.path.clone())
     }

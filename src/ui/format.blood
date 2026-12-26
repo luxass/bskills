@@ -4,8 +4,8 @@ namespace bskills.ui
 /// `path` with the home folder as `~` and the folder `cwd` as `.`.
 pub fn shorten_path(path: str, cwd: str) -> str needs { std.sys.Env } {
     let home = std.sys.home_dir() ?? ""
-    if home != "" && is_at_or_below(path, home) { return "~${path[home.len()..path.len()]}" }
-    if is_at_or_below(path, cwd) { return ".${path[cwd.len()..path.len()]}" }
+    if home != "" && is_at_or_below(path, home) { return "~${path[home.len()..]}" }
+    if is_at_or_below(path, cwd) { return ".${path[cwd.len()..]}" }
     path.clone()
 }
 
@@ -14,14 +14,13 @@ priv fn is_at_or_below(path: str, folder: str) -> bool { path == folder || path.
 /// Like `shorten_path`, without the leading `./`.
 pub fn display_path(path: str, cwd: str) -> str needs { std.sys.Env } {
     let short = shorten_path(path, cwd)
-    if short.starts_with("./") { short[2..short.len()].clone() } else { short }
+    if short.starts_with("./") { short[2..].clone() } else { short }
 }
 
 /// The first `max_shown` items, and how many more there are: `a, b +3 more`.
 pub fn format_list(items: Vec<str>, max_shown: u64 = 5) -> str {
     if items.len() <= max_shown { return std.text.join(items, ", ") }
-    let shown: Vec<str> = [items[i].clone() for i in 0..max_shown]
-    "${std.text.join(shown, ", ")} +${items.len() - max_shown} more"
+    "${std.text.join(items[..max_shown].to_vec(), ", ")} +${items.len() - max_shown} more"
 }
 
 /// `1 skill`, `2 skills`. `plural` is for words that take more than an `s`.
@@ -43,8 +42,9 @@ pub fn kebab_to_title(name: str) -> str {
 }
 
 /// A title, and `message` below it with each line indented.
-pub fn rail_section(title: str, message: str) -> str {
-    let lines: Vec<str> = [title.clone()]
-    for line in message.split("\n") { lines.push(if line == "" { "" } else { "  ${line}" }) }
-    std.text.join(lines, "\n")
+pub fn titled_section(title: str, message: str) -> str { "${title}\n${indented(message)}" }
+
+/// `text` with two spaces before each line that is not empty.
+priv fn indented(text: str) -> str {
+    std.text.join([if line == "" { "" } else { "  ${line}" } for line in text.split("\n")], "\n")
 }

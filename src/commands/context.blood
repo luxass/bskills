@@ -12,7 +12,7 @@ pub bundle CommandServices = {
     std.sys.Random, http.Client, std.tasks.Tasks,
 }
 
-/// The state of one run. Commands change `console` (`quiet`, `json`, `rail_warnings`) and pass
+/// The state of one run. Commands change `console` (`quiet`, `json`, `marks_warnings`) and pass
 /// parts on; they do not make their own.
 pub struct Context {
     pub console: bskills.ui.Console,

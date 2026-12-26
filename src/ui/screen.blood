@@ -1,0 +1,74 @@
+/// The terminal that a prompt draws on.
+namespace bskills.ui
+
+/// The size of the terminal at standard output; 80 columns when there is none.
+priv fn screen_size() -> ScreenSize needs { std.sys.Stdio, std.sys.Tty } {
+    if !std.sys.Stdio.is_tty(1) { return ScreenSize {} }
+    let fd = std.os.from_raw(1)
+    let size = try {
+        let found = std.sys.Tty.winsize(fd)?
+        let rows: Option<u64> = if found.rows == 0 { .None } else { .Some(found.rows.to_u64()) }
+        if found.cols == 0 { ScreenSize {} } else { ScreenSize { columns: found.cols.to_u64(), rows } }
+    } catch { std.sys.IoError { .. } => ScreenSize {} }
+    let _ = std.os.into_raw(move fd)
+    size
+}
+
+/// The room for a prompt. `rows` is `.None` when the terminal does not tell.
+@derive(Eq, Show, Copy)
+pub struct ScreenSize {
+    pub columns: u64 = 80,
+    pub rows: Option<u64> = .None,
+}
+
+/// A prompt on the screen: how many rows it takes, and the mode of the terminal before it.
+pub struct OpenScreen {
+    priv size: ScreenSize,
+    priv rows: u64 = 0,
+    priv saved_mode: Option<std.sys.TtyMode>,
+}
+
+/// Puts the terminal in raw mode, so that keys arrive one by one. Input from a pipe needs no mode.
+pub fn open_screen() -> OpenScreen needs { std.sys.Stdio, std.sys.Tty } {
+    let size = screen_size()
+    if !std.sys.Stdio.is_tty(0) { return OpenScreen { size, saved_mode: .None } }
+    let fd = std.os.from_raw(0)
+    let saved_mode: Option<std.sys.TtyMode> = try { .Some(std.sys.Tty.raw_mode(fd)?) } catch { std.sys.IoError { .. } => .None }
+    let _ = std.os.into_raw(move fd)
+    OpenScreen { size, saved_mode }
+}
+
+/// Gives the terminal the mode it had before [[open_screen]].
+pub fn close_screen(screen: OpenScreen) needs { std.sys.Tty } {
+    let .Some(mode) = screen.saved_mode else { return }
+    let fd = std.os.from_raw(0)
+    try { std.sys.Tty.restore(fd, mode)? } catch { std.sys.IoError { .. } => {} }
+    let _ = std.os.into_raw(move fd)
+}
+
+/// Draws `lines` over the lines before, in one write so that nothing flickers. A terminal in raw
+/// mode does not go to the start of the line by itself.
+pub fn draw_screen(console: Console, mut screen: OpenScreen, lines: Vec<str>) needs { std.sys.Stdio } {
+    let end = if screen.saved_mode is .Some(_) { "\r\n" } else { "\n" }
+    write_drawing(console, "${erase_rows(screen.rows)}${std.text.join(lines, end)}${end}")
+    screen.rows = rows_for_lines(lines, screen.size.columns)
+}
+
+/// Drawings go where the console's other text goes.
+priv fn write_drawing(console: Console, text: str) needs { std.sys.Stdio } {
+    write_progress(if console.json { .Err } else { .Out }, text)
+}
+
+/// Hides or shows the cursor, when standard output is a terminal.
+pub fn Console.show_cursor(console: Console, visible: bool) needs { std.sys.Stdio } {
+    if std.sys.Stdio.is_tty(1) { write_drawing(console, if visible { SHOW_CURSOR } else { HIDE_CURSOR }) }
+}
+
+/// A terminal of a fixed size, for tests. It has no raw mode.
+pub layer FixedTty(columns: u16, rows: u16): std.sys.Tty {
+    fn winsize(_fd: std.os.Fd) -> std.sys.Winsize fails { std.sys.IoError } {
+        std.sys.Winsize { rows, cols: columns, x_pixels: 0, y_pixels: 0 }
+    }
+    fn raw_mode(_fd: std.os.Fd) -> std.sys.TtyMode fails { std.sys.IoError } { fail std.sys.io(.Invalid, "") }
+    fn restore(_fd: std.os.Fd, _mode: std.sys.TtyMode) fails { std.sys.IoError } {}
+}

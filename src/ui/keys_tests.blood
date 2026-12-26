@@ -5,7 +5,7 @@ priv fn keys_of(text: str) -> Vec<Key> {
     let bytes: Vec<u8> = [text.byte(i) for i in 0..text.len()]
     let keys: Vec<Key> = []
     let at: u64 = 0
-    while decode_key(bytes, at) is .Some(found) {
+    while decode_key(bytes[at..]) is .Some(found) {
         keys.push(found.key.clone())
         at += found.size
     }
@@ -28,5 +28,5 @@ test "an escape byte alone is the Escape key, and other sequences are one unused
 }
 
 test "waits for the rest of a character" {
-    assert decode_key([0xe4, 0xb8], 0) == .None
+    assert decode_key([0xe4, 0xb8]) == .None
 }

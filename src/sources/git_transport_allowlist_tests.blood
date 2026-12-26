@@ -179,7 +179,7 @@ test "does not leak origin credentials when real git submodule init resolves a w
         let warnings: Vec<bskills.core.Diag> = []
         assert fetch_submodules(clones, dir, SubmoduleOptions {}, mut warnings)
         assert warnings.len() == 2
-        let shown = "${warnings[0].format()}\n${warnings[1].format()}"
+        let shown = std.text.join([bskills.ui.Palette { enabled: false }.format_diag(warning) for warning in warnings], "\n")
         assert shown.contains(": ../sub repo.git") && shown.contains(": https://other.example/sub.git")
         assert !shown.contains("SECRET")
     }

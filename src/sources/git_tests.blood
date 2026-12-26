@@ -350,7 +350,7 @@ test "prefers declared .gitmodules URLs and redacts credentials in skipped submo
         assert warnings[0].why.ends_with(": ../sub repo.git")
         assert warnings[1].why.ends_with(": https://other.example/sub.git")
         assert warnings[2].why.ends_with(": https://git.example/org/bad repo.git")
-        for warning in warnings { assert !warning.format().contains("SECRET") }
+        for warning in warnings { assert !bskills.ui.Palette { enabled: false }.format_diag(warning).contains("SECRET") }
     }
 }
 
@@ -817,7 +817,8 @@ test "retries without the injected token on auth failure and redacts leaked toke
         GitTape.reply(TapeReply { needle: "git clone", code: 128, stderr: "fatal: debug header AUTHORIZATION: basic $encoded (raw $secret)" })
         let refusal = clone_refusal("https://github.com/acme/private.git")
         assert refusal.code == "SKILLS_GIT_CLONE_FAILED"
-        assert !refusal.format().contains(secret) && !refusal.format().contains(encoded)
+        let shown = bskills.ui.Palette { enabled: false }.format_diag(refusal)
+        assert !shown.contains(secret) && !shown.contains(encoded)
         assert refusal.why.contains("[REDACTED]")
     }
 }
@@ -829,7 +830,7 @@ test "a failed clone never prints the credentials in its URL" {
         for detail in ["fatal: unable to access '$url/': \u{1b}[31mrefused", "fatal: Authentication failed for '$url/'"] {
             GitTape.reset()
             GitTape.reply(TapeReply { needle: "git clone", code: 128, stderr: detail.clone() })
-            let shown = clone_refusal(url).format()
+            let shown = bskills.ui.Palette { enabled: false }.format_diag(clone_refusal(url))
             assert shown.contains("https://git.example/org/repo.git")
             assert !shown.contains("SECRET") && !shown.contains("\u{1b}")
         }

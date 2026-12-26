@@ -28,21 +28,22 @@ priv struct ListPrompt {
 
 /// `initial` is the value at the cursor at the start; "" is the first.
 priv fn new_select(message: str, choices: Vec<Choice>, initial: str) -> ListPrompt {
-    let cursor: u64 = 0
-    for i in 0..choices.len() {
-        if initial != "" && choices[i].value == initial { cursor = i }
-    }
+    let cursor = if initial == "" { 0 } else { row_of_value(choices, initial) }
     ListPrompt { kind: .Select, message: message.clone(), choices: choices.clone(), cursor }
 }
 
 priv fn new_multiselect(message: str, choices: Vec<Choice>, initial: Vec<str>, required: bool) -> ListPrompt {
-    let cursor: u64 = 0
-    if initial.len() > 0 {
-        for i in 0..choices.len() {
-            if choices[i].value == initial[0] { cursor = i }
-        }
-    }
+    let cursor = if initial.len() == 0 { 0 } else { row_of_value(choices, initial[0]) }
     ListPrompt { kind: .Multiselect, message: message.clone(), choices: choices.clone(), cursor, ticked: initial.clone(), required }
+}
+
+/// The last row with `value`, or the first row when no choice has it.
+priv fn row_of_value(choices: Vec<Choice>, value: str) -> u64 {
+    let row: u64 = 0
+    for i in 0..choices.len() {
+        if choices[i].value == value { row = i }
+    }
+    row
 }
 
 priv fn new_confirm(message: str, initial: bool) -> ListPrompt {
@@ -50,71 +51,56 @@ priv fn new_confirm(message: str, initial: bool) -> ListPrompt {
     ListPrompt { kind: .Confirm, message: message.clone(), choices, cursor: if initial { 0 } else { 1 } }
 }
 
-/// Applies one key; answers whether the prompt must be drawn again. The cursor goes round at the
-/// ends, and `h`, `j`, `k` and `l` move it like the arrows.
-priv fn press_list_key(mut prompt: ListPrompt, key: Key) -> bool {
-    let count = prompt.choices.len()
-    match list_key_name(key) {
-        "enter" => {
-            if prompt.kind is .Multiselect && prompt.required && prompt.ticked.len() == 0 { prompt.problem = true } else { prompt.status = .Submitted }
-            return true
-        },
-        "cancel" => prompt.status = .Cancelled,
-        "up" => prompt.cursor = if count == 0 { 0 } else { (prompt.cursor + count - 1) % count },
-        "down" => prompt.cursor = if count == 0 { 0 } else { (prompt.cursor + 1) % count },
-        "space" => {
-            if prompt.kind is .Confirm { prompt.cursor = 1 - prompt.cursor }
-            if prompt.kind is .Multiselect && count > 0 { toggle_value(mut prompt.ticked, prompt.choices[prompt.cursor].value) }
-        },
-        "a" => {
-            if !(prompt.kind is .Multiselect) { return false }
-            prompt.ticked = if prompt.ticked.len() == count { [] } else { [choice.value.clone() for choice in prompt.choices] }
-        },
-        "i" => {
-            if !(prompt.kind is .Multiselect) { return false }
-            prompt.ticked = [choice.value.clone() for choice in prompt.choices if !prompt.ticked.contains(choice.value)]
-        },
-        "y" => {
-            if !(prompt.kind is .Confirm) { return false }
-            prompt.cursor = 0
-            prompt.status = .Submitted
-        },
-        "n" => {
-            if !(prompt.kind is .Confirm) { return false }
-            prompt.cursor = 1
-            prompt.status = .Submitted
-        },
-        _ => return false,
+/// What a key asks of a short list.
+@derive(Eq, Copy)
+priv enum ListCommand { Previous, Next, Submit, Cancel, Toggle, ToggleAll, Invert, Yes, No }
+
+/// The arrows and Clack's keys: `h`, `j`, `k` and `l` move the cursor too.
+priv fn list_command(key: Key) -> Option<ListCommand> {
+    match key {
+        .Up | .Left | .Ctrl("p") | .Text("k") | .Text("h") => .Some(.Previous),
+        .Down | .Right | .Ctrl("n") | .Text("j") | .Text("l") => .Some(.Next),
+        .Enter => .Some(.Submit),
+        .Escape | .Ctrl("c") => .Some(.Cancel),
+        .Space => .Some(.Toggle),
+        .Text("a") | .Text("A") => .Some(.ToggleAll),
+        .Text("i") | .Text("I") => .Some(.Invert),
+        .Text("y") | .Text("Y") => .Some(.Yes),
+        .Text("n") | .Text("N") => .Some(.No),
+        _ => .None,
     }
-    prompt.problem = false
-    true
 }
 
-/// What `key` means in a short list, or "".
-priv fn list_key_name(key: Key) -> str {
-    match key {
-        .Up | .Left => "up",
-        .Down | .Right => "down",
-        .Enter => "enter",
-        .Space => "space",
-        .Escape => "cancel",
-        .Ctrl { letter } => match letter {
-            "c" => "cancel",
-            "n" => "down",
-            "p" => "up",
-            _ => "",
-        },
-        .Text { text } => match text {
-            "k" | "h" => "up",
-            "j" | "l" => "down",
-            "a" | "A" => "a",
-            "i" | "I" => "i",
-            "y" | "Y" => "y",
-            "n" | "N" => "n",
-            _ => "",
-        },
-        _ => "",
+/// Applies one key; answers whether the prompt must be drawn again. The cursor goes round at the
+/// ends.
+priv fn press_list_key(mut prompt: ListPrompt, key: Key) -> bool {
+    let .Some(command) = list_command(key) else { return false }
+    let count = prompt.choices.len()
+    let is_known = match command {
+        .ToggleAll | .Invert => prompt.kind is .Multiselect,
+        .Yes | .No => prompt.kind is .Confirm,
+        _ => true,
     }
+    if !is_known { return false }
+    prompt.problem = false
+    match command {
+        .Submit => if prompt.kind is .Multiselect && prompt.required && prompt.ticked.len() == 0 { prompt.problem = true } else { prompt.status = .Submitted },
+        .Cancel => prompt.status = .Cancelled,
+        .Previous => if count > 0 { prompt.cursor = (prompt.cursor + count - 1) % count },
+        .Next => if count > 0 { prompt.cursor = (prompt.cursor + 1) % count },
+        .Toggle => match prompt.kind {
+            .Select => {},
+            .Confirm => prompt.cursor = 1 - prompt.cursor,
+            .Multiselect => if count > 0 { toggle_value(mut prompt.ticked, prompt.choices[prompt.cursor].value) },
+        },
+        .ToggleAll => prompt.ticked = if prompt.ticked.len() == count { [] } else { [choice.value.clone() for choice in prompt.choices] },
+        .Invert => prompt.ticked = [choice.value.clone() for choice in prompt.choices if !prompt.ticked.contains(choice.value)],
+        .Yes | .No => {
+            prompt.cursor = if command is .Yes { 0 } else { 1 }
+            prompt.status = .Submitted
+        },
+    }
+    true
 }
 
 priv fn toggle_value(mut ticked: Vec<str>, value: str) {
@@ -188,7 +174,7 @@ priv struct ListWindow {
 
 /// Shows at least five rows around `cursor`; a mark for hidden rows takes the place of a row.
 priv fn list_window(cursor: u64, count: u64, room: u64) -> ListWindow {
-    let limit = if room < 5 { 5 } else { room }
+    let limit = std.num.max(room, 5)
     if count <= limit { return ListWindow { start: 0, end: count, above: false, below: false } }
     let first: u64 = if cursor + 3 >= limit { std.num.min(cursor + 3 - limit, count - limit) } else { 0 }
     let above = first > 0

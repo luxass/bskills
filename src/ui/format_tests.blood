@@ -19,7 +19,7 @@ test "formats lists, counts and titles" {
     assert pluralize(0, "skill") == "0 skills"
     assert pluralize(2, "entry", "entries") == "2 entries"
     assert kebab_to_title("my-plugin\x1b[31m") == "My Plugin"
-    assert rail_section("T", "a\n\nb") == "T\n  a\n\n  b"
+    assert titled_section("T", "a\n\nb") == "T\n  a\n\n  b"
 }
 
 test "wraps text with colours at words" {

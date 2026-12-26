@@ -60,7 +60,7 @@ pub fn run_remove(mut ctx: Context, args: Vec<str>) -> u8 needs { CommandService
         yes: options.has("yes") || options.has("all"),
         lockfile: !options.has("no-lockfile") && (ctx.config.lockfile ?? true),
     }
-    ctx.console.rail_warnings = true
+    ctx.console.marks_warnings = true
     ctx.console.quiet = options.has("quiet")
     ctx.console.json = options.has("json")
     let rows: Vec<std.json.Value> = []
