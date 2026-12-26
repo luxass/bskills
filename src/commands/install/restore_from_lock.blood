@@ -291,8 +291,8 @@ priv fn Context.link_installed_skills(ctx: Context, names: Vec<str>, lock: bskil
                 mode, subagent: target.subagent.clone(), create_missing_agent_root: true, clones: ctx.clones.clone(),
             })
             for warning in result.warnings { ctx.console.warn(warning) }
-            if !result.success {
-                ctx.console.log_error("Failed to link ${ctx.skill_names_text([name.clone()])} to ${spec.display_name}: ${result.error ?? "Unknown error"}")
+            if !result.succeeded() {
+                ctx.console.log_error("Failed to link ${ctx.skill_names_text([name.clone()])} to ${spec.display_name}: ${result.error() ?? "Unknown error"}")
                 all_linked = false
             }
         }

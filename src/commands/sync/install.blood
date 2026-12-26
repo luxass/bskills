@@ -25,7 +25,7 @@ pub fn Context.sync_to_agent(ctx: Context, mut results: Vec<SyncResult>, skill: 
     let result = bskills.agents.install_skill_for_agent(skill, spec, ctx.host, options)
     for warning in result.warnings { ctx.console.warn(warning) }
     // An agent that the project does not use still leaves the shared folder ready.
-    let is_shared_ready = result.success && result.canonical_path is .Some(_) && !(result.skipped && !result.missing_agent_project_directory)
+    let is_shared_ready = result.succeeded() && result.canonical_path is .Some(_) && !(result.status == .SourceInPlace)
     results.push(SyncResult { skill: skill.name.clone(), origin: origin.clone(), agent: agent.clone(), result })
     is_shared_ready
 }
@@ -49,11 +49,11 @@ pub fn Context.sync_package_skill(ctx: Context, mut results: Vec<SyncResult>, it
 pub fn Context.lock_package_skills(ctx: Context, skills: Vec<PackageSkill>, results: Vec<SyncResult>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let entries: Vec<bskills.lock.NamedLocalEntry> = []
     for item in skills {
-        if !(results.any({ r => r.result.success && r.skill == item.skill.name })) { continue }
+        if !(results.any({ r => r.result.succeeded() && r.skill == item.skill.name })) { continue }
         let hash = bskills.skills.compute_skill_folder_hash(item.skill.path, bskills.sources.CloneRoots.new()) catch { std.sys.IoError { .. } => continue }
         let eve_hash: Option<str> = .None
         for r in results {
-            if !r.result.success || r.skill != item.skill.name || !agent_has(r.agent, { spec => spec.rewrites_skill_md }) { continue }
+            if !r.result.succeeded() || r.skill != item.skill.name || !agent_has(r.agent, { spec => spec.rewrites_skill_md }) { continue }
             let copy_hash: Option<str> = try bskills.skills.compute_skill_folder_hash(r.result.path, bskills.sources.CloneRoots.new())
             if copy_hash != .Some(hash.clone()) { eve_hash = copy_hash }
         }

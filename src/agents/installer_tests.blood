@@ -61,7 +61,7 @@ test "skips agent installs that would overwrite the source directory" {
         for source in [dir.clone(), "/tmp/project/.claude/skills", "$dir/nested"] {
             for mode in [InstallMode.Symlink, InstallMode.Copy, InstallMode.Link] {
                 let result = install_skill_for_agent(skill_at("overlap", source), spec_of("claude-code")?, test_host(), InstallOptions { mode })
-                assert result.success && result.skipped
+                assert result.succeeded() && result.is_skipped()
             }
         }
         assert !is_link(dir) && std.sys.Fs.read_text("$dir/extra.txt")? == "preserve me\n"
@@ -82,7 +82,7 @@ test "a source reached through a linked skills folder is never replaced" {
         for id in ["claude-code", "codex"] {
             for mode in [InstallMode.Symlink, InstallMode.Copy, InstallMode.Link] {
                 let result = install_skill_for_agent(skill_at("mine", "$root/dotfiles/skills/mine"), spec_of(id)?, host, InstallOptions { mode })
-                assert result.success
+                assert result.succeeded()
                 assert !is_link("$root/dotfiles/skills/mine")
                 assert std.sys.Fs.read_text("$root/dotfiles/skills/mine/SKILL.md")? == skill_md("mine")
             }
@@ -101,7 +101,7 @@ test "a skill in the shared folder installs for an agent whose folder links ther
         std.sys.Fs.symlink("../.agents/skills", "${host.cwd}/.claude/skills")?
         let source = skill_at("own", "${host.cwd}/.agents/skills/own")
         let result = install_skill_for_agent(source, spec_of("claude-code")?, host, InstallOptions {})
-        assert result.success && !result.skipped && !result.symlink_failed
+        assert result.succeeded() && !result.is_skipped() && result.status != .CopiedInsteadOfLinked
         assert !is_link(source.path) && std.sys.Fs.read_text("${source.path}/SKILL.md")? == skill_md("own")
     }
 }
@@ -118,7 +118,7 @@ test "links to the canonical dir when the agent skills dir is a symlink to a dee
             std.sys.Fs.make_dir_all(real)?
             std.sys.Fs.symlink(real, "$root/project/.claude/skills")?
             let result = install_skill_for_agent(disk_skill(root, "linked")?, spec_of("claude-code")?, host, InstallOptions {})
-            assert result.success && !result.symlink_failed
+            assert result.succeeded() && result.status != .CopiedInsteadOfLinked
             assert is_link("$root/project/.claude/skills/linked")
             assert bskills.utils.real_path("$root/project/.claude/skills/linked")? == "$root/project/.agents/skills/linked"
             assert std.text.starts_with(std.sys.Fs.read_link("$real/linked")?, "../")
@@ -137,7 +137,7 @@ test "replaces a dangling link left by an earlier install into a symlinked skill
         std.sys.Fs.symlink("$root/dotfiles/config/claude/skills", "$root/project/.claude/skills")?
         std.sys.Fs.symlink("../../.agents/skills/dangling", "$root/project/.claude/skills/dangling")?
         let result = install_skill_for_agent(disk_skill(root, "dangling")?, spec_of("claude-code")?, host, InstallOptions {})
-        assert result.success && !result.symlink_failed
+        assert result.succeeded() && result.status != .CopiedInsteadOfLinked
         assert bskills.utils.real_path("$root/project/.claude/skills/dangling")? == "$root/project/.agents/skills/dangling"
     }
 }
@@ -153,7 +153,7 @@ test "replaces a link that points to itself" {
         std.sys.Fs.symlink("loop", "$root/project/.claude/skills/loop")?
         std.sys.Fs.symlink("loop", "$root/project/.agents/skills/loop")?
         let result = install_skill_for_agent(disk_skill(root, "loop")?, spec_of("claude-code")?, host, InstallOptions {})
-        assert result.success && !result.symlink_failed
+        assert result.succeeded() && result.status != .CopiedInsteadOfLinked
         assert std.sys.Fs.read_text("$root/project/.claude/skills/loop/SKILL.md")? == skill_md("loop")
     }
 }
@@ -171,7 +171,7 @@ priv fn install_astrbot(marker: str, mode: InstallMode, blob: bool) -> InstallRe
 test "does not install AstrBot skills into bare data/ without AstrBot markers" {
     provide { std.sys.MemFs, std.sys.Env.Test } {
         let result = install_astrbot("data", .Symlink, false)?
-        assert result.success && result.skipped && result.missing_agent_project_directory
+        assert result.succeeded() && result.is_skipped() && result.status == .AgentNotInProject
         assert !path_exists("/tmp/project/data/skills")
     }
 }
@@ -179,21 +179,21 @@ test "does not install AstrBot skills into bare data/ without AstrBot markers" {
 test "still skips AstrBot project install when only global AstrBot is present" {
     provide { std.sys.MemFs, std.sys.Env.Test } {
         std.sys.Env.Test.set("ASTRBOT_ROOT", "/opt/astrbot")
-        assert install_astrbot("data", .Symlink, false)?.skipped
+        assert install_astrbot("data", .Symlink, false)?.is_skipped()
         assert !path_exists("/tmp/project/data/skills")
     }
 }
 
 test "installs AstrBot skills when cwd/astrbot marks an AstrBot project" {
     provide { std.sys.MemFs, std.sys.Env.Test } {
-        assert !install_astrbot("astrbot", .Symlink, false)?.skipped
+        assert !install_astrbot("astrbot", .Symlink, false)?.is_skipped()
         assert is_link("/tmp/project/data/skills/bot")
     }
 }
 
 test "installs AstrBot skills when data/plugins marks an AstrBot project" {
     provide { std.sys.MemFs, std.sys.Env.Test } {
-        assert !install_astrbot("data/plugins", .Symlink, false)?.skipped
+        assert !install_astrbot("data/plugins", .Symlink, false)?.is_skipped()
         assert is_link("/tmp/project/data/skills/bot")
     }
 }
@@ -202,7 +202,7 @@ test "skips AstrBot blob install into bare data/ even when ASTRBOT_ROOT is set" 
     provide { std.sys.MemFs, std.sys.Env.Test } {
         std.sys.Env.Test.set("ASTRBOT_ROOT", "/opt/astrbot")
         let result = install_astrbot("data", .Copy, true)?
-        assert result.success && result.skipped
+        assert result.succeeded() && result.is_skipped()
         assert !path_exists("/tmp/project/data/skills")
     }
 }
@@ -212,9 +212,9 @@ test "skips a missing project agent directory for well-known copy installs" {
         std.sys.Fs.make_dir_all("/tmp/project")?
         let files: Vec<SkillFile> = [text_file("SKILL.md", skill_md("known"))]
         let result = install_well_known_skill_for_agent("known", files, spec_of("trae")?, test_host(), InstallOptions { mode: .Copy })
-        assert result.success && result.skipped && result.missing_agent_project_directory
+        assert result.succeeded() && result.is_skipped() && result.status == .AgentNotInProject
         assert !path_exists("/tmp/project/.trae")
-        assert !install_well_known_skill_for_agent("known", files, spec_of("amp")?, test_host(), InstallOptions { mode: .Copy }).skipped
+        assert !install_well_known_skill_for_agent("known", files, spec_of("amp")?, test_host(), InstallOptions { mode: .Copy }).is_skipped()
         assert path_exists("/tmp/project/.agents/skills/known/SKILL.md")
     }
 }
@@ -232,7 +232,7 @@ test "refuses symlink installs over an agent category directory without writing 
             install_blob_skill_for_agent("research", files, hermes, test_host(), options),
         ]
         for result in results {
-            assert !result.success && std.text.contains(result.error ?? "", "category directory")
+            assert !result.succeeded() && std.text.contains(result.error() ?? "", "category directory")
         }
         assert !path_exists("/tmp/home/.agents/skills/research")
         assert find_category_dir_skills("/tmp/home/.hermes/skills/research") == nested
@@ -262,7 +262,7 @@ test "copy mode does not materialize files behind nested escaping or cyclic syml
         std.sys.Fs.symlink("nowhere", "$src/broken")?
 
         let result = install_skill_for_agent(skill, spec_of("codex")?, test_host(), InstallOptions { mode: .Copy })
-        assert result.success
+        assert result.succeeded()
         let dir = "/tmp/project/.agents/skills/nested"
         assert tree(dir)? == [
             "SKILL.md",
@@ -291,11 +291,11 @@ test "skips own-canonical Eve symlink installs in non-Eve projects without creat
         std.sys.Fs.make_dir_all("/tmp/project/agent")?
         let skill = make_skill("alpha")?
         let result = install_skill_for_agent(skill, spec_of("eve")?, test_host(), InstallOptions {})
-        assert result.success && result.skipped && result.missing_agent_project_directory
+        assert result.succeeded() && result.is_skipped() && result.status == .AgentNotInProject
         assert result.canonical_path is .None && !path_exists("/tmp/project/agent/skills")
 
         let named = install_skill_for_agent(skill, spec_of("eve")?, test_host(), InstallOptions { create_missing_agent_root: true })
-        assert named.success && !named.skipped
+        assert named.succeeded() && !named.is_skipped()
         assert named.canonical_path == .Some("/tmp/project/agent/skills/alpha")
         assert path_exists("/tmp/project/agent/skills/alpha/SKILL.md")
     }
@@ -310,7 +310,7 @@ test "a refused SKILL.md leaves the installed skill in place" {
             std.sys.Fs.make_dir_all("/tmp/src/kept")?
             if target != "" { std.sys.Fs.symlink(target, "/tmp/src/kept/SKILL.md")? }
             let result = install_skill_for_agent(skill_at("kept", "/tmp/src/kept"), spec_of("codex")?, test_host(), InstallOptions {})
-            assert !result.success && std.text.contains(result.error ?? "", "so the installed skill would have no SKILL.md")
+            assert !result.succeeded() && std.text.contains(result.error() ?? "", "so the installed skill would have no SKILL.md")
             assert std.sys.Fs.read_text("/tmp/project/.agents/skills/kept/SKILL.md")? == "old"
         }
     }
@@ -362,7 +362,7 @@ test "in-memory files cannot leave the skill folder" {
             text_file("/abs/inside.md", "inside"),
             text_file("docs/deep/a.md", "a"),
         ]
-        assert install_well_known_skill_for_agent("files", files, spec_of("codex")?, test_host(), InstallOptions {}).success
+        assert install_well_known_skill_for_agent("files", files, spec_of("codex")?, test_host(), InstallOptions {}).succeeded()
         assert tree("/tmp/project")? == [
             ".agents/skills/files/SKILL.md",
             ".agents/skills/files/abs/inside.md",
@@ -375,7 +375,7 @@ test "a new install removes files of the old one, and blob installs leave out ex
     provide { std.sys.MemFs, std.sys.Env.Test } {
         put("/tmp/project/.agents/skills/blob/stale.md", "old")?
         let files: Vec<SkillFile> = [text_file("SKILL.md", skill_md("blob")), text_file("metadata.json", "{}"), text_file("__pycache__/a.pyc", "x")]
-        assert install_blob_skill_for_agent("blob", files, spec_of("codex")?, test_host(), InstallOptions {}).success
+        assert install_blob_skill_for_agent("blob", files, spec_of("codex")?, test_host(), InstallOptions {}).succeeded()
         assert tree("/tmp/project")? == [".agents/skills/blob/SKILL.md"]
     }
 }
@@ -386,12 +386,12 @@ test "link mode links the shared folder to the source and can run again" {
         let skill = make_skill("live")?
         for _ in 0..2 {
             let result = install_skill_for_agent(skill, spec_of("claude-code")?, test_host(), InstallOptions { mode: .Link })
-            assert result.success && !result.skipped && result.mode == .Link
+            assert result.succeeded() && !result.is_skipped() && result.mode == .Link
             assert is_link("/tmp/project/.agents/skills/live") && is_link("/tmp/project/.claude/skills/live")
             assert bskills.utils.real_path("/tmp/project/.claude/skills/live")? == skill.path
         }
         // A copy replaces the link and leaves the source alone.
-        assert install_skill_for_agent(skill, spec_of("claude-code")?, test_host(), InstallOptions {}).success
+        assert install_skill_for_agent(skill, spec_of("claude-code")?, test_host(), InstallOptions {}).succeeded()
         assert !is_link("/tmp/project/.agents/skills/live") && path_exists("${skill.path}/SKILL.md")
     }
 }
@@ -399,7 +399,7 @@ test "link mode links the shared folder to the source and can run again" {
 test "a global install for an agent without a global folder fails" {
     provide { std.sys.MemFs, std.sys.Env.Test } {
         let result = install_skill_for_agent(make_skill("x")?, spec_of("eve")?, test_host(), InstallOptions { global: true })
-        assert result.error == .Some("Eve does not support global skill installation")
+        assert result.error() == .Some("Eve does not support global skill installation")
     }
 }
 
@@ -439,12 +439,12 @@ test "real files keep their permission bits, and links resolve on a real disk" {
         let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$root/src/run.sh"), .Truncate, 0o750)?
         std.sys.Fs.close(move fd)?
         let result = install_skill_for_agent(skill_at("disk", "$root/src"), spec_of("claude-code")?, host, InstallOptions {})
-        assert result.success && !result.symlink_failed
+        assert result.succeeded() && result.status != .CopiedInsteadOfLinked
         assert std.sys.Fs.read_link("${host.cwd}/.claude/skills/disk")? == "../../.agents/skills/disk"
         let mode: u16 = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("${host.cwd}/.claude/skills/disk/run.sh"))?.mode
         assert (mode & 0o777) == 0o750
         let files: Vec<SkillFile> = [text_file("SKILL.md", skill_md("mem")), SkillFile { path: "go.sh", contents: [], executable: true }]
-        assert install_well_known_skill_for_agent("mem", files, spec_of("codex")?, host, InstallOptions {}).success
+        assert install_well_known_skill_for_agent("mem", files, spec_of("codex")?, host, InstallOptions {}).succeeded()
         let made: u16 = std.sys.Fs.lstat("${host.cwd}/.agents/skills/mem/go.sh")?.mode
         assert (made & 0o100) != 0
     }
@@ -461,7 +461,7 @@ test "detects REASONIX_HOME and installs into ~/.agents/skills on linux and win3
             std.sys.Fs.make_dir_all("/tmp/custom")?
             assert spec.is_installed(host)
             let result = install_skill_for_agent(make_skill("review")?, spec, host, InstallOptions { global: true, mode: .Copy })
-            assert result.success && result.path == "/tmp/home/.agents/skills/review"
+            assert result.succeeded() && result.path == "/tmp/home/.agents/skills/review"
             assert std.sys.Fs.read_text("${result.path}/SKILL.md")? == skill_md("review")
         }
     }
@@ -493,7 +493,7 @@ test "global installs use the active agent profile and leave the default one alo
             std.sys.Env.Test.set(key, value)
             let result = install_skill_for_agent(make_skill("probe")?, spec_of(id)?, test_host(), InstallOptions { global: true })
             let real = bskills.utils.real_path("$active/skills/probe")?
-            assert result.success && std.sys.Fs.read_text("$real/SKILL.md")? == skill_md("probe")
+            assert result.succeeded() && std.sys.Fs.read_text("$real/SKILL.md")? == skill_md("probe")
             for dir in [".openclaw", ".hermes", ".qwen"] {
                 assert std.sys.Fs.read_text("/tmp/home/$dir/skills/probe/SKILL.md")? == "inactive"
             }
@@ -506,7 +506,7 @@ test "global installs use the active agent profile and leave the default one alo
 test "a global Antigravity install links its own folder to the shared copy" {
     provide { std.sys.MemFs, std.sys.Env.Test } {
         let result = install_skill_for_agent(make_skill("probe")?, spec_of("antigravity")?, test_host(), InstallOptions { global: true })
-        assert result.success && !result.symlink_failed && is_link("/tmp/home/.gemini/config/skills/probe")
+        assert result.succeeded() && result.status != .CopiedInsteadOfLinked && is_link("/tmp/home/.gemini/config/skills/probe")
         assert bskills.utils.real_path("/tmp/home/.gemini/config/skills/probe")? == "/tmp/home/.agents/skills/probe"
     }
 }

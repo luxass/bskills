@@ -340,7 +340,7 @@ pub fn LockedSkill.named(locked: LockedSkill, source: SourceSkill) -> SourceSkil
 /// What writing one skill to its agents gave.
 pub fn target_outcome(results: Vec<TargetInstallResult>) -> InstallOutcome {
     InstallOutcome {
-        ok: results.any({ r => r.result.success }),
-        failed: ["${r.agent_name()}: ${r.result.error.clone() ?? "Unknown error"}" for r in results if !r.result.success],
+        ok: results.any({ r => r.result.succeeded() }),
+        failed: ["${r.agent_name()}: ${r.result.error() ?? "Unknown error"}" for r in results if !r.result.succeeded()],
     }
 }

@@ -33,19 +33,36 @@ pub struct InstallOptions {
     pub clones: bskills.sources.CloneRoots = bskills.sources.CloneRoots.new(),
 }
 
+/// How an install for one agent ended.
+@derive(Eq, Show)
+pub enum InstallStatus {
+    Installed,
+    /// The link could not be made, so the agent got a copy.
+    CopiedInsteadOfLinked,
+    /// Nothing was written for the agent, because its folder is or holds the skill's source.
+    SourceInPlace,
+    /// Nothing was written for the agent, because the project does not use it.
+    AgentNotInProject,
+    Failed(str),
+}
+
 @derive(Eq, Show)
 pub struct InstallResult {
-    pub success: bool,
+    pub status: InstallStatus,
     pub path: str,
     pub canonical_path: Option<str> = .None,
     pub mode: InstallMode,
-    /// The link could not be made, so the agent got a copy.
-    pub symlink_failed: bool = false,
-    pub skipped: bool = false,
-    /// Skipped because the project does not use the agent.
-    pub missing_agent_project_directory: bool = false,
-    pub error: Option<str> = .None,
     pub warnings: Vec<bskills.core.Diag> = [],
+}
+
+pub fn InstallResult.succeeded(result: InstallResult) -> bool { !(result.status is .Failed(_)) }
+
+/// Whether the agent's own folder was left as it was, although the install succeeded.
+pub fn InstallResult.is_skipped(result: InstallResult) -> bool { result.status is .SourceInPlace | .AgentNotInProject }
+
+/// Why the install failed.
+pub fn InstallResult.error(result: InstallResult) -> Option<str> {
+    if result.status is .Failed(error) { .Some(error.clone()) } else { .None }
 }
 
 /// What gets installed.
@@ -62,7 +79,7 @@ priv fn InstallSource.folder(source: InstallSource) -> Option<str> {
 }
 
 priv fn install_failure(path: str, mode: InstallMode, error: str) -> InstallResult {
-    InstallResult { success: false, path: path.clone(), mode, error: .Some(error.clone()) }
+    InstallResult { status: .Failed(error.clone()), path: path.clone(), mode }
 }
 
 priv fn global_unsupported(spec: AgentSpec, mode: InstallMode) -> InstallResult {
@@ -106,7 +123,7 @@ priv fn install_flat_skill(install_name: str, files: Vec<SkillFile>, spec: Agent
         std.sys.Fs.make_dir_all(base)?
         std.sys.Fs.remove_tree(path)?
         write_file(path, text, false)?
-        InstallResult { success: true, path: path.clone(), mode: .Copy }
+        InstallResult { status: .Installed, path: path.clone(), mode: .Copy }
     } catch {
         std.sys.IoError { kind, path: at } => install_failure(path, options.mode, bskills.skills.io_error_text(kind, at)),
         std.Malformed { .. } => install_failure(path, options.mode, "The skill file is not valid UTF-8"),
@@ -161,28 +178,19 @@ priv fn Installation.run(install: Installation, mut warnings: Vec<bskills.core.D
     let canonical_dir = install.canonical_dir
     let folder = install.source.folder()
     if folder is .Some(path) && (install.host.paths_overlap(path, agent_dir) || install.destroys_source(path)) {
-        return InstallResult { success: true, path: agent_dir.clone(), mode: requested, skipped: true }
+        return InstallResult { status: .SourceInPlace, path: agent_dir.clone(), mode: requested }
     }
     // Upstream reports every in-memory install that is not a copy as a symlink install.
     let mode: InstallMode = if folder is .Some(_) || requested == .Copy { requested } else { .Symlink }
     let skip_agent_dir = should_skip_project_agent_dir(install.spec, install.host.cwd, install.options)
     if requested == .Copy || (install.spec.owns_canonical_dir && requested == .Symlink && skip_agent_dir) {
         if !skip_agent_dir { install.write_to(agent_dir, mut warnings)? }
-        return InstallResult {
-            success: true,
-            path: agent_dir.clone(),
-            mode,
-            skipped: skip_agent_dir,
-            missing_agent_project_directory: skip_agent_dir,
-        }
+        return InstallResult { status: if skip_agent_dir { .AgentNotInProject } else { .Installed }, path: agent_dir.clone(), mode }
     }
 
-    let result = InstallResult { success: true, path: canonical_dir.clone(), canonical_path: .Some(canonical_dir.clone()), mode }
+    let result = InstallResult { status: .Installed, path: canonical_dir.clone(), canonical_path: .Some(canonical_dir.clone()), mode }
     let place = install.canonical_place()
-    if place == .Overlapping {
-        result.skipped = true
-        return result
-    }
+    if place == .Overlapping { return InstallResult { status: .SourceInPlace, ..result } }
 
     let reads_canonical = install.options.global && install.spec.reads_canonical_globally()
     let skip_canonical_write = place == .Source || install.options.canonical_already_prepared
@@ -192,15 +200,11 @@ priv fn Installation.run(install: Installation, mut warnings: Vec<bskills.core.D
 
     if !skip_canonical_write { install.write_canonical(mut warnings)? }
     if reads_canonical { return result }
-    if skip_agent_dir {
-        result.skipped = true
-        result.missing_agent_project_directory = true
-        return result
-    }
+    if skip_agent_dir { return InstallResult { status: .AgentNotInProject, ..result } }
     result.path = agent_dir.clone()
     if !create_symlink(canonical_dir, agent_dir, install.host)? {
         install.write_to(agent_dir, mut warnings)?
-        result.symlink_failed = true
+        result.status = .CopiedInsteadOfLinked
     }
     result
 }
