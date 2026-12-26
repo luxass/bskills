@@ -51,6 +51,7 @@ pub fn config_command() -> CommandSpec {
             switch_option(.Global, "Target global user config (~/.config/skills/config.yaml)"),
             switch_option(.Json, "Output as JSON (for list / get / path / validate)"),
             switch_option(.Force, "Overwrite existing file (for init)"),
+            help_option(),
         ],
         examples: [
             example("config", "show effective configuration"),
@@ -66,7 +67,9 @@ pub fn config_command() -> CommandSpec {
 }
 
 pub fn run_config(mut ctx: Context, args: Vec<str>) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
-    let parsed = config_command().verify(args)?
+    let parsed = config_command().parse(args)
+    if parsed.has(.Help) { return print_help(ctx.console, .Some(.Config))? }
+    parsed.check_errors()?
     let command = if parsed.positionals.len() > 0 { parsed.positionals[0].clone() } else { "list" }
     let words: Vec<str> = [parsed.positionals[i].clone() for i in 1..parsed.positionals.len()]
     let json = parsed.has(.Json)

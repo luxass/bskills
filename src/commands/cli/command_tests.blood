@@ -54,7 +54,7 @@ test "reads what a command line asks for" {
         (["nope", "--help"], .Help(.None)),
         (["rm", "-y", "one"], .Run { command: .Remove, args: ["-y", "one"] }),
         (["experimental_sync"], .Run { command: .Sync, args: [] }),
-        // Only the flag alone asks for help, and only after the command does a version flag mean nothing.
+        // The dispatch leaves grouped flags to the command. A version flag is special only in first place.
         (["add", "-gh", "--help=1", "-v"], .Run { command: .Add, args: ["-gh", "--help=1", "-v"] }),
         (["nope", "-y"], .Unknown { name: "nope" }),
     ]

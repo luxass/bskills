@@ -30,8 +30,13 @@ pub fn CommandSpec.parse(spec: CommandSpec, args: [str]) -> ParsedArgs { parse_a
 /// Like `parse`, but fails with the first wrong option.
 pub fn CommandSpec.verify(spec: CommandSpec, args: [str]) -> ParsedArgs fails { bskills.core.Diag } {
     let parsed = spec.parse(args)
-    for error in parsed.errors { fail error.clone() }
+    parsed.check_errors()?
     parsed
+}
+
+/// Fails with the first wrong option, after the caller has handled any request for help.
+pub fn ParsedArgs.check_errors(parsed: ParsedArgs) fails { bskills.core.Diag } {
+    for error in parsed.errors { fail error.clone() }
 }
 
 /// Whether the option was given.

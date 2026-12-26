@@ -11,6 +11,7 @@ priv fn use_with_spawner(mut ctx: Context, args: Vec<str>, spawn: |Vec<str>| -> 
     needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
     let options = parse_use_options(args)
     ctx.load_config(args, options.audit)?
+    if options.help { return print_help(ctx.console, .Some(.Use))? }
     if options.errors.len() > 0 {
         for error in options.errors { print_error(ctx.console.palette, error) }
         return 1

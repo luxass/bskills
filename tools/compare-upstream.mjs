@@ -4,6 +4,7 @@
 //   node tools/compare-upstream.mjs <upstream cli.mjs> <bskills binary> [name filter]
 //
 // Scenarios use local folders and local git repositories only. Exits 1 when anything differs.
+import { isUtf8 } from 'node:buffer';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -91,7 +92,12 @@ function snapshot(world) {
     else if (stat.isDirectory()) {
       found[name] = `dir ${(stat.mode & 0o777).toString(8)}`;
       for (const child of readdirSync(path)) visit(join(path, child));
-    } else found[name] = `file ${(stat.mode & 0o777).toString(8)} ${plain(readFileSync(path, 'utf8'), world)}`;
+    } else {
+      // Decoding invalid UTF-8 would turn different bytes into the same replacement character.
+      const bytes = readFileSync(path);
+      const content = isUtf8(bytes) ? 'text ' + plain(bytes.toString(), world) : 'bytes ' + bytes.toString('hex');
+      found[name] = `file ${(stat.mode & 0o777).toString(8)} ${content}`;
+    }
   };
   for (const child of readdirSync(world.root)) if (child !== 'repo' && child !== 'source') visit(join(world.root, child));
   return found;
@@ -100,11 +106,15 @@ function snapshot(world) {
 const text = (path) => (world) => put(world.root, path);
 const add = (...more) => ['add', '{source}', '-y', ...more];
 
-// A step is a command line, or a function that changes the world between commands. `json: true`
+// A step is a command line, or a function that changes the world between commands. `--json`
 // also compares stdout as JSON.
 const scenarios = {
   'version flag is accepted': [['--version']],
   'help': [['--help']],
+  'grouped help flags': [
+    ['config', 'init', '-gh'], ['config', '-xh'], ['config', '--help=true'], ['config', '--', '-gh'],
+    ['use', '-ha'], ['use', '-ah'], ['use', '-sh'], ['use', '--skill', '-hh'], ['list', '-gh'],
+  ],
   'unknown command': [['frobnicate']],
   'init': [['init', 'my-skill'], ['init', 'my-skill']],
   'init in the folder itself': [['init']],
@@ -140,6 +150,7 @@ const scenarios = {
   'remove globally': [add('-g', '-a', 'claude-code'), ['remove', 'beta', '-g', '-y'], ['list', '-g', '--json']],
   'remove what is not there': [add('-a', 'claude-code'), ['remove', 'nope', '-y']],
   'restore from lock': [
+    (w) => put(w.source, { 'skills/alpha/raw.bin': Buffer.from([0, 0xfe, 1, 0xff, 13, 10, 0]) }),
     add('-a', 'claude-code'), (w) => { rmSync(join(w.project, '.agents'), { recursive: true, force: true }); rmSync(join(w.project, '.claude'), { recursive: true, force: true }); },
     ['install'], ['list', '--json'],
   ],
@@ -243,6 +254,26 @@ Object.assign(scenarios, {
   'install v1 lock': [add('-a', 'claude-code'), editLock((s, lock) => { lock.version = 1; }), drop('.agents', '.claude'), ['install', '-a', 'claude-code'], ['install', '-a', 'claude-code', '--no-frozen-lockfile']],
   'experimental names': [project(DEP), ['experimental_sync', '-y', '-a', 'claude-code', '--no-frozen-lockfile'], drop('.agents', '.claude'), ['experimental_install', '-a', 'claude-code']],
   'ci and i': [gitAdd, drop('.agents', '.claude'), ['ci', '-a', 'claude-code'], drop('.agents', '.claude'), ['i', '-a', 'claude-code']],
+  'check and update a pinned skill as JSON': [
+    gitAdd, second, drop('.agents', '.claude'), ['install', '-a', 'claude-code', '--frozen-lockfile'],
+    ['check', '-p', '--json'], ['upgrade', '-p', '-y', '--json'], ['check', '-p', '--json'],
+  ],
+  'update one skill while another disappears and returns': [
+    gitAdd, gone, second, ['update', '-p', '-y', '--json'],
+    (w) => { put(w.repo, { 'skills/beta/SKILL.md': skillMd('beta') + 'back\n' }); commit(w, 'back'); },
+    ['check', '-p', '--json'], ['update', '-p', '-y', '--json'], ['check', '-p', '--json'],
+  ],
+  'migrate legacy skills as JSON': [
+    project({ '.windsurf/skills/demo/SKILL.md': skillMd('demo'), '.roo/skills/other/SKILL.md': skillMd('other') }),
+    ['migrate', '--all', '--dry-run', '--json'], ['migrate', '--all', '--json'], ['ls', '--json'],
+    ['migrate', '--all', '--json'], ['rm', '--all', '--json'],
+  ],
+  'global Git policy and local config as JSON': [
+    ['config', 'set', '-g', 'git.minimumAge', '10'], ['config', 'get', 'git.minimumAge', '--json'],
+    ['config', 'set', '-g', 'git.verifiedOnly', 'true'], ['config', 'set', 'wellKnown.maxIndexSize', '3MiB'],
+    ['config', 'path', '--json'], ['config', 'validate', '--json'], ['config', 'ls', '--json'],
+    ['config', 'rm', '-g', 'git.minimumAge'], ['config', 'list', '--json'],
+  ],
   'prune deleted skill': [gitAdd, gone, ['update', '-y', '-p', '--prune'], ['list', '--json']],
   'prune deleted skill json': [gitAdd, gone, ['update', '-y', '-p', '--prune', '--json']],
   'prune keeps an edited skill': [gitAdd, gone, project({ '.agents/skills/beta/SKILL.md': 'mine' }), ['update', '-y', '-p', '--prune']],
