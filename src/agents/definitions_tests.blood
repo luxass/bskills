@@ -9,6 +9,8 @@ priv fn spec_of(id: str) -> AgentSpec fails { std.NotFound } {
     }
 }
 
+priv fn is_valid_agent_id(id: str) -> bool { get_agent(id) is .Some(_) }
+
 /// Reads the table without `needs`, so the compiler proves that it touches no file or variable.
 priv fn openclaw_line() -> str {
     match get_agent("openclaw") {

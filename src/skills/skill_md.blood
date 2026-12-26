@@ -110,7 +110,7 @@ priv fn require_fields(problem: str, lacks_name: bool, lacks_description: bool) 
 }
 
 /// Whether JavaScript treats `value` as false.
-priv fn is_falsy(value: std.json.Value) -> bool {
+pub fn is_falsy(value: std.json.Value) -> bool {
     match value {
         .Null => true,
         .Bool(on) => !on,

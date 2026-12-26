@@ -68,17 +68,12 @@ pub fn Host.resolve(host: Host, path: str) -> str {
 
 /// Whether `path` leads to a file or folder. A broken symlink does not, as in Node's `existsSync`.
 pub fn path_exists(path: str) -> bool needs { std.sys.Fs } {
-    try {
-        let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).is_ok()
 }
 
 /// The trimmed value of `name`, or `None` when it is unset or blank.
 priv fn env_nonblank(name: str) -> Option<str> needs { std.sys.Env } {
-    let value = std.text.trim(std.sys.Env.var(name) ?? "")
+    let value = (std.sys.Env.var(name) ?? "").trim()
     if value == "" { .None } else { .Some(value) }
 }
 
@@ -91,10 +86,7 @@ pub fn Place.path(place: Place, host: Host) -> Option<str> needs { std.sys.Env, 
         .Absolute(path) => .Some(path.clone()),
         .EnvHome { variable, fallback, child } =>
             .Some(join_path(env_nonblank(variable) ?? join_path(host.home, fallback), child)),
-        .EnvDir { variable, child } => match env_nonblank(variable) {
-            .Some(dir) => .Some(join_path(dir, child)),
-            .None => .None,
-        },
+        .EnvDir { variable, child } => env_nonblank(variable).map { move dir => join_path(dir, child) },
         .OpenClaw(child) => .Some(join_path(openclaw_state_dir(host), child)),
         .Hermes(child) => .Some(join_path(hermes_home(host), child)),
         .Qwen(child) => .Some(join_path(qwen_home(host), child)),
@@ -104,26 +96,21 @@ pub fn Place.path(place: Place, host: Host) -> Option<str> needs { std.sys.Env, 
 
 /// Whether something stands at `place`.
 pub fn Place.exists(place: Place, host: Host) -> bool needs { std.sys.Env, std.sys.Fs } {
-    match place.path(host) {
-        .Some(path) => path_exists(path),
-        .None => false,
-    }
+    place.path(host) is .Some(path) && path_exists(path)
 }
 
 /// Expands a leading `~`. `~other-user` stays as it is.
 priv fn expand_home(value: str, home: str) -> str {
     if value == "~" { return home.clone() }
-    if std.text.starts_with(value, "~/") || std.text.starts_with(value, "~\\") {
-        return join_path(home, std.text.replace(value[2..value.len].clone(), "\\", "/"))
-    }
+    if value.starts_with("~/") || value.starts_with("~\\") { return join_path(home, value[2..].clone().replace("\\", "/")) }
     value.clone()
 }
 
 /// `OPENCLAW_STATE_DIR`, else the first of OpenClaw's current and former folders that exists.
 priv fn openclaw_state_dir(host: Host) -> str needs { std.sys.Env, std.sys.Fs } {
     let home = host.home.clone()
-    if env_nonblank("OPENCLAW_HOME") is .Some(value) {
-        if value != "undefined" && value != "null" { home = host.resolve(expand_home(value, host.home)) }
+    if env_nonblank("OPENCLAW_HOME") is .Some(value) && value != "undefined" && value != "null" {
+        home = host.resolve(expand_home(value, host.home))
     }
     if env_nonblank("OPENCLAW_STATE_DIR") is .Some(value) { return host.resolve(expand_home(value, home)) }
     for name in [".openclaw", ".clawdbot", ".moltbot"] {
@@ -166,11 +153,11 @@ priv fn expand_dollar_variables(text: str) -> str needs { std.sys.Env } {
         if at >= text.len { break }
         let end = dollar_variable_end(text, at)
         if end == at {
-            let next = std.bytes.find_byte(text, at + 1, text.len, 36u8)
+            let next = std.bytes.find_byte(text, at + 1, text.len, '$')
             out.push(text[at..next])
             continue(next)
         }
-        let braced = std.text.starts_with(text[at..end], "$${")
+        let braced = text.matches_at(at, "$${")
         let name = if braced { text[at + 2..end - 1].clone() } else { text[at + 1..end].clone() }
         out.push(std.sys.Env.var(name) ?? text[at..end].clone())
         continue(end)
@@ -181,30 +168,26 @@ priv fn expand_dollar_variables(text: str) -> str needs { std.sys.Env } {
 /// The end of the variable reference that starts at `at`, or `at` when there is none.
 priv fn dollar_variable_end(text: str, at: u64) -> u64 {
     let bytes: [u8] = text
-    if bytes[at] != 36u8 || at + 1 >= bytes.len { return at }
-    if bytes[at + 1] == 123u8 {
-        let close = std.bytes.find_byte(bytes, at + 2, bytes.len, 125u8)
+    if bytes[at] != '$' || at + 1 >= bytes.len { return at }
+    if bytes[at + 1] == '{' {
+        let close = std.bytes.find_byte(bytes, at + 2, bytes.len, '}')
         return if close < bytes.len && close > at + 2 { close + 1 } else { at }
     }
-    loop (end: u64 = at + 1) {
-        if end < bytes.len && is_word_byte(bytes[end]) { continue(end + 1) }
-        break if end == at + 1 { at } else { end }
-    }
+    let end = text.skip_bytes(at + 1, is_word_byte)
+    if end == at + 1 { at } else { end }
 }
 
-priv fn is_word_byte(b: u8) -> bool {
-    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
-}
+priv fn is_word_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }
 
 /// Expands `%NAME%`. Unset variables stay as written.
 priv fn expand_percent_variables(text: str) -> str needs { std.sys.Env } {
     let bytes: [u8] = text
     let out = ""
     loop (at: u64 = 0) {
-        let open = std.bytes.find_byte(bytes, at, bytes.len, 37u8)
+        let open = std.bytes.find_byte(bytes, at, bytes.len, '%')
         out.push(text[at..open])
         if open == bytes.len { break }
-        let close = if open + 1 < bytes.len { std.bytes.find_byte(bytes, open + 1, bytes.len, 37u8) } else { bytes.len }
+        let close = if open + 1 < bytes.len { std.bytes.find_byte(bytes, open + 1, bytes.len, '%') } else { bytes.len }
         if close == bytes.len {
             out.push(text[open..bytes.len])
             break

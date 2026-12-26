@@ -34,9 +34,9 @@ pub struct AgentSpec {
     pub id: str,
     pub display_name: str,
     /// The project skills folder, relative to the project.
-    pub skills_dir: str,
+    pub skills_dir: str = UNIVERSAL_SKILLS_DIR,
     /// The global skills folder, or `None` for project-only agents.
-    pub global_skills_dir: Option<Place> = .None,
+    pub global_skills_dir: Option<Place> = .Some(.Home(UNIVERSAL_SKILLS_DIR)),
     /// Former project folders. Discovery still reads them, and `migrate` moves them.
     pub legacy_skills_dirs: Vec<str> = [],
     /// Former global folders, for `migrate`.
@@ -71,8 +71,6 @@ pub struct AgentDir {
     pub dir: str,
 }
 
-priv fn is_valid_agent_id(id: str) -> bool { get_agent(id) is .Some(_) }
-
 /// The agent called `id`.
 pub fn get_agent(id: str) -> Option<AgentSpec> {
     for spec in AGENT_SPECS {
@@ -83,11 +81,7 @@ pub fn get_agent(id: str) -> Option<AgentSpec> {
 
 /// The ids of the agents that `keep` accepts, in table order.
 priv fn agent_ids_where(keep: AgentSpec -> bool) -> Vec<str> {
-    let ids: Vec<str> = []
-    for spec in AGENT_SPECS {
-        if keep(spec) { ids.push(spec.id.clone()) }
-    }
-    ids
+    [spec.id.clone() for spec in AGENT_SPECS if keep(spec)]
 }
 
 /// Every agent id, in table order.
@@ -110,22 +104,15 @@ pub fn AgentSpec.supports_global_install(spec: AgentSpec) -> bool { spec.global_
 
 /// The agent's own global skills folder on `host`, or `None` for project-only agents.
 pub fn AgentSpec.global_dir(spec: AgentSpec, host: Host) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    match spec.global_skills_dir {
-        .Some(place) => place.path(host),
-        .None => .None,
-    }
+    let .Some(place) = spec.global_skills_dir else { return .None }
+    place.path(host)
 }
 
 /// Whether the agent is installed on `host`.
 pub fn AgentSpec.is_installed(spec: AgentSpec, host: Host) -> bool needs { std.sys.Env, std.sys.Fs } {
     match spec.detect {
-        .AnyOf(places) => {
-            for place in places {
-                if place.exists(host) { return true }
-            }
-            false
-        },
-        .AstrBot => Place.EnvDir { variable: "ASTRBOT_ROOT", child: "" }.path(host) is .Some(_)
+        .AnyOf(places) => places.any({ place => place.exists(host) }),
+        .AstrBot => env_nonblank("ASTRBOT_ROOT") is .Some(_)
             || path_exists(join_path(host.home, ".astrbot"))
             || is_astrbot_project(host.cwd),
         .EveProject => is_eve_project(host.cwd),
@@ -138,7 +125,7 @@ pub fn AgentSpec.is_in_project(spec: AgentSpec, cwd: str) -> bool needs { std.sy
     match spec.detect {
         .AstrBot => is_astrbot_project(cwd),
         .EveProject => is_eve_project(cwd),
-        .AnyOf(_) | .Never => path_exists(join_path(cwd, std.text.split(spec.skills_dir, "/")[0])),
+        .AnyOf(_) | .Never => path_exists(join_path(cwd, spec.skills_dir.split("/")[0])),
     }
 }
 
@@ -153,37 +140,16 @@ priv fn is_eve_project(cwd: str) -> bool needs { std.sys.Fs } {
 
 /// Whether the manifest lists `name` with a truthy value. An unreadable manifest lists nothing.
 priv fn package_json_has_dependency(manifest: str, name: str) -> bool needs { std.sys.Fs } {
-    let parsed: std.json.Value = try {
-        std.json.Value.parse(std.sys.Fs.read_text(manifest)?)?
-    } catch {
-        std.sys.IoError { .. } => return false,
-        std.Malformed { .. } => return false,
-        std.json.Bad { .. } => return false,
-    }
+    let package = std.json.Value.parse(std.sys.Fs.read_text(manifest) ?? return false) ?? return false
     for field in ["dependencies", "devDependencies"] {
-        if parsed.get_view(field) is .Some(deps) {
-            if deps.get_view(name) is .Some(version) {
-                let falsy = match version {
-                    .Null => true,
-                    .Bool { value } => !value,
-                    .Str { value } => value == "",
-                    .Number { .. } => (version.as_f64() ?? 0.0) == 0.0,
-                    .List { .. } | .Object { .. } => false,
-                }
-                if !falsy { return true }
-            }
-        }
+        if package.get_view(field) is .Some(listed) && listed.get_view(name) is .Some(version) && !bskills.skills.is_falsy(version) { return true }
     }
     false
 }
 
 /// The ids of the agents installed on `host`, in table order.
 pub fn detect_installed_agents(host: Host) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
-    let ids: Vec<str> = []
-    for spec in AGENT_SPECS {
-        if spec.is_installed(host) { ids.push(spec.id.clone()) }
-    }
-    ids
+    [spec.id.clone() for spec in AGENT_SPECS if spec.is_installed(host)]
 }
 
 /// The universal agents that lists show.
@@ -212,7 +178,7 @@ pub fn agent_skills_dirs(global: bool, host: Host) -> Vec<AgentDir> needs { std.
         if !global {
             dirs.push(AgentDir { agent: spec.id.clone(), dir: join_path(host.cwd, spec.skills_dir) })
         } else if spec.global_dir(host) is .Some(dir) {
-            dirs.push(AgentDir { agent: spec.id.clone(), dir: dir.clone() })
+            dirs.push(AgentDir { agent: spec.id.clone(), dir })
         }
     }
     dirs
@@ -233,14 +199,11 @@ pub fn agent_project_skill_dirs() -> Vec<str> {
 /// The former skills folders that `migrate` may empty, sorted. A folder that some agent still
 /// uses is never among them.
 pub fn migratable_legacy_skills_dirs(global: bool, host: Host) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
-    let base = if global { host.home.clone() } else { host.cwd.clone() }
-    let active: Vec<str> = [host.resolve(join_path(base, UNIVERSAL_SKILLS_DIR))]
+    let active: Vec<str> = [host.resolve(get_canonical_skills_dir(global, host))]
     let legacy: Vec<str> = []
     for spec in AGENT_SPECS {
         if global {
-            if !spec.reads_canonical_globally() {
-                if spec.global_dir(host) is .Some(dir) { active.push(host.resolve(dir)) }
-            }
+            if !spec.reads_canonical_globally() && spec.global_dir(host) is .Some(dir) { active.push(host.resolve(dir)) }
             for place in spec.legacy_global_skills_dirs {
                 if place.path(host) is .Some(dir) { push_unique(mut legacy, host.resolve(dir)) }
             }
@@ -262,11 +225,8 @@ priv fn push_unique(mut items: Vec<str>, item: str) {
 
 /// The names of Eve's subagents in `cwd`, sorted. A project without them has none.
 pub fn get_eve_subagents(cwd: str) -> Vec<str> needs { std.sys.Fs } {
-    let entries = try { std.sys.Fs.list(join_path(cwd, EVE_SUBAGENTS_DIR))? } catch { std.sys.IoError { .. } => return [] }
-    let names: Vec<str> = []
-    for entry in entries {
-        if entry.kind == .Dir { names.push(entry.name.clone()) }
-    }
+    let entries = std.sys.Fs.list(join_path(cwd, EVE_SUBAGENTS_DIR)) ?? []
+    let names = [entry.name.clone() for entry in entries if entry.kind == .Dir]
     names.sort()
     names
 }
@@ -278,9 +238,10 @@ pub fn get_eve_subagent_skills_dir(subagent: str, cwd: str) -> str {
 
 /// Every existing subagent skills folder in `cwd`, with the agent it belongs to.
 pub fn get_all_subagent_skills_dirs(cwd: str) -> Vec<AgentDir> needs { std.sys.Fs } {
+    let subagents = get_eve_subagents(cwd)
     let dirs: Vec<AgentDir> = []
     for agent in get_subagent_agents() {
-        for subagent in get_eve_subagents(cwd) {
+        for subagent in subagents {
             dirs.push(AgentDir { agent: agent.clone(), dir: get_eve_subagent_skills_dir(subagent, cwd) })
         }
     }
