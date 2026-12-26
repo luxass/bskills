@@ -2,33 +2,6 @@
 /// upstream's `src/commands/config.ts`.
 namespace bskills.commands
 
-/// The config file that `--local` or `--global` names. Without either, writes go to the local file
-/// and reads use the merged settings.
-@derive(Eq, Show, Copy)
-pub struct ConfigTarget {
-    global: bool,
-    /// `--local` or `--global` was given.
-    is_explicit: bool,
-}
-
-/// `local` or `global`, as printed.
-pub fn ConfigTarget.id(target: ConfigTarget) -> str { if target.global { "global" } else { "local" } }
-
-pub fn ConfigTarget.layer(target: ConfigTarget) -> bskills.config.ConfigLayer { if target.global { .Global } else { .Local } }
-
-pub fn ConfigTarget.scope(target: ConfigTarget) -> bskills.config.Scope { if target.global { .Global } else { .Project } }
-
-/// The file's path when it does not exist yet.
-pub fn ConfigTarget.default_path(target: ConfigTarget, cwd: str) -> str needs { std.sys.Env } {
-    if target.global { bskills.config.global_config_path() } else { bskills.config.local_config_path(cwd) }
-}
-
-/// The path of the existing file, which may end in `.yml`, or else the default path.
-pub fn ConfigTarget.path(target: ConfigTarget, cwd: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
-    let path = target.default_path(cwd)
-    if bskills.config.discover_config_file(path)? is .Some(found) { found.path.clone() } else { path }
-}
-
 pub fn config_command() -> CommandSpec {
     CommandSpec {
         name: "config",
@@ -98,30 +71,59 @@ pub fn run_config(mut ctx: Context, args: Vec<str>) -> u8 needs { CommandService
     let words: Vec<str> = [parsed.positionals[i].clone() for i in 1..parsed.positionals.len()]
     let json = parsed.has(.Json)
     match command {
-        "list" | "ls" => ctx.config_list(config_target(parsed)?, json)?,
-        "get" => ctx.config_get(parsed, words, json)?,
-        "set" => ctx.config_set(parsed, words)?,
-        "unset" | "rm" | "delete" => ctx.config_unset(parsed, words)?,
-        "edit" => ctx.config_edit(config_target(parsed)?)?,
-        "path" => ctx.config_path(config_target(parsed)?, json)?,
-        "init" => {
-            let target = config_target(parsed)?
-            let path = target.path(ctx.host.cwd)?
-            bskills.config.init_config_file(path, target.scope(), parsed.has(.Force))?
-            let palette = ctx.console.palette
-            ctx.console.print_result("${palette.green("Created")} ${target.id()} config at ${palette.start_cyan()}${path}${palette.reset()}")?
-            0
-        },
-        "validate" | "check" => ctx.config_validate(config_target(parsed)?, json)?,
+        "list" | "ls" => config_list(ctx.console, ctx.host.cwd, named_config_file(parsed)?, json)?,
+        "get" => config_get(ctx.console, ctx.host.cwd, parsed, words, json)?,
+        "set" => config_set(ctx.console, ctx.host.cwd, parsed, words)?,
+        "unset" | "rm" | "delete" => config_unset(ctx.console, ctx.host.cwd, parsed, words)?,
+        "edit" => config_edit(ctx.console, ctx.host.cwd, named_config_file(parsed)? ?? .Local)?,
+        "path" => config_path(ctx.console, ctx.host.cwd, named_config_file(parsed)?, json)?,
+        "init" => config_init(ctx.console, ctx.host.cwd, named_config_file(parsed)? ?? .Local, parsed.has(.Force))?,
+        "validate" | "check" => config_validate(ctx.console, ctx.host.cwd, named_config_file(parsed)?, json)?,
         _ => fail bskills.config.invalid_option("config ${command}", "one of: list, get, set, unset, edit, path, init, validate (or a valid key with get/set: ${std.text.join([key.path() for key in bskills.config.ConfigKey.all()], ", ")})"),
     }
 }
 
-priv fn config_target(parsed: ParsedArgs) -> ConfigTarget fails { bskills.core.Diag } {
-    let local = parsed.has(.Local)
-    let global = parsed.has(.Global)
-    if local && global { fail bskills.config.invalid_option("--local / --global", "only one of --local or --global") }
-    ConfigTarget { global, is_explicit: local || global }
+/// One of the two config files.
+@derive(Eq, Show, Copy)
+pub enum ConfigFile {
+    /// `skills.config.yaml` of the project.
+    Local,
+    /// The user's file, `~/.config/skills/config.yaml`.
+    Global,
+}
+
+/// `local` or `global`, as printed.
+pub fn ConfigFile.id(file: ConfigFile) -> str { if file == .Global { "global" } else { "local" } }
+
+pub fn ConfigFile.layer(file: ConfigFile) -> bskills.config.ConfigLayer { if file == .Global { .Global } else { .Local } }
+
+pub fn ConfigFile.scope(file: ConfigFile) -> bskills.config.Scope { if file == .Global { .Global } else { .Project } }
+
+/// The file's path when it does not exist yet.
+pub fn ConfigFile.default_path(file: ConfigFile, cwd: str) -> str needs { std.sys.Env } {
+    if file == .Global { bskills.config.global_config_path() } else { bskills.config.local_config_path(cwd) }
+}
+
+/// The path of the existing file, which may end in `.yml`, or else the default path.
+pub fn ConfigFile.path(file: ConfigFile, cwd: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let path = file.default_path(cwd)
+    if bskills.config.discover_config_file(path)? is .Some(found) { found.path } else { path }
+}
+
+/// What the file holds. `path` is where it was found.
+pub fn ConfigFile.read_at(file: ConfigFile, path: str, cwd: str) -> bskills.config.ParsedConfig needs { std.sys.Fs } fails { bskills.core.Diag, std.sys.IoError } {
+    bskills.config.read_config_file(path, file.layer(), cwd, bskills.agents.get_agent_ids())?
+}
+
+/// The file that `--local` or `--global` names. Without either, a command that writes takes the
+/// local file, and one that reads takes the merged settings or both files.
+priv fn named_config_file(parsed: ParsedArgs) -> Option<ConfigFile> fails { bskills.core.Diag } {
+    match (parsed.has(.Local), parsed.has(.Global)) {
+        (true, true) => fail bskills.config.invalid_option("--local / --global", "only one of --local or --global"),
+        (true, false) => .Some(.Local),
+        (false, true) => .Some(.Global),
+        (false, false) => .None,
+    }
 }
 
 /// The first of `words`, which is the key that `command` needs.
@@ -130,35 +132,44 @@ priv fn config_key(words: Vec<str>, command: str, value: str) -> str fails { bsk
     words[0].clone()
 }
 
-priv fn Context.config_set(ctx: Context, parsed: ParsedArgs, words: Vec<str>) -> u8
+priv fn config_init(console: bskills.ui.Console, cwd: str, file: ConfigFile, force: bool) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bskills.core.Diag, std.sys.IoError } {
+    let path = file.path(cwd)?
+    bskills.config.init_config_file(path, file.scope(), force)?
+    let palette = console.palette
+    console.print_result("${palette.green("Created")} ${file.id()} config at ${palette.start_cyan()}${path}${palette.reset()}")?
+    0
+}
+
+priv fn config_set(console: bskills.ui.Console, cwd: str, parsed: ParsedArgs, words: Vec<str>) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bskills.core.Diag, std.sys.IoError } {
     let key = config_key(words, "config set", "<key> <value>")?
-    let target = config_target(parsed)?
-    let path = target.path(ctx.host.cwd)?
+    let file = named_config_file(parsed)? ?? .Local
+    let path = file.path(cwd)?
     let values: Vec<str> = [words[i].clone() for i in 1..words.len()]
-    let value = bskills.config.set_config_value(path, bskills.config.ConfigKey.parse(key)?, values, target.scope(), bskills.agents.get_agent_ids())?
-    let palette = ctx.console.palette
-    ctx.console.print_result("${palette.green("Set")} ${palette.start_bold()}${key}${palette.reset()} = ${config_value_line(value)} ${palette.start_dim()}(${path})${palette.reset()}")?
+    let value = bskills.config.set_config_value(path, bskills.config.ConfigKey.parse(key)?, values, file.scope(), bskills.agents.get_agent_ids())?
+    let palette = console.palette
+    console.print_result("${palette.green("Set")} ${palette.start_bold()}${key}${palette.reset()} = ${config_value_line(value)} ${palette.start_dim()}(${path})${palette.reset()}")?
     if key != "git.minimumAge" && key != "git.verifiedOnly" { return 0 }
-    let git = ctx.read_target(target, path)?.config.git ?? bskills.config.GitConfig { }
+    let git = file.read_at(path, cwd)?.config.git ?? bskills.config.GitConfig { }
     if (git.minimum_age ?? 0) == 0 { return 0 }
     if git.verified_only == .Some(false) {
-        ctx.console.warn(bskills.security.unverified_commit_age())
+        console.warn(bskills.security.unverified_commit_age())
     } else {
-        ctx.console.print_result("GitHub verification is required because commit dates can be backdated. Check with `bskills config get git.verifiedOnly`.")?
+        console.print_result("GitHub verification is required because commit dates can be backdated. Check with `bskills config get git.verifiedOnly`.")?
     }
     0
 }
 
-priv fn Context.config_unset(ctx: Context, parsed: ParsedArgs, words: Vec<str>) -> u8
+priv fn config_unset(console: bskills.ui.Console, cwd: str, parsed: ParsedArgs, words: Vec<str>) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bskills.core.Diag, std.sys.IoError } {
     let key = config_key(words, "config unset", "a key name")?
-    let target = config_target(parsed)?
-    let path = target.path(ctx.host.cwd)?
-    let palette = ctx.console.palette
+    let file = named_config_file(parsed)? ?? .Local
+    let path = file.path(cwd)?
+    let palette = console.palette
     let dim = palette.start_dim()
     let reset = palette.reset()
-    ctx.console.print_result(if bskills.config.unset_config_value(path, bskills.config.ConfigKey.parse(key)?, target.scope())? {
+    console.print_result(if bskills.config.unset_config_value(path, bskills.config.ConfigKey.parse(key)?, file.scope())? {
         "${palette.green("Unset")} ${palette.start_bold()}${key}${reset} ${dim}(${path})${reset}"
     } else {
         "${dim}${key} is not set in ${path}${reset}"

@@ -1,150 +1,126 @@
 /// Installs the skills that the project's npm packages ship or ask for, and removes those that no
 /// package provides any more: `bskills sync`. Mirrors upstream's `src/commands/sync.ts`.
+///
+/// `sync_plan.blood` finds out what to do and `stale.blood` what to remove; `install.blood` installs,
+/// and `gitignore.blood` keeps `.gitignore` in step. What sync may touch is in `ownership.blood`.
 namespace bskills.commands
 
 pub fn run_sync(mut ctx: Context, args: Vec<str>) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
     let options = parse_sync_options(args)?
     ctx.load_config(args)?
-    ctx.sync_skills(options)?
-}
-
-pub fn Context.warn_skipped_skill(ctx: Context, name: str, reason: str, package: str = "") needs { std.sys.Stdio } {
-    let palette = ctx.console.palette
-    let from = if package == "" { "" } else { " ${palette.dim("from ${bskills.skills.sanitize_metadata(package)}")}" }
-    ctx.console.log_warn("Skipped ${palette.cyan(bskills.skills.sanitize_metadata(name))}${from}: ${reason}")
-}
-
-/// Whether a frozen sync must stop because of `changes`, which it then prints.
-pub fn Context.refuses_changes(ctx: Context, changes: Vec<str>) -> bool needs { std.sys.Stdio } {
-    if changes.len() == 0 { return false }
-    ctx.console.log_error(bskills.skills.strip_terminal_escapes(bskills.lock.frozen_lockfile_error(changes)))
-    true
-}
-
-/// Syncs the project. The config must be loaded. Answers the exit status.
-pub fn Context.sync_skills(mut ctx: Context, asked: SyncOptions) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
-    let options = asked.clone()
-    let marked_warnings = ctx.console.marks_warnings
     ctx.console.marks_warnings = true
-    defer { ctx.console.marks_warnings = marked_warnings }
-    let console = ctx.console.clone()
-    if ctx.running_agent is .Some(_) { options.yes = true }
-    let plan = ctx.plan_sync(options) catch { SyncEnded { status } => return status, _ => ? }
+    sync_project(mut ctx.console, ctx.host, ctx.config, ctx.running_agent, mut ctx.github, ctx.policy, mut ctx.checkouts, mut ctx.telemetry, options)?
+}
 
+/// The old way to call [[sync_project]], which `install` still uses. It has set
+/// `console.marks_warnings` already.
+pub fn Context.sync_skills(mut ctx: Context, options: SyncOptions) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    sync_project(mut ctx.console, ctx.host, ctx.config, ctx.running_agent, mut ctx.github, ctx.policy, mut ctx.checkouts, mut ctx.telemetry, options)?
+}
+
+/// Syncs the project: plans, asks, and carries the plan out. Answers the exit status.
+pub fn sync_project(
+    mut console: bskills.ui.Console, host: bskills.agents.Host, config: bskills.config.SkillsConfig, running_agent: Option<str>,
+    mut github: bskills.sources.GitHubApi, policy: bskills.config.RuntimePolicy, mut checkouts: Checkouts, mut telemetry: bskills.utils.Telemetry, asked: SyncOptions,
+) -> u8 needs { FetchServices, std.sys.Tty } fails { bskills.core.Diag, std.sys.IoError } {
+    // An agent cannot answer a question.
+    let options = SyncOptions { yes: asked.yes || running_agent is .Some(_), ..asked.clone() }
+    let plan = plan_sync(mut console, host, config, running_agent, options) catch { SyncEnded { status } => return status, _ => ? }
     if options.dry_run {
-        ctx.sync_gitignore(plan.gitignore, plan.frozen, plan.lock, ctx.dry_run_gitignore(plan)?)
+        sync_gitignore(console, host, plan.gitignore, plan.frozen, plan.lock, GitignorePlan.for_dry_run(host, plan)?)
         console.outro(console.palette.dim("Dry run — nothing changed."))
         return 0
     }
-    if !options.yes && ctx.console.confirm("Proceed with sync?") != .Some(true) {
+    if !options.yes && console.confirm("Proceed with sync?") != .Some(true) {
         console.cancel("Sync cancelled")
         return 0
     }
-    ctx.apply_sync(plan, options)?
-}
-
-/// What a dry run would change in `.gitignore`.
-priv fn Context.dry_run_gitignore(ctx: Context, plan: SyncPlan) -> GitignorePlan needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
-    let cwd = ctx.host.cwd.clone()
-    let planned: Vec<bskills.utils.SyncedSkillPath> = []
-    let names: Vec<str> = []
-    for item in plan.skills {
-        names.push(item.skill.name.clone())
-        for id in plan.agents {
-            let .Some(spec) = bskills.agents.get_agent(id) else { continue }
-            let is_copy = plan.is_copy || spec.rewrites_skill_md
-            if !is_copy { plan_path(mut planned, cwd, bskills.agents.get_canonical_path(item.skill.name, false, ctx.host)?, false) }
-            if !bskills.agents.should_skip_project_agent_dir(spec, cwd, bskills.agents.InstallOptions { create_missing_agent_root: is_copy }) {
-                plan_path(mut planned, cwd, bskills.agents.get_install_path(item.skill.name, spec, false, ctx.host)?, is_copy)
-            }
-        }
-    }
-    for item in plan.cached {
-        names.push(item.skill.name.clone())
-        for id in item.agents {
-            let .Some(spec) = bskills.agents.get_agent(id) else { continue }
-            plan_path(mut planned, cwd, bskills.agents.get_install_path(item.skill.name, spec, false, ctx.host)?, plan.is_copy)
-        }
-    }
-    GitignorePlan {
-        dry_run: true, active: names, pruned: [item.name.clone() for item in plan.stale],
-        pruned_paths: ctx.stale_paths(plan.stale, plan.lock)?, planned_paths: planned,
-    }
-}
-
-priv fn plan_path(mut planned: Vec<bskills.utils.SyncedSkillPath>, cwd: str, path: str, is_dir: bool) needs { std.sys.Fs } {
-    if !bskills.utils.has_symlink_parent_dir(path, cwd) { record_skill_path(mut planned, std.path.relative(cwd, path), is_dir) }
+    apply_sync(console, host, mut github, policy, mut checkouts, mut telemetry, plan, options)?
 }
 
 /// Carries out the plan and reports it.
-pub fn Context.apply_sync(mut ctx: Context, plan: SyncPlan, options: SyncOptions) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
-    let console = ctx.console.clone()
-    let palette = console.palette
-    let changed_meanwhile = ctx.remove_stale_skills(plan.stale, plan.lock)?
+pub fn apply_sync(
+    console: bskills.ui.Console, host: bskills.agents.Host, mut github: bskills.sources.GitHubApi, policy: bskills.config.RuntimePolicy,
+    mut checkouts: Checkouts, mut telemetry: bskills.utils.Telemetry, plan: SyncPlan, options: SyncOptions,
+) -> u8 needs { FetchServices, std.sys.Tty } fails { bskills.core.Diag, std.sys.IoError } {
+    let changed_meanwhile = remove_stale_skills(console, host, plan.stale, plan.lock)?
     if !plan.has_installs() {
-        ctx.sync_gitignore(plan.gitignore, plan.frozen, plan.lock, GitignorePlan { })
-        console.outro(palette.green("Done!"))
+        sync_gitignore(console, host, plan.gitignore, plan.frozen, plan.lock, GitignorePlan { })
+        console.outro(console.palette.green("Done!"))
         return 0
     }
 
     // Another process may have installed one of the skills while the user was asked.
-    let lock = bskills.lock.read_local_lock(ctx.host.cwd)?
-    let cached: Vec<CachedSkill> = []
-    for item in plan.cached {
-        let folder = bskills.skills.sanitize_name(item.skill.name)
-        if ctx.blocked_reason(folder, item.agents, locked_entry_of_folder(lock, folder))? is .Some(reason) { ctx.warn_skipped_skill(item.skill.name, reason) } else { cached.push(item.clone()) }
-    }
-    let skills: Vec<PackageSkill> = []
-    for item in plan.skills {
-        let folder = bskills.skills.sanitize_name(item.skill.name)
-        if ctx.blocked_reason(folder, plan.agents, locked_entry_of_folder(lock, folder))? is .Some(reason) { ctx.warn_skipped_skill(item.skill.name, reason, item.package) } else { skills.push(item.clone()) }
-    }
+    let lock = bskills.lock.read_local_lock(host.cwd)?
+    let skipped: Vec<SkippedSkill> = []
+    let cached = still_allowed_cached(host, plan, lock, mut skipped)?
+    let skills = still_allowed_packages(host, plan, lock, mut skipped)?
+    warn_skipped_skills(console, skipped)
 
     let spinner = console.spinner()
     spinner.start("Syncing skills…")
     let results: Vec<SyncResult> = []
-    for item in cached {
-        for id in item.agents {
-            let _ = ctx.sync_to_agent(mut results, item.skill, item.source, id, bskills.agents.InstallOptions {
-                mode: if plan.is_copy { .Copy } else { .Symlink }, create_missing_agent_root: true,
-            })
-        }
-    }
-    for item in skills { ctx.sync_package_skill(mut results, item, plan.agents, plan.is_copy) }
+    for item in cached { sync_cached_skill(console, host, mut results, item, plan.is_copy) }
+    for item in skills { sync_package_skill(console, host, mut results, item, plan.agents, plan.is_copy) }
     spinner.stop("Sync complete")
-    if !plan.frozen { ctx.lock_package_skills(skills, results) }
+    if !plan.frozen { lock_package_skills(console, host.cwd, package_lock_entries(skills, results)) }
 
-    let run = DeclaredInstall {
-        agents: plan.agents.clone(), is_copy: plan.is_copy, frozen: plan.frozen, lock: lock.clone(), options: options.clone(),
-        claimed: plan.provided.clone(), changed_meanwhile,
-    }
-    ctx.install_declared(mut run, plan.sources)
+    let setup = DeclaredSetup { agents: plan.agents.clone(), is_copy: plan.is_copy, frozen: plan.frozen, lock: lock.clone(), options: options.clone(), changed_meanwhile }
+    let declared = install_declared(console, host, mut github, policy, mut checkouts, setup, plan.sources, plan.provided.clone())
 
     let synced: Vec<str> = []
     for r in results { if r.result.succeeded() { add_name(mut synced, r.skill) } }
     let active = synced.clone()
-    for name in run.installed { active.push(name.clone()) }
-    ctx.sync_gitignore(plan.gitignore, plan.frozen, lock, GitignorePlan { active })
-    ctx.report_sync(results, synced)
-    ctx.telemetry.track(.ExperimentalSync { skill_count: skills.len() + cached.len(), success_count: synced.len(), agents: std.text.join(plan.agents, ",") })
-    print_done(ctx.console)
-    if run.has_errors || (results.any({ r => !r.result.succeeded() })) { 1 } else { 0 }
+    for name in declared.installed { active.push(name.clone()) }
+    sync_gitignore(console, host, plan.gitignore, plan.frozen, lock, GitignorePlan { active })
+    report_sync(console, host.cwd, results, synced)
+    telemetry.track(.ExperimentalSync { skill_count: skills.len() + cached.len(), success_count: synced.len(), agents: std.text.join(plan.agents, ",") })
+    print_done(console)
+    if declared.has_errors || results.any({ r => !r.result.succeeded() }) { 1 } else { 0 }
 }
 
-priv fn Context.report_sync(ctx: Context, results: Vec<SyncResult>, synced: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Tty } {
-    let console = ctx.console.clone()
+/// The cached skills of `plan` that the lock, as it is now, still lets sync install.
+priv fn still_allowed_cached(host: bskills.agents.Host, plan: SyncPlan, lock: bskills.lock.LockDocument, mut skipped: Vec<SkippedSkill>) -> Vec<CachedSkill>
+    needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
+    let allowed: Vec<CachedSkill> = []
+    for item in plan.cached {
+        let folder = bskills.skills.sanitize_name(item.skill.name)
+        if blocked_reason(host, folder, item.agents, locked_entry_of_folder(lock, folder))? is .Some(reason) {
+            skipped.push(SkippedSkill { name: item.skill.name.clone(), reason })
+        } else { allowed.push(item.clone()) }
+    }
+    allowed
+}
+
+/// The same for the package skills of `plan`.
+priv fn still_allowed_packages(host: bskills.agents.Host, plan: SyncPlan, lock: bskills.lock.LockDocument, mut skipped: Vec<SkippedSkill>) -> Vec<PackageSkill>
+    needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
+    let allowed: Vec<PackageSkill> = []
+    for item in plan.skills {
+        let folder = bskills.skills.sanitize_name(item.skill.name)
+        if blocked_reason(host, folder, plan.agents, locked_entry_of_folder(lock, folder))? is .Some(reason) {
+            skipped.push(skipped_package(item, reason))
+        } else { allowed.push(item.clone()) }
+    }
+    allowed
+}
+
+/// Prints the synced skills with where they are from, and the installs that failed.
+priv fn report_sync(console: bskills.ui.Console, cwd: str, results: Vec<SyncResult>, synced: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Tty } {
     let palette = console.palette
     console.print_line()
     let lines: Vec<str> = []
     for name in synced {
         let .Some(at) = results.find_index({ r => r.result.succeeded() && r.skill == name }) else { continue }
         lines.push("${palette.green("✓")} ${name} ${palette.dim("← ${bskills.skills.sanitize_metadata(results[at].origin)}")}")
-        if results[at].result.canonical_path is .Some(path) { lines.push("  ${palette.dim(bskills.ui.shorten_path(path, ctx.host.cwd))}") }
+        if results[at].result.canonical_path is .Some(path) { lines.push("  ${palette.dim(bskills.ui.shorten_path(path, cwd))}") }
     }
     if lines.len() > 0 { console.note(std.text.join(lines, "\n"), palette.green("Synced ${bskills.ui.pluralize(synced.len(), "skill")}")) }
-    let failed: Vec<SyncResult> = [r.clone() for r in results if !r.result.succeeded()]
-    if failed.len() == 0 { return }
+    let failed = results.count({ r => !r.result.succeeded() })
+    if failed == 0 { return }
     console.print_line()
-    console.log_error(palette.red("Failed to install ${failed.len()}"))
-    for r in failed { console.log_message("  ${palette.red("✗")} ${r.skill} → ${agent_display_name(r.agent)}: ${palette.dim(r.result.error() ?? "Unknown error")}") }
+    console.log_error(palette.red("Failed to install ${failed}"))
+    for r in results {
+        if !r.result.succeeded() { console.log_message("  ${palette.red("✗")} ${r.skill} → ${agent_display_name(r.agent)}: ${palette.dim(r.result.error() ?? "Unknown error")}") }
+    }
 }

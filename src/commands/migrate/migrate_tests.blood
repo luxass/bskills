@@ -6,7 +6,7 @@ priv fn migrate_host(cwd: str) -> bskills.agents.Host needs { CommandServices } 
 
 /// Plans the project in `cwd`.
 priv fn plan_project(cwd: str, all: bool = false) -> MigrationPlan needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
-    plan_legacy_migration(migrate_host(cwd)?, PlanMigrationOptions { global: false, all })?
+    plan_legacy_migration(migrate_host(cwd)?, false, if all { .AllSkills } else { .LockedSkills(locked_names(cwd)?) })
 }
 
 /// The kind, skill and paths of `actions`, without the identities.
@@ -174,7 +174,7 @@ test "unlinks redundant canonical symlinks during remove and update without dele
         assert is_gone("$windsurf/beta")
         assert std.sys.Fs.read_text("$beta_copy/SKILL.md")?.contains("v1")
 
-        assert cleanup_legacy_skill_dirs(migrate_host(project)?, [], false)?.applied.len() == 0
+        assert unlink_legacy_links(migrate_host(project)?, [], false).applied.len() == 0
     }
 }
 

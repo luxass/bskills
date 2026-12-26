@@ -28,51 +28,43 @@ pub fn migrate_command() -> CommandSpec {
 pub fn run_migrate(mut ctx: Context, args: Vec<str>) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
     ctx.load_config(args)?
     let options = migrate_command().verify(args)?
-    let json = options.has(.Json)
+    ctx.console.json = options.has(.Json)
     let dry_run = options.has(.DryRun)
     let global = options.has(.Global) || ctx.config.scope == .Some(.Global)
-    let palette = ctx.console.palette
 
-    let (locked_names, damage) = locked_skill_names(global, ctx.host.cwd)?
-    if damage is .Some(d) && !json {
-        std.sys.Stdio.eprintln("${palette.start_yellow()}Warning: ${palette.format_diag(d)}${palette.reset()}")
+    // A damaged lock names no skill, so only `--all` migrates anything then.
+    let locked_names = match read_scope_lock_unless_damaged(global, ctx.host.cwd)? {
+        .Ok(lock) => lock.skill_names(),
+        .Err(damaged) => {
+            if !ctx.console.json { warn_damaged_lock(ctx.console.palette, damaged) }
+            []
+        },
     }
-    let plan = plan_legacy_migration(ctx.host, PlanMigrationOptions { global, all: options.has(.All), locked_names: .Some(locked_names) })?
-    if json {
+    let plan = plan_legacy_migration(ctx.host, global, if options.has(.All) { .AllSkills } else { .LockedSkills(locked_names) })
+    if ctx.console.json {
         let result = if dry_run { MigrationResult { skipped: plan.skipped.clone() } } else { execute_migration_plan(ctx.host, plan) }
         ctx.console.print_result(migration_json(plan, result, dry_run))?
-        return if result.failed.len() > 0 { 1 } else { 0 }
+        return result.status()
     }
 
     let target = bskills.ui.shorten_path(plan.canonical_dir, ctx.host.cwd)
-    if plan.skipped_for(.UnsafeDestination).len() > 0 {
-        let scope = if global { "global" } else { "project" }
-        std.sys.Stdio.eprintln("${palette.start_yellow()}Skipped migration: ${bskills.skills.sanitize_metadata(target)} contains a symlink or resolves outside the ${scope} directory.${palette.reset()}")
+    if plan.has_skipped(.UnsafeDestination) {
+        print_unsafe_destination(ctx.console.palette, plan, target)
         return 1
     }
-    ctx.print_plan(plan, target)
+    print_migration_plan(ctx.console, ctx.host.cwd, plan, target)
     if plan.actions.len() == 0 { return 0 }
     if dry_run {
-        ctx.print_dim("Dry run complete. No files were changed.")
+        print_dim(ctx.console, "Dry run complete. No files were changed.")
         return 0
     }
     if !options.has(.Yes) && !bskills.utils.is_ci() {
-        let answer = ctx.console.confirm("Apply ${bskills.ui.pluralize(plan.actions.len(), "migration action")}?")
-        if answer != .Some(true) {
+        if ctx.console.confirm("Apply ${bskills.ui.pluralize(plan.actions.len(), "migration action")}?") != .Some(true) {
             ctx.console.cancel("Migration cancelled")
             return 0
         }
     }
-
     let result = execute_migration_plan(ctx.host, plan)
-    if result.applied.len() > 0 {
-        ctx.console.print_line("${palette.green("✓")} Migrated ${bskills.ui.pluralize(result.applied.len(), "legacy skill entry", "legacy skill entries")} into ${target}")
-        if result.applied.any({ action => action.kind == .Copy }) {
-            ctx.print_dim("Original legacy folders were kept in place and can be removed manually once verified.")
-        }
-    }
-    for failure in result.failed {
-        std.sys.Stdio.eprintln("  ${palette.start_yellow()}✗${palette.reset()} Failed ${ctx.shown_path(failure.action.from)}: ${bskills.skills.sanitize_metadata(failure.error)}")
-    }
-    if result.failed.len() > 0 { 1 } else { 0 }
+    print_migration_result(ctx.console, ctx.host.cwd, result, target)
+    result.status()
 }
