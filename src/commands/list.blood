@@ -4,19 +4,35 @@ namespace bskills.commands
 /// Longer lines about a skill's agents and source become two.
 priv const LIST_LINE_WIDTH: u64 = 88
 
+pub fn list_command() -> CommandSpec {
+    CommandSpec {
+        name: "list",
+        aliases: ["ls"],
+        group: .Manage,
+        summary: "List installed skills",
+        options: [
+            switch_option(.Global, "List global skills (default: project)"),
+            switch_option(.Project, "List project skills (overrides scope: global)"),
+            list_option(.Agent, "<agents>", "an agent name", "Filter by specific agents"),
+            switch_option(.Json, "Output as JSON (machine-readable, no ANSI codes)"),
+            no_config_option(),
+        ],
+        examples: [
+            example("list", "list project skills"),
+            example("ls -g", "list global skills"),
+            example("ls -a claude-code", "filter by agent"),
+            example("ls --json", "JSON output"),
+        ],
+    }
+}
+
 pub fn run_list(mut ctx: Context, args: Vec<str>) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
     ctx.load_config(args)?
-    let options = verify_args(args, [
-        switch_option("global", "g"),
-        switch_option("project", "p"),
-        switch_option("json"),
-        switch_option("no-config"),
-        list_option("agent", "a", "an agent name"),
-    ])?
-    let global = options.has("global") || (!options.has("project") && ctx.config.scope == .Some(.Global))
-    let filter: Option<Vec<str>> = if options.has("agent") { .Some(options.all("agent")) } else { .None }
+    let options = list_command().verify(args)?
+    let global = options.has(.Global) || (!options.has(.Project) && ctx.config.scope == .Some(.Global))
+    let filter: Option<Vec<str>> = if options.has(.Agent) { .Some(options.all(.Agent)) } else { .None }
     let known = bskills.agents.get_agent_ids()
-    let invalid: Vec<str> = [id.clone() for id in options.all("agent") if !known.contains(id)]
+    let invalid: Vec<str> = [id.clone() for id in options.all(.Agent) if !known.contains(id)]
     if invalid.len() > 0 {
         ctx.console.print_result(ctx.console.palette.format_diag(bskills.config.invalid_agents(invalid, known)))?
         return 1
@@ -33,7 +49,7 @@ pub fn run_list(mut ctx: Context, args: Vec<str>) -> u8 needs { CommandServices 
         state: bskills.skills.skill_list_state(found.skills, lock, filter is .Some(_)),
         global,
     }
-    ctx.console.print_result(if options.has("json") { listing.json() } else { ctx.listing_text(listing) })?
+    ctx.console.print_result(if options.has(.Json) { listing.json() } else { ctx.listing_text(listing) })?
     0
 }
 

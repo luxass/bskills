@@ -35,34 +35,56 @@ pub fn Context.remove_for_update(mut ctx: Context, name: str, global: bool, fail
     ctx.remove_requested(request, mut rows)?
 }
 
+pub fn remove_command() -> CommandSpec {
+    CommandSpec {
+        name: "remove",
+        aliases: ["rm", "r"],
+        operands: "[skills...]",
+        group: .Manage,
+        summary: "Remove installed skills",
+        details: ["Without skill names, a menu asks which skills to remove."],
+        sections: [HelpSection { title: "Arguments", rows: [("skills", "Optional skill names to remove (space-separated)")] }],
+        options: [
+            switch_option(.Global, "Remove from global scope (~/) instead of project scope"),
+            switch_option(.Project, "Remove from the current project (overrides scope: global)"),
+            list_option(.Agent, "<agents>", "an agent name", "Remove from specific agents (omit to clean all agent links)"),
+            list_option(.Skill, "<skills>", "a skill name", "Specify skills to remove (use '*' for all skills)"),
+            switch_option(.Yes, "Skip confirmation prompts"),
+            switch_option(.All, "Remove every installed skill (-y implied). Do not combine with named skills."),
+            switch_option(.Quiet, "Suppress informational output"),
+            switch_option(.Json, "Output results as JSON (requires skill names or --all, and -y)"),
+            switch_option(.NoLockfile, "Leave the lock file as it is"),
+            no_telemetry_option(),
+            no_config_option(),
+        ],
+        examples: [
+            example("remove", "interactive selection"),
+            example("remove web-design", "remove by name"),
+            example("remove skill1 skill2 -y", "remove multiple skills"),
+            example("rm --global frontend-design", "remove from global scope"),
+            example("rm my-skill --agent claude-code", "remove from specific agent"),
+            example("remove --all", "remove all skills"),
+            example("remove --skill '*' -a cursor", "remove all skills from cursor"),
+        ],
+    }
+}
+
 pub fn run_remove(mut ctx: Context, args: Vec<str>) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
-    let options = verify_args(args, [
-        switch_option("global", "g"),
-        switch_option("project", "p"),
-        switch_option("yes", "y"),
-        switch_option("all"),
-        switch_option("quiet", "q"),
-        switch_option("json"),
-        switch_option("no-lockfile"),
-        switch_option("no-telemetry"),
-        switch_option("no-config"),
-        list_option("skill", "s", "a skill name"),
-        list_option("agent", "a", "an agent name"),
-    ])?
+    let options = remove_command().verify(args)?
     ctx.load_config(args)?
-    let named = options.all("skill")
+    let named = options.all(.Skill)
     for name in options.positionals { named.push(name.clone()) }
     let request = RemoveRequest {
         skills: [name.clone() for name in named if name != "*"],
-        agents: options.all("agent"),
-        global: options.has("global") || (!options.has("project") && ctx.config.scope == .Some(.Global)),
-        all: options.has("all") || named.contains("*"),
-        yes: options.has("yes") || options.has("all"),
-        lockfile: !options.has("no-lockfile") && (ctx.config.lockfile ?? true),
+        agents: options.all(.Agent),
+        global: options.has(.Global) || (!options.has(.Project) && ctx.config.scope == .Some(.Global)),
+        all: options.has(.All) || named.contains("*"),
+        yes: options.has(.Yes) || options.has(.All),
+        lockfile: !options.has(.NoLockfile) && (ctx.config.lockfile ?? true),
     }
     ctx.console.rail_warnings = true
-    ctx.console.quiet = options.has("quiet")
-    ctx.console.json = options.has("json")
+    ctx.console.quiet = options.has(.Quiet)
+    ctx.console.json = options.has(.Json)
     let rows: Vec<std.json.Value> = []
     if !ctx.console.json { return ctx.remove_requested(request, mut rows)? }
 

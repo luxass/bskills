@@ -1,6 +1,27 @@
 /// Searches for skills: `bskills find`. Mirrors upstream's `src/commands/find.ts`.
 namespace bskills.commands
 
+pub fn find_command() -> CommandSpec {
+    CommandSpec {
+        name: "find",
+        aliases: ["search", "f", "s"],
+        operands: "[query]",
+        group: .Manage,
+        summary: "Search for skills",
+        details: ["Without a query, the search is interactive."],
+        options: [
+            value_option(.Owner, "<owner>", "a GitHub owner", "Search only repositories from a GitHub owner"),
+            no_config_option(),
+            no_telemetry_option(),
+        ],
+        examples: [
+            example("find", "interactive search"),
+            example("find typescript", "search by keyword"),
+            example("find react --owner vercel", "search within an owner"),
+        ],
+    }
+}
+
 @derive(Eq, Show)
 priv struct FindOptions {
     query: str,
@@ -9,15 +30,10 @@ priv struct FindOptions {
 }
 
 priv fn parse_find_options(args: Vec<str>) -> FindOptions {
-    let parsed = parse_args(args, [
-        value_option("owner", "", "a GitHub owner"),
-        switch_option("no-config"),
-        switch_option("no-telemetry"),
-    ])
+    let parsed = find_command().parse(args)
     let options = FindOptions { query: std.text.join(parsed.positionals, " "), errors: parsed.errors.clone() }
-    let owners = parsed.all("owner")
-    if owners.len() > 0 {
-        options.owner = bskills.sources.normalize_search_owner(owners[owners.len() - 1])
+    if parsed.last(.Owner) is .Some(owner) {
+        options.owner = bskills.sources.normalize_search_owner(owner)
         if options.owner is .None {
             options.errors.push(bskills.core.diag("SKILLS_INVALID_OPTION_VALUE", "--owner must be a valid GitHub owner"))
         }
@@ -49,7 +65,7 @@ priv fn find_skills(mut ctx: Context, args: Vec<str>) -> FindOutcome needs { Com
     let options = parse_find_options(args)
     if options.errors.len() > 0 {
         for error in options.errors { print_error(ctx.console.palette, error) }
-        std.sys.Stdio.eprintln("Usage: bskills find <query> [--owner <owner>]")
+        std.sys.Stdio.eprintln("Usage: ${find_command().usage()}")
         return .Done { status: 1 }
     }
     ctx.load_config(args)?
@@ -66,7 +82,7 @@ priv fn find_skills(mut ctx: Context, args: Vec<str>) -> FindOutcome needs { Com
             "${dim}  1) bskills find [query] [--owner <owner>]${reset}",
             "${dim}  2) bskills add <owner/repo@skill>${reset}",
             "",
-            "${dim}Usage: bskills find <query> [--owner <owner>]${reset}",
+            "${dim}Usage: ${find_command().usage()}${reset}",
         ], "\n"))?
         return .Done { status: 0 }
     }

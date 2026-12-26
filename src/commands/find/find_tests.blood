@@ -50,7 +50,7 @@ test "an unknown option shows the usage and sends no request" {
         let ran = find_here(["react", "--not-a-real-flag"], search_routes([]))?
         assert ran.status == 1
         assert ran.err.contains("Unknown option: --not-a-real-flag")
-        assert ran.err.contains("Usage: bskills find <query> [--owner <owner>]")
+        assert ran.err.contains("Usage: bskills find [query] [options]")
         assert ran.urls == []
     }
 }
@@ -171,11 +171,11 @@ test "shows install counts with one decimal" {
 
 test "a result cannot pass options to add" {
     let skill = bskills.sources.SearchSkill { name: "--yes", slug: "", source: "--all", installs: .None }
-    let parsed = parse_args(picked_add_args(skill, []), [list_option("skill"), switch_option("yes"), switch_option("all")])
+    let parsed = add_command().parse(picked_add_args(skill, []))
     assert parsed.errors == []
-    assert parsed.all("skill") == ["--yes"]
+    assert parsed.all(.Skill) == ["--yes"]
     assert parsed.positionals == ["--all"]
-    assert !parsed.has("yes") && !parsed.has("all")
+    assert !parsed.has(.Yes) && !parsed.has(.All)
 }
 
 test "links to the skill only when its repository is public" {

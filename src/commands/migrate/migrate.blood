@@ -6,25 +6,38 @@
 /// before it is used, because a folder may become a symlink after the plan was made.
 namespace bskills.commands
 
+pub fn migrate_command() -> CommandSpec {
+    CommandSpec {
+        name: "migrate",
+        group: .Updates,
+        summary: "Copy legacy agent skills into .agents/skills",
+        options: [
+            switch_option(.Global, "Migrate global skills into ~/.agents/skills"),
+            switch_option(.DryRun, "Show planned copies and symlink cleanups without changing files"),
+            switch_option(.Yes, "Skip confirmation prompts"),
+            switch_option(.All, "Include untracked legacy skills alongside locked skills"),
+            switch_option(.Json, "Output results as JSON (machine-readable, no ANSI codes)"),
+        ],
+        examples: [
+            example("migrate --dry-run", "preview legacy skill migration"),
+            example("migrate -g -y", "migrate global legacy skills"),
+        ],
+    }
+}
+
 pub fn run_migrate(mut ctx: Context, args: Vec<str>) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
     ctx.load_config(args)?
-    let options = verify_args(args, [
-        switch_option("global", "g"),
-        switch_option("dry-run"),
-        switch_option("yes", "y"),
-        switch_option("all"),
-        switch_option("json"),
-    ])?
-    let json = options.has("json")
-    let dry_run = options.has("dry-run")
-    let global = options.has("global") || ctx.config.scope == .Some(.Global)
+    let options = migrate_command().verify(args)?
+    let json = options.has(.Json)
+    let dry_run = options.has(.DryRun)
+    let global = options.has(.Global) || ctx.config.scope == .Some(.Global)
     let palette = ctx.console.palette
 
     let (locked_names, damage) = locked_skill_names(global, ctx.host.cwd)?
     if damage is .Some(d) && !json {
         std.sys.Stdio.eprintln("${palette.start_yellow()}Warning: ${palette.format_diag(d)}${palette.reset()}")
     }
-    let plan = plan_legacy_migration(ctx.host, PlanMigrationOptions { global, all: options.has("all"), locked_names: .Some(locked_names) })?
+    let plan = plan_legacy_migration(ctx.host, PlanMigrationOptions { global, all: options.has(.All), locked_names: .Some(locked_names) })?
     if json {
         let result = if dry_run { MigrationResult { skipped: plan.skipped.clone() } } else { execute_migration_plan(ctx.host, plan) }
         ctx.console.print_result(migration_json(plan, result, dry_run))?
@@ -43,7 +56,7 @@ pub fn run_migrate(mut ctx: Context, args: Vec<str>) -> u8 needs { CommandServic
         ctx.print_dim("Dry run complete. No files were changed.")
         return 0
     }
-    if !options.has("yes") && !bskills.utils.is_ci() {
+    if !options.has(.Yes) && !bskills.utils.is_ci() {
         let answer = ctx.console.confirm("Apply ${bskills.ui.pluralize(plan.actions.len(), "migration action")}?")
         if answer != .Some(true) {
             ctx.console.cancel("Migration cancelled")

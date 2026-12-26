@@ -1,0 +1,200 @@
+/// Reads the options of a command, as Node's `util.parseArgs` does when it is not strict: a wrong
+/// option is collected and the rest is still read.
+///
+/// ```
+/// let options = list_command().verify(args)?
+/// if options.has(.Global) { .. }
+/// for id in options.all(.Agent) { .. }
+/// ```
+namespace bskills.commands
+
+/// The arguments of a command.
+@derive(Eq, Show)
+pub struct ParsedArgs {
+    pub positionals: Vec<str> = [],
+    /// Every wrong option, in the order given.
+    pub errors: Vec<bskills.core.Diag> = [],
+    priv given: Vec<GivenOption> = [],
+}
+
+@derive(Eq, Show)
+priv struct GivenOption {
+    id: OptionId,
+    /// Empty for a switch.
+    values: Vec<str>,
+}
+
+/// Reads `args` with the options of the command, and collects every wrong option in `errors`.
+pub fn CommandSpec.parse(spec: CommandSpec, args: [str]) -> ParsedArgs { parse_args(args, spec.options) }
+
+/// Like `parse`, but fails with the first wrong option.
+pub fn CommandSpec.verify(spec: CommandSpec, args: [str]) -> ParsedArgs fails { bskills.core.Diag } {
+    let parsed = spec.parse(args)
+    for error in parsed.errors { fail error.clone() }
+    parsed
+}
+
+/// Whether the option was given.
+pub fn ParsedArgs.has(parsed: ParsedArgs, id: OptionId) -> bool { parsed.given.any({ option => option.id == id }) }
+
+/// All values of the option; empty when it was not given.
+pub fn ParsedArgs.all(parsed: ParsedArgs, id: OptionId) -> Vec<str> {
+    for option in parsed.given {
+        if option.id == id { return option.values.clone() }
+    }
+    []
+}
+
+pub fn ParsedArgs.first(parsed: ParsedArgs, id: OptionId) -> Option<str> { parsed.all(id).get_cloned(0) }
+
+pub fn ParsedArgs.last(parsed: ParsedArgs, id: OptionId) -> Option<str> {
+    let values = parsed.all(id)
+    if values.is_empty() { .None } else { values.get_cloned(values.len() - 1) }
+}
+
+/// What two opposite switches ask for: `.Some(true)` for `on`, `.Some(false)` for `off`. `on` wins.
+pub fn ParsedArgs.choice(parsed: ParsedArgs, on: OptionId, off: OptionId) -> Option<bool> {
+    if parsed.has(on) { .Some(true) } else if parsed.has(off) { .Some(false) } else { .None }
+}
+
+/// Reads `args` with `options` and the global options.
+pub fn parse_args(args: [str], options: Vec<OptionSpec>) -> ParsedArgs {
+    let known = global_options()
+    known.append_cloned(options)
+    let reader = ArgReader { waiting: [args[args.len() - 1 - i].clone() for i in 0..args.len()], known }
+    while reader.next() is .Some(arg) {
+        if arg == "--" {
+            reader.read_words()
+        } else if arg.starts_with("--") {
+            reader.read_long(arg)
+        } else if is_word(arg) {
+            reader.parsed.add_word(arg)
+        } else {
+            reader.read_letters(arg)
+        }
+    }
+    reader.parsed
+}
+
+/// `-` alone is a word, as in `cat -`.
+priv fn is_word(arg: str) -> bool { !arg.starts_with("-") || arg.len() == 1 }
+
+priv struct ArgReader {
+    /// The arguments still to read, the next one last.
+    waiting: Vec<str>,
+    known: Vec<OptionSpec>,
+    parsed: ParsedArgs = ParsedArgs { },
+    /// The single-value options whose second use is already an error.
+    repeated: Vec<OptionId> = [],
+}
+
+/// One use of an option. `typed` is the option without its value, as in `--agent` or `-a`.
+priv struct OptionUse {
+    typed: str,
+    value: Option<str> = .None,
+    /// The value was part of the same argument, as in `--agent=codex` or `-acodex`.
+    inline: bool = false,
+}
+
+priv fn ArgReader.next(mut reader: ArgReader) -> Option<str> {
+    try { .Some(reader.waiting.pop()?) } catch { std.NotFound { .. } => .None }
+}
+
+priv fn ArgReader.next_is_word(reader: ArgReader) -> bool {
+    reader.waiting.len() > 0 && is_word(reader.waiting[reader.waiting.len() - 1])
+}
+
+/// `--name` or `--name=value`. A name has at least one character, so `--=x` has no value.
+priv fn ArgReader.read_long(mut reader: ArgReader, arg: str) {
+    let equals = std.bytes.find_byte(arg, 3, arg.len(), '=')
+    let option = reader.known.find({ option => option.id.name() == arg[2..equals] })
+    let used = OptionUse { typed: arg[0..equals].clone() }
+    if equals < arg.len() {
+        used.value = .Some(arg[equals + 1..arg.len()].clone())
+        used.inline = true
+    } else if takes_value(option) {
+        used.value = reader.next()
+    }
+    reader.apply(option, used)
+}
+
+/// After `--` only words follow.
+priv fn ArgReader.read_words(mut reader: ArgReader) {
+    while reader.next() is .Some(word) { reader.parsed.add_word(word) }
+}
+
+/// `-gya` is `-g`, `-y` and `-a`. The first letter that takes a value keeps the rest as its value.
+priv fn ArgReader.read_letters(mut reader: ArgReader, arg: str) {
+    let at: u64 = 1
+    for c in arg[1..arg.len()].chars() {
+        let letter = std.text.from_scalar(c)
+        at += letter.len()
+        if letter == "-" {
+            // As in Node, `-g-xy` is `-g`, `--`, `-x` and `-y`, so the letters after it are words.
+            for word in arg[at..arg.len()].chars() { reader.parsed.add_word("-${std.text.from_scalar(word)}") }
+            reader.read_words()
+            return
+        }
+        let option = reader.known.find({ option => option.id.short() == letter })
+        let used = OptionUse { typed: "-${letter}" }
+        if !takes_value(option) {
+            reader.apply(option, used)
+            continue
+        }
+        if at < arg.len() {
+            used.value = .Some(arg[at..arg.len()].clone())
+            used.inline = true
+        } else {
+            used.value = reader.next()
+        }
+        reader.apply(option, used)
+        return
+    }
+}
+
+priv fn takes_value(option: Option<OptionSpec>) -> bool {
+    if option is .Some(spec) { spec.takes is .Value { .. } } else { false }
+}
+
+/// Records the use of `option`, or why it is wrong.
+priv fn ArgReader.apply(mut reader: ArgReader, option: Option<OptionSpec>, used: OptionUse) {
+    let .Some(spec) = option else {
+        reader.parsed.errors.push(unknown_option(used.typed))
+        return
+    }
+    let .Value { repeat, wants, .. } = spec.takes else {
+        if used.value is .Some(_) { reader.parsed.errors.push(option_takes_no_value(used.typed)) } else { reader.parsed.add(spec.id, .None) }
+        return
+    }
+    let value = used.value.clone() ?? ""
+    // `-s=x` means the same as `-s x`.
+    if used.inline && !used.typed.starts_with("--") && value.starts_with("=") { value = value[1..value.len()].clone() }
+    // In `--agent -y` the next option is not the value.
+    if value == "" || (!used.inline && value.starts_with("-")) {
+        reader.parsed.errors.push(option_requires_value(used.typed, wants))
+        return
+    }
+    if repeat == .Once && reader.parsed.has(spec.id) {
+        if !reader.repeated.contains(spec.id) {
+            reader.repeated.push(spec.id)
+            reader.parsed.errors.push(duplicate_option("--${spec.id.name()}"))
+        }
+        return
+    }
+    reader.parsed.add(spec.id, .Some(value))
+    if repeat != .List || used.inline { return }
+    while reader.next_is_word() {
+        if reader.next() is .Some(word) && word != "" { reader.parsed.add(spec.id, .Some(word)) }
+    }
+}
+
+priv fn ParsedArgs.add_word(mut parsed: ParsedArgs, word: str) {
+    if word != "" { parsed.positionals.push(word.clone()) }
+}
+
+/// Marks the option as given, with one more value if it takes values.
+priv fn ParsedArgs.add(mut parsed: ParsedArgs, id: OptionId, value: Option<str>) {
+    let at = parsed.given.find_index({ option => option.id == id }) ?? parsed.given.len()
+    if at == parsed.given.len() { parsed.given.push(GivenOption { id, values: [] }) }
+    if value is .Some(text) { parsed.given[at].values.push(text.clone()) }
+}

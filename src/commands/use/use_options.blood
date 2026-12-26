@@ -1,27 +1,32 @@
-/// The options and the help text of `use`. Mirrors `parseUseOptions` of upstream's
+/// The declaration and the options of `use`. Mirrors `parseUseOptions` of upstream's
 /// `src/commands/use.ts`.
 namespace bskills.commands
 
-/// The usage text, shown when the source is missing.
-priv fn use_help() -> str {
+pub fn use_command() -> CommandSpec {
     let agents = std.text.join(bskills.agents.get_use_supported_agents(), ", ")
-    std.text.join([
-        "Usage: bskills use <source>[@<skill>] [options]",
-        "",
-        "Generate a prompt for using one skill without installing it.",
-        "",
-        "Options:",
-        "  -s, --skill <skill>   Select the skill to use",
-        "  -a, --agent <agent>   Start one supported agent interactively (${agents})",
-        "  --full-depth          Search nested directories like bskills add --full-depth",
-        "  --bypass-audit        Skip skills.sh security audit checks",
-        "  -h, --help            Show this help message",
-        "",
-        "Examples:",
-        "  bskills use vercel-labs/agent-skills@web-design-guidelines | claude",
-        "  bskills use vercel-labs/agent-skills --skill web-design-guidelines --agent claude-code",
-        "  bskills use vercel-labs/agent-skills@web-design-guidelines --agent codex",
-    ], "\n")
+    CommandSpec {
+        name: "use",
+        operands: "<package>@<skill>",
+        group: .Manage,
+        summary: "Use one skill without installing it",
+        details: ["Prints a prompt for the skill, or starts an agent with it."],
+        options: [
+            single_value_option(.Skill, "<skill>", "a skill name", "Select the skill to use"),
+            list_option(.Agent, "<agent>", "an agent name", "Start one supported agent interactively (${agents})"),
+            switch_option(.FullDepth, "Search all subdirectories even when a root SKILL.md exists"),
+            switch_option(.NoFullDepth, "Disable full-depth discovery (overrides fullDepth: true)"),
+            switch_option(.Audit, "Run skills.sh security audit checks (overrides audit: false)"),
+            switch_option(.BypassAudit, "Skip skills.sh security audit checks"),
+            no_config_option(),
+            // Declared here, so that the letter is also known among others, as in `-ah`.
+            switch_option(.Help, "Show this help message"),
+        ],
+        examples: [
+            example("use vercel-labs/agent-skills@vercel-optimize | claude"),
+            example("use vercel-labs/agent-skills --skill vercel-optimize --agent claude-code"),
+            example("use vercel-labs/agent-skills@web-design-guidelines --agent codex"),
+        ],
+    }
 }
 
 /// The command line of `bskills use`.
@@ -39,18 +44,9 @@ priv struct UseOptions {
 }
 
 priv fn parse_use_options(args: Vec<str>) -> UseOptions {
-    let parsed = parse_args(args, [
-        switch_option("help", "h"),
-        switch_option("full-depth"),
-        switch_option("no-full-depth"),
-        switch_option("bypass-audit"),
-        switch_option("audit"),
-        switch_option("no-config"),
-        single_value_option("skill", "s", "a skill name"),
-        list_option("agent", "a", "an agent name"),
-    ])
+    let parsed = use_command().parse(args)
     let errors = parsed.errors.clone()
-    let agents = parsed.all("agent")
+    let agents = parsed.all(.Agent)
     let known = bskills.agents.get_agent_ids()
     let invalid: Vec<str> = [id.clone() for id in agents if id != "*" && !known.contains(id)]
     if agents.contains("*") {
@@ -60,11 +56,11 @@ priv fn parse_use_options(args: Vec<str>) -> UseOptions {
     if invalid.len() > 0 { errors.push(bskills.config.invalid_agents(invalid, known)) }
     UseOptions {
         sources: parsed.positionals.clone(),
-        skill: parsed.first("skill"),
-        agent: parsed.first("agent"),
-        full_depth: if parsed.has("full-depth") { .Some(true) } else if parsed.has("no-full-depth") { .Some(false) } else { .None },
-        bypass_audit: parsed.has("bypass-audit"),
-        audit: if parsed.has("audit") { .Some(true) } else if parsed.has("bypass-audit") { .Some(false) } else { .None },
+        skill: parsed.first(.Skill),
+        agent: parsed.first(.Agent),
+        full_depth: parsed.choice(.FullDepth, .NoFullDepth),
+        bypass_audit: parsed.has(.BypassAudit),
+        audit: parsed.choice(.Audit, .BypassAudit),
         errors,
     }
 }

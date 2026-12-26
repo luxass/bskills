@@ -1,0 +1,94 @@
+/// Every command of `bskills`: what it declares, and the function that runs it.
+///
+/// To add a command, write its `CommandSpec` and its `run_<name>` in a file of its own, then add a
+/// variant here. The compiler asks for its lines in `spec` and `run`.
+namespace bskills.commands
+
+@derive(Eq, Show, Copy)
+pub enum Command { Add, Use, Remove, List, Find, Check, Update, Migrate, Install, ExperimentalInstall, Init, Sync, Config }
+
+/// In the order of the help.
+pub const ALL_COMMANDS: [Command; 13] = [.Add, .Use, .Remove, .List, .Find, .Check, .Update, .Migrate, .Install, .ExperimentalInstall, .Init, .Sync, .Config]
+
+pub fn Command.spec(command: Command) -> CommandSpec {
+    match command {
+        .Add => add_command(),
+        .Use => use_command(),
+        .Remove => remove_command(),
+        .List => list_command(),
+        .Find => find_command(),
+        .Check => check_command(),
+        .Update => update_command(),
+        .Migrate => migrate_command(),
+        .Install => install_command(),
+        .ExperimentalInstall => experimental_install_command(),
+        .Init => init_command(),
+        .Sync => sync_command(),
+        .Config => config_command(),
+    }
+}
+
+/// Runs the command with the arguments after its name, and answers the exit status.
+pub fn Command.run(command: Command, mut ctx: Context, args: Vec<str>) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    match command {
+        .Add => run_add(mut ctx, args)?,
+        .Use => run_use(mut ctx, args)?,
+        .Remove => run_remove(mut ctx, args)?,
+        .List => run_list(mut ctx, args)?,
+        .Find => run_find(mut ctx, args)?,
+        .Check => run_update(mut ctx, args, true)?,
+        .Update => run_update(mut ctx, args, false)?,
+        .Migrate => run_migrate(mut ctx, args)?,
+        .Install => run_install(mut ctx, args, false)?,
+        .ExperimentalInstall => run_install(mut ctx, args, true)?,
+        .Init => run_init(mut ctx, args)?,
+        .Sync => run_sync(mut ctx, args)?,
+        .Config => run_config(mut ctx, args)?,
+    }
+}
+
+/// The command that `name` stands for: its name, an alias or an old name.
+pub fn Command.named(name: str) -> Option<Command> {
+    for command in ALL_COMMANDS {
+        let spec = command.spec()
+        if spec.name == name || spec.aliases.contains(name) || spec.old_names.contains(name) { return .Some(command) }
+    }
+    .None
+}
+
+/// What a command line asks for.
+@derive(Eq, Show)
+pub enum Request {
+    /// No argument at all.
+    Banner,
+    Version,
+    /// The help of the command, or the main help.
+    Help(Option<Command>),
+    /// `args` are the arguments after the command's name.
+    Run { command: Command, args: Vec<str> },
+    Unknown { name: str },
+}
+
+pub fn help_flags() -> Vec<str> { ["-h", "--help"] }
+
+pub fn version_flags() -> Vec<str> { ["-v", "--version"] }
+
+/// Reads the arguments after the program's name. A help flag anywhere after the command wins, so
+/// that asking for help never runs anything.
+pub fn Request.from_args(args: [str]) -> Request {
+    if args.len() == 0 { return .Banner }
+    let first = args[0].clone()
+    if version_flags().contains(first) { return .Version }
+    if help_flags().contains(first) { return .Help(.None) }
+    let command = Command.named(first)
+    let rest: Vec<str> = [args[i].clone() for i in 1..args.len()]
+    if rest.any({ arg => help_flags().contains(arg) }) { return .Help(command) }
+    match command {
+        .Some(known) => .Run { command: known, args: rest },
+        .None => .Unknown { name: first },
+    }
+}
+
+pub fn unknown_command(name: str) -> bskills.core.Diag {
+    bskills.core.Diag { code: "SKILLS_UNKNOWN_COMMAND", why: "Unknown command: ${name}", fix: "Run bskills --help for the list of commands." }
+}

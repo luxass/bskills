@@ -1,0 +1,90 @@
+namespace bskills.commands
+
+priv const PLAIN: bskills.ui.Palette = bskills.ui.Palette { enabled: false }
+
+/// The lines of `text` that show the option `id`.
+priv fn option_lines(text: str, id: OptionId) -> Vec<str> {
+    let short = id.short()
+    let flags = if short == "" { "    --${id.name()}" } else { "-${short}, --${id.name()}" }
+    [line.clone() for line in text.lines() if line.starts_with("  ${flags} ") ]
+}
+
+test "the main help shows every command, alias, option and example" {
+    let help = help_text(PLAIN)
+    assert help.starts_with("\nUsage: bskills <command> [options]\n")
+    assert help.ends_with("Discover more skills at https://skills.sh/\n")
+    for command in ALL_COMMANDS {
+        let spec = command.spec()
+        if spec.group == .Hidden { continue }
+        assert help.contains("\n  ${spec.name} ")
+        assert help.contains(spec.summary)
+        for alias in spec.aliases { assert help.contains(alias) }
+        for option in spec.options {
+            let shown = option_lines(help, option.id)
+            assert shown.any({ line => line.ends_with("  ${option.help}") })
+        }
+        for shown in spec.examples { assert help.contains("$$ bskills ${shown.line}") }
+    }
+    for flag in ["    --color ", "    --no-color ", "-h, --help ", "-v, --version "] { assert help.contains("\n  ${flag}") }
+    for title in ["Manage Skills:", "Updates:", "Project:", "Add Options:", "Check and Update Options:", "Global Options:", "Examples:"] {
+        assert help.contains("\n${title}\n")
+    }
+    assert !help.contains("experimental_") && !help.contains("Experimental")
+}
+
+test "every command has its own help" {
+    for command in ALL_COMMANDS {
+        let spec = command.spec()
+        let help = help_text(PLAIN, .Some(command))
+        if spec.group == .Hidden {
+            assert help == help_text(PLAIN)
+            continue
+        }
+        assert help.starts_with("\nUsage: bskills ${spec.name}")
+        assert help.contains("\n${spec.summary}\n")
+        for line in spec.details { assert help.contains("\n${line}\n") }
+        for section in spec.sections {
+            assert help.contains("\n${section.title}:\n")
+            for (term, meaning) in section.rows { assert help.lines().any({ line => line.starts_with("  ${term} ") && line.ends_with("  ${meaning}") }) }
+        }
+        for option in spec.options { assert option_lines(help, option.id).len() == 1 }
+        for id in [OptionId.Color, .NoColor, .Help] { assert option_lines(help, id).len() == 1 }
+        for shown in spec.examples { assert help.contains("$$ bskills ${shown.line}") }
+    }
+}
+
+test "a value shows after its option, and the right column starts at one place" {
+    let help = help_text(PLAIN, .Some(.Sync))
+    for shown in ["  -a, --agent <agents>  ", "      --gitignore [mode]  ", "  -y, --yes  ", "      --include <patterns>  Only sync"] { assert help.contains(shown) }
+    let options = sync_command().options
+    options.append_move(global_options())
+    let columns: Vec<u64> = [option_lines(help, option.id)[0].find(option.help) ?? 0 for option in options]
+    assert columns.len() == sync_command().options.len() + 2
+    assert columns.all({ column => column == columns[0] && column > 0 })
+}
+
+test "the aliases of a command are in its help" {
+    assert help_text(PLAIN, .Some(.Remove)).contains("\nUsage: bskills remove [skills...] [options]\nAliases: rm, r\n")
+    assert help_text(PLAIN, .Some(.List)).contains("\nUsage: bskills list [options]\nAlias: ls\n")
+    assert !help_text(PLAIN, .Some(.Sync)).contains("experimental_sync")
+}
+
+test "colours are only in a help text that asks for them" {
+    assert !help_text(PLAIN).contains("\x1b[")
+    assert !help_text(PLAIN, .Some(.Config)).contains("\x1b[")
+    let colored = help_text(bskills.ui.Palette { enabled: true }, .Some(.Add))
+    assert colored.contains("\x1b[1mUsage:\x1b[0m bskills add <package> [options]")
+}
+
+test "the banner lists the commands of the main help" {
+    provide { std.sys.Env.Fixed(list_env()?), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24) } {
+        print_banner(bskills.ui.new_console([]))
+        let banner = std.sys.Stdio.Capture.stdout_text()?
+        for command in ALL_COMMANDS {
+            let spec = command.spec()
+            assert banner.contains("  bskills ${spec.name} ") == (spec.group != .Hidden)
+        }
+        assert banner.contains("try: bskills add vercel-labs/agent-skills\n")
+        for line in banner.lines() { assert std.text.str_width(line) <= 80 }
+    }
+}
