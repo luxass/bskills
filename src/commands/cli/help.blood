@@ -10,6 +10,12 @@ pub fn help_text(palette: bskills.ui.Palette, command: Option<Command> = .None) 
     render_help(palette, main_help_blocks(palette))
 }
 
+/// Prints the same help for a standalone flag and for a command that found it among other options.
+pub fn print_help(console: bskills.ui.Console, command: Option<Command>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    console.print_result(help_text(console.palette, command))?
+    0
+}
+
 /// The usage line of the command, without `Usage:`.
 pub fn CommandSpec.usage(spec: CommandSpec) -> str { "bskills ${spec.synopsis()} [options]" }
 
@@ -73,7 +79,7 @@ priv fn main_help_blocks(palette: bskills.ui.Palette) -> Vec<HelpBlock> {
     }
     blocks.append_move(option_tables(specs))
     let global = [option.help_row() for option in global_options()]
-    global.push((std.text.join(help_flags(), ", "), "Show this help, or the help of the command before it"))
+    global.push(help_option().help_row())
     global.push((std.text.join(version_flags(), ", "), "Show version number"))
     blocks.push(.Table(HelpSection { title: "Global Options", rows: global }))
     let examples: Vec<Example> = []
@@ -94,7 +100,12 @@ priv fn option_tables(specs: Vec<CommandSpec>) -> Vec<HelpBlock> {
             shared.push(([capitalized(spec.name)], spec.options.clone()))
         }
     }
-    [.Table(HelpSection { title: "${std.text.join(names, " and ")} Options", rows: [option.help_row() for option in options] }) for (names, options) in shared]
+    [.Table(HelpSection { title: "${std.text.join(names, " and ")} Options", rows: command_option_rows(options) }) for (names, options) in shared]
+}
+
+/// The global list already shows help, even when a command declares it for grouped flags.
+priv fn command_option_rows(options: Vec<OptionSpec>) -> Vec<(str, str)> {
+    [option.help_row() for option in options if option.id != .Help]
 }
 
 priv fn CommandSpec.help_blocks(spec: CommandSpec, palette: bskills.ui.Palette) -> Vec<HelpBlock> {
@@ -104,10 +115,9 @@ priv fn CommandSpec.help_blocks(spec: CommandSpec, palette: bskills.ui.Palette) 
     about.append_cloned(spec.details)
     let blocks: Vec<HelpBlock> = [.Lines(usage), .Lines(about)]
     for section in spec.sections { blocks.push(.Table(section.clone())) }
-    // `use` declares the help flag itself; it is the last row for every command.
-    let options = [option.help_row() for option in spec.options if option.id != .Help]
+    let options = command_option_rows(spec.options)
     for option in global_options() { options.push(option.help_row()) }
-    options.push((std.text.join(help_flags(), ", "), "Show this help message"))
+    options.push(help_option().help_row())
     blocks.push(.Table(HelpSection { title: "Options", rows: options }))
     if !spec.examples.is_empty() { blocks.push(.Examples(spec.examples.clone())) }
     blocks.push(.Lines([site_line(palette)]))

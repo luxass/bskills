@@ -29,6 +29,7 @@ test "the main help shows every command, alias, option and example" {
     for title in ["Manage Skills:", "Updates:", "Project:", "Add Options:", "Check and Update Options:", "Global Options:", "Examples:"] {
         assert help.contains("\n${title}\n")
     }
+    assert option_lines(help, .Help).len() == 1
     assert !help.contains("experimental_") && !help.contains("Experimental")
 }
 
@@ -50,6 +51,44 @@ test "every command has its own help" {
         for option in spec.options { assert option_lines(help, option.id).len() == 1 }
         for id in [OptionId.Color, .NoColor, .Help] { assert option_lines(help, id).len() == 1 }
         for shown in spec.examples { assert help.contains("$$ bskills ${shown.line}") }
+    }
+}
+
+test "grouped help wins over errors in config and use without running the command" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/project")?
+        let cases: Vec<Vec<str>> = [
+            ["config", "init", "-gh"], ["config", "set", "mode", "copy", "-lh"], ["config", "-xh"],
+            ["use", "-hh"], ["use", "-ha"], ["use", "-xh"],
+        ]
+        for args in cases {
+            let command = args[0]
+            let expected = run_cli([command.clone(), "--help"])?
+            let got = run_cli(args)?
+            assert got.status == 0 && got.err == ""
+            assert got.out == expected.out && got.out.contains("Usage: bskills $command")
+        }
+        assert !bskills.agents.path_exists("/project/skills.config.yaml")
+        assert !bskills.agents.path_exists("/home/u/.config/skills/config.yaml")
+    }
+}
+
+test "grouped help respects option values, the end of options and the command's own flags" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/project")?
+        let cases: Vec<(Vec<str>, str)> = [
+            (["config", "--help=true"], "SKILLS_OPTION_TAKES_NO_VALUE"),
+            (["config", "--", "-gh"], "SKILLS_INVALID_OPTION_VALUE"),
+            (["use", "-sh"], "SKILLS_MISSING_ARGUMENT"),
+            (["use", "-ah"], "SKILLS_INVALID_AGENTS"),
+            (["use", "--skill", "-hh"], "SKILLS_OPTION_REQUIRES_VALUE"),
+            (["list", "-gh"], "SKILLS_UNKNOWN_OPTION"),
+        ]
+        for (args, code) in cases {
+            let got = run_cli(args)?
+            assert got.status == 1 && got.err.contains(code)
+            assert !got.out.contains("Usage:")
+        }
     }
 }
 

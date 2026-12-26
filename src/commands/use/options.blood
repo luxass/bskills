@@ -18,8 +18,7 @@ pub fn use_command() -> CommandSpec {
             switch_option(.Audit, "Run skills.sh security audit checks (overrides audit: false)"),
             switch_option(.BypassAudit, "Skip skills.sh security audit checks"),
             no_config_option(),
-            // Declared here, so that the letter is also known among others, as in `-ah`.
-            switch_option(.Help, "Show this help message"),
+            help_option(),
         ],
         examples: [
             example("use vercel-labs/agent-skills@vercel-optimize | claude"),
@@ -32,6 +31,7 @@ pub fn use_command() -> CommandSpec {
 /// The command line of `bskills use`.
 @derive(Eq, Show)
 priv struct UseOptions {
+    help: bool,
     sources: Vec<str>,
     skill: Option<str>,
     agent: Option<str>,
@@ -55,6 +55,7 @@ priv fn parse_use_options(args: Vec<str>) -> UseOptions {
     if agents.len() > 1 { errors.push(bskills.core.diag("SKILLS_USE_MULTIPLE_AGENTS", "bskills use --agent accepts exactly one agent.")) }
     if invalid.len() > 0 { errors.push(bskills.config.invalid_agents(invalid, known)) }
     UseOptions {
+        help: parsed.has(.Help),
         sources: parsed.positionals.clone(),
         skill: parsed.first(.Skill),
         agent: parsed.first(.Agent),

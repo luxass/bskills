@@ -39,10 +39,7 @@ priv fn run_command_line(args: Vec<str>, cwd: str) -> u8
             console.print_result(VERSION)?
             0
         },
-        .Help(command) => {
-            console.print_result(bskills.commands.help_text(console.palette, command))?
-            0
-        },
+        .Help(command) => bskills.commands.print_help(console, command)?,
         .Unknown { name } => {
             // Without a home folder, that is the error, as for a command that exists.
             let _ = bskills.commands.new_context(args, cwd, VERSION)?

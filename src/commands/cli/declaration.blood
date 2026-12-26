@@ -112,6 +112,9 @@ pub fn global_options() -> Vec<OptionSpec> {
     ]
 }
 
+/// Only `config` and `use` accept `h` in a group of short options. The dispatch handles a lone `-h`.
+pub fn help_option() -> OptionSpec { switch_option(.Help, "Show this help message") }
+
 /// For a command that calls `Context.load_config`, which reads this flag.
 pub fn no_config_option() -> OptionSpec { switch_option(.NoConfig, "Ignore YAML config files") }
 
