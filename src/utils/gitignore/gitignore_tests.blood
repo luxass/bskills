@@ -16,6 +16,10 @@ priv fn synced(rel_path: str) -> SyncedSkillPath { SyncedSkillPath { rel_path: r
 
 priv fn known_dirs() -> Vec<str> { [".agents/skills", ".claude/skills", ".windsurf/skills"] }
 
+priv fn is_ignored_by_user(mut checker: UserGitignoreChecker, rel_path: str, is_dir: bool) -> bool needs { std.sys.Fs } {
+    user_rule_verdict(mut checker, rel_path, is_dir) is .Ignored
+}
+
 /// Runs `git` in `dir` without the user's configuration.
 priv fn git(dir: str, args: [str]) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command("git")
@@ -131,7 +135,7 @@ test "matches real git status behavior for symlinks and directories" {
             let status = git(dir, ["status", "--porcelain", "-uall"])?
             assert status.status is .Code(0)
             let checker = UserGitignoreChecker.new(dir, .Some(dir.clone()), .Some(content))
-            assert "${rule}: ${checker.is_path_ignored(rel_path, is_dir)}" == "${rule}: ${!status.stdout.contains(rel_path)}"
+            assert "${rule}: ${is_ignored_by_user(mut checker, rel_path, is_dir)}" == "${rule}: ${!status.stdout.contains(rel_path)}"
         }
     }
 }
@@ -167,7 +171,7 @@ test "reads bracket expressions the way git does" {
             let answer = git(dir, ["-c", "core.ignorecase=false", "check-ignore", "-q", "--no-index", name.clone()])?
             assert "git ${rule} ${name}: ${answer.status is .Code(0)}" == "git ${rule} ${name}: ${ignored}"
             let checker = UserGitignoreChecker.new(dir, .Some(dir.clone()), .Some("${rule}\n"))
-            assert "${rule} ${name}: ${checker.is_path_ignored(name, false)}" == "${rule} ${name}: ${ignored}"
+            assert "${rule} ${name}: ${is_ignored_by_user(mut checker, name, false)}" == "${rule} ${name}: ${ignored}"
         }
     }
     // Repeated `[:` must not rescan the pattern each time; that would take minutes at this size.
