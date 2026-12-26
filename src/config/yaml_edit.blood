@@ -132,9 +132,12 @@ priv fn key_length(text: str) -> u64 {
     text.len()
 }
 
-priv fn join_lines(lines: Vec<str>, from: u64, to: u64) -> str {
+/// The text of `lines` with `text` in place of the lines `start..end`.
+priv fn with_lines(lines: Vec<str>, start: u64, end: u64, text: str) -> str {
     let out = ""
-    for line in lines[from..to] { out.push("${line}\n") }
+    for line in lines[..start] { out.push("${line}\n") }
+    out.push(text)
+    for line in lines[end..] { out.push("${line}\n") }
     out
 }
 
@@ -148,24 +151,24 @@ priv fn edit_block(lines: Vec<str>, entries: Vec<BlockEntry>, before: std.json.V
     let next = bskills.lock.member(after, top)
     let .Some(at) = find_entry(entries, top) else {
         let end = entries[entries.len() - 1].end
-        return "${join_lines(lines, 0, end)}${block_entry(top, next ?? .Null, column)}${join_lines(lines, end, lines.len())}"
+        return with_lines(lines, end, end, block_entry(top, next ?? .Null, column))
     }
     let (start, end) = (entries[at].start, entries[at].end)
     let .Some(value) = next else { return without_entry(lines, entries, at, after) }
     let nested = block_entries(lines, start + 1, end)
     let old = bskills.lock.member(before, top) ?? .Null
     if path.len() == 1 || !bskills.lock.is_object(old) || nested.len() == 0 {
-        return "${join_lines(lines, 0, start)}${replaced_entry(lines[start], top, old, value, column)}${join_lines(lines, end, lines.len())}"
+        return with_lines(lines, start, end, replaced_entry(lines[start], top, old, value, column))
     }
     let inner_column = indent_of(lines[nested[0].start])
     let inner = bskills.lock.member(value, path[1])
     let .Some(inner_at) = find_entry(nested, path[1]) else {
-        return "${join_lines(lines, 0, end)}${block_entry(path[1], inner ?? .Null, inner_column)}${join_lines(lines, end, lines.len())}"
+        return with_lines(lines, end, end, block_entry(path[1], inner ?? .Null, inner_column))
     }
     let .Some(inner_value) = inner else { return without_entry(lines, nested, inner_at, after) }
     let old_inner = bskills.lock.member(old, path[1]) ?? .Null
-    let line = lines[nested[inner_at].start]
-    "${join_lines(lines, 0, nested[inner_at].start)}${replaced_entry(line, path[1], old_inner, inner_value, inner_column)}${join_lines(lines, nested[inner_at].end, lines.len())}"
+    let entry = nested[inner_at]
+    with_lines(lines, entry.start, entry.end, replaced_entry(lines[entry.start], path[1], old_inner, inner_value, inner_column))
 }
 
 /// The entry `key` with a new value. `line` is its first line. A single value keeps its quotes and
@@ -199,7 +202,7 @@ priv fn without_entry(lines: Vec<str>, entries: Vec<BlockEntry>, at: u64, after:
     let rest = entries[at].end
     // Do not leave two blank lines, or one at the end, where the entry was.
     if start > 0 && lines[start - 1] == "" && (rest == lines.len() || lines[rest] == "") && left == "" { start -= 1 }
-    "${join_lines(lines, 0, start)}${left}${join_lines(lines, rest, lines.len())}"
+    with_lines(lines, start, rest, left)
 }
 
 /// A file whose settings are one flow mapping, `{ mode: copy }`, as upstream creates it. Comments
@@ -212,5 +215,5 @@ priv fn rewrite_flow_root(file: str, lines: Vec<str>, after: std.json.Value) -> 
     for i in start..end {
         if lines[i].starts_with("#") || lines[i].contains(" #") { fail unsupported_layout(file) }
     }
-    "${join_lines(lines, 0, start)}${flow_yaml(after, 0)}\n${join_lines(lines, end, lines.len())}"
+    with_lines(lines, start, end, "${flow_yaml(after, 0)}\n")
 }
