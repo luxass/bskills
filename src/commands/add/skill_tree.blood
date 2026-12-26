@@ -1,0 +1,71 @@
+/// The tree of skills by folder, which the summary before an installation and the report after it
+/// both show.
+namespace bskills.commands
+
+/// A skill in the tree of folders.
+priv struct SkillTreeEntry {
+    /// The folder as the user sees it; "" for a skill without one.
+    dir: str,
+    leaf: str,
+    /// The title of its plugin, or "".
+    plugin: str,
+    /// The other folders of the skill.
+    more_paths: Vec<str> = [],
+    /// Lines about the skill, below it.
+    details: Vec<str>,
+}
+
+@derive(Eq, Copy)
+priv enum SkillTreeKind {
+    /// What an installation will write.
+    Planned,
+    /// What it wrote: each skill has a check mark.
+    Installed,
+}
+
+/// The lines of the tree: each folder with its skills, in the order of `entries`, and then `shared`,
+/// the lines that hold for all of them.
+priv fn skill_tree_lines(palette: bskills.ui.Palette, entries: Vec<SkillTreeEntry>, shared: Option<Vec<str>>, kind: SkillTreeKind) -> Vec<str> {
+    let dirs: Vec<str> = []
+    for entry in entries { add_name(mut dirs, entry.dir) }
+    let lines: Vec<str> = []
+    for dir in dirs {
+        if lines.len() > 0 { lines.push("") }
+        if dir != "" { lines.push(palette.dim(dir)) }
+        let width: u64 = 0
+        for entry in entries { if entry.dir == dir { width = std.num.max(width, entry.leaf.len()) } }
+        let is_first = true
+        for entry in entries {
+            if entry.dir != dir { continue }
+            // Skills with lines of their own stand apart.
+            if !is_first && (shared is .None || entry.details.len() > 0) { lines.push("") }
+            is_first = false
+            let head = if kind == .Installed { "${palette.green("✓")} ${entry.leaf}" } else { palette.cyan(entry.leaf) }
+            lines.push("  ${head}${plugin_column(palette, entry.leaf, entry.plugin, width)}")
+            let count = entry.more_paths.len()
+            for i in 0..(if count <= 3 { count } else { 2 }) { lines.push("    ${palette.dim("+ ${entry.more_paths[i]}")}") }
+            if count > 3 { lines.push("    ${palette.dim("… +${count - 2} more paths")}") }
+            for line in entry.details { lines.push("  ${line}") }
+        }
+    }
+    if shared is .Some(common) {
+        lines.push("")
+        lines.append_move(trimmed_lines(common))
+    }
+    lines
+}
+
+/// The plugin's name in a column of its own, after a leaf in a column of `width`.
+priv fn plugin_column(palette: bskills.ui.Palette, leaf: str, plugin: str, width: u64) -> str {
+    if plugin == "" { return "" }
+    let gap = std.num.max(width + 2 - std.num.min(leaf.len(), width), 2)
+    "${std.text.repeat(" ", gap)}${palette.dim(plugin)}"
+}
+
+/// The lines that all of several groups have in common, when they are all the same.
+priv fn common_lines(groups: Vec<Vec<str>>) -> Option<Vec<str>> {
+    if groups.len() <= 1 || groups[0].len() == 0 { return .None }
+    if groups.any({ group => group != groups[0] }) { .None } else { .Some(groups[0].clone()) }
+}
+
+priv fn trimmed_lines(lines: Vec<str>) -> Vec<str> { [std.text.trim_start(line).clone() for line in lines] }

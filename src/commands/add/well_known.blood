@@ -29,7 +29,7 @@ priv fn selectable_well_known(skills: Vec<bskills.sources.DiscoveredWellKnownSki
 
 /// `text`, cut to about 60 characters.
 priv fn short_hint(text: str) -> str {
-    if char_count(text) <= 60 { return text.clone() }
+    if std.text.char_count(text) <= 60 { return text.clone() }
     let out: str = ""
     let count: u64 = 0
     for c in std.text.chars(text) {
@@ -42,23 +42,22 @@ priv fn short_hint(text: str) -> str {
 }
 
 /// The skills to install out of all that the site offers.
-priv fn Context.choose_well_known(mut ctx: Context, mut run: AddRun, discovered: Vec<bskills.sources.DiscoveredWellKnownSkill>, is_pack: bool) -> Vec<bskills.sources.DiscoveredWellKnownSkill>
-    needs { CommandServices } fails { AddEnded, InstallCancelled } {
-    let options = run.options.clone()
-    let requested = run.requested_skills()
-    let excluded = bskills.skills.match_skill_exclusions(selectable_well_known(discovered), options.exclude)
+priv fn choose_well_known(mut console: bskills.ui.Console, request: AddRequest, discovered: Vec<bskills.sources.DiscoveredWellKnownSkill>, is_pack: bool) -> Vec<bskills.sources.DiscoveredWellKnownSkill>
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Tty } fails { AddEnded, InstallCancelled } {
+    let requested = request.requested_skills()
+    let excluded = bskills.skills.match_skill_exclusions(selectable_well_known(discovered), request.exclude)
     let available: Vec<u64> = [i for i in 0..discovered.len() if !excluded.contains(i)]
-    if available.len() == 0 && (options.list || requested.len() == 0) {
-        ctx.console.log_step("All discovered skills were excluded")
-        fail ctx.end_all_excluded("All discovered")
+    if available.len() == 0 && (request.list || requested.len() == 0) {
+        console.log_step("All discovered skills were excluded")
+        fail end_all_excluded(console, "All discovered")
     }
-    ctx.console.log_step("Found ${ctx.console.palette.green("${available.len()}")} ${bskills.ui.noun_for(available.len(), "skill")}")
-    if options.list {
+    console.log_step("Found ${console.palette.green("${available.len()}")} ${bskills.ui.noun_for(available.len(), "skill")}")
+    if request.list {
         let entries: Vec<SkillListEntry> = [SkillListEntry {
             extra: if discovered[i].file_paths.len() > 1 { "Files: ${discovered[i].file_paths.len()}" } else { "" },
             ..list_entry(discovered[i].skill.install_name, discovered[i].skill.description)
         } for i in available]
-        show_skill_list(ctx.console, entries, "Run without --list to install")
+        show_skill_list(console, entries, "Run without --list to install")
         fail AddEnded { status: 0 }
     }
     if requested.len() > 0 {
@@ -72,33 +71,32 @@ priv fn Context.choose_well_known(mut ctx: Context, mut run: AddRun, discovered:
         }
         let chosen: Vec<bskills.sources.DiscoveredWellKnownSkill> = [discovered[i].clone() for i in available if matched.contains(i)]
         if chosen.len() > 0 { return chosen }
-        if missing.len() == 0 { fail ctx.end_all_excluded("All requested") }
-        fail ctx.end_with_error(mut run, no_matching_skills(missing, [bskills.skills.sanitize_metadata(discovered[i].skill.install_name) for i in available]))
+        if missing.len() == 0 { fail end_all_excluded(console, "All requested") }
+        fail end_with_error(console, no_matching_skills(missing, [bskills.skills.sanitize_metadata(discovered[i].skill.install_name) for i in available]))
     }
-    if options.skills.contains("*") || available.len() == 1 || options.yes {
-        log_auto_selected_skills(ctx.console, [list_entry(discovered[i].skill.install_name, discovered[i].skill.description) for i in available])
+    if request.skills.contains("*") || available.len() == 1 || request.yes {
+        log_auto_selected_skills(console, [list_entry(discovered[i].skill.install_name, discovered[i].skill.description) for i in available])
         return [discovered[i].clone() for i in available]
     }
-    let answer = ctx.console.search_multiselect(bskills.ui.SearchOptions {
+    let answer = console.search_multiselect(bskills.ui.SearchOptions {
         message: "Select skills to install", required: true, max_visible: 20, select_all: true,
         items: [bskills.ui.SearchItem { value: "${i}", label: discovered[i].skill.install_name.clone(), hint: short_hint(discovered[i].skill.description) } for i in available],
         initial_selected: if is_pack { ["${i}" for i in available] } else { [] },
     })
-    let .Some(places) = answer else { fail cancel_installation(ctx.console) }
+    let .Some(places) = answer else { fail cancel_installation(console) }
     [discovered[i].clone() for i in available if places.contains("${i}")]
 }
 
 /// Downloads the files of the chosen skills.
-priv fn Context.load_well_known(ctx: Context, mut run: AddRun, chosen: Vec<bskills.sources.DiscoveredWellKnownSkill>) -> Vec<bskills.sources.WellKnownSkill>
-    needs { CommandServices } fails { AddEnded, bskills.core.Diag } {
-    let spinner = ctx.console.spinner()
+priv fn load_well_known(console: bskills.ui.Console, chosen: Vec<bskills.sources.DiscoveredWellKnownSkill>) -> Vec<bskills.sources.WellKnownSkill>
+    needs { std.sys.Env, std.sys.Stdio, http.Client, std.tasks.Tasks } fails { AddEnded, bskills.core.Diag } {
+    let spinner = console.spinner()
     spinner.start("Downloading skill files...")
     let loaded: Vec<bskills.sources.WellKnownSkill> = []
     for discovered in chosen {
-        loaded.push(try { spinner.while_busy() { bskills.sources.load_well_known_skill(discovered)? } } catch { bskills.core.Diag { code, why, fix } => {
-            let error = bskills.core.Diag { code, why, fix }
+        loaded.push(try { spinner.while_busy() { bskills.sources.load_well_known_skill(discovered)? } } catch { error => {
             spinner.fail_with("Failed to download skill files")
-            if error.code == "SKILLS_WELLKNOWN_FILE_FETCH_FAILED" { fail ctx.end_with_error(mut run, error) }
+            if error.code == "SKILLS_WELLKNOWN_FILE_FETCH_FAILED" { fail end_with_error(console, error) }
             fail error
         } })
     }
@@ -108,51 +106,51 @@ priv fn Context.load_well_known(ctx: Context, mut run: AddRun, chosen: Vec<bskil
 
 /// Installs the skills that the site at `url` offers. `.None` when it offers none, so that the caller
 /// tries to download `url` itself.
-pub fn Context.add_well_known_skills(mut ctx: Context, mut run: AddRun, url: str) -> Option<AddOutcome>
-    needs { CommandServices } fails { AddEnded, InstallCancelled, bskills.core.Diag, std.sys.IoError } {
-    let discovered = ctx.discover_well_known(mut run, url)?
+priv fn add_well_known_skills(
+    mut console: bskills.ui.Console, host: bskills.agents.Host, config: bskills.config.SkillsConfig, policy: bskills.config.RuntimePolicy, mut checkouts: Checkouts,
+    mut telemetry: bskills.utils.Telemetry, mut github: bskills.sources.GitHubApi, request: AddRequest, url: str,
+) -> Option<AddOutcome> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.sys.Random, http.Client, std.tasks.Tasks }
+    fails { AddEnded, InstallCancelled, bskills.core.Diag, std.sys.IoError } {
+    let discovered = discover_well_known(console, policy.max_index_bytes, request.skills, url)?
     if discovered.len() == 0 { return .None }
 
     let is_pack = is_pack_url(url)
-    let chosen = ctx.choose_well_known(mut run, discovered, is_pack)?
-    let loaded = ctx.load_well_known(mut run, chosen)?
-    let sources = apply_rename([well_known_source_skill(skill) for skill in loaded], run.options.rename) catch {
-        d => fail ctx.end_with_error(mut run, d),
+    let chosen = choose_well_known(mut console, request, discovered, is_pack)?
+    let loaded = load_well_known(console, chosen)?
+    let sources = apply_rename([well_known_source_skill(skill) for skill in loaded], request.rename) catch {
+        d => fail end_with_error(console, d),
     }
     let names: Vec<str> = [source.skill.name.clone() for source in sources]
-    let targets = ctx.choose_add_targets(mut run, names, "")?
-    let global = targets.final_targets.global
-    let plan = ctx.render_install_summary(ctx.well_known_summary_items(loaded, names, is_pack), SummaryOptions {
-        targets: targets.final_targets.targets.clone(), mode: targets.mode, global, interactive: !run.options.yes,
-    })?
-    if !run.options.yes { confirm_proceed(mut ctx.console, confirm_proceed_message(plan))? }
+    let targets = choose_add_targets(mut console, host, config, request, names, "")?
+    let plan = show_install_summary(console, host, well_known_summary_items(console.palette, loaded, names, is_pack), targets.summary_options(request, false))?
+    if !request.yes { confirm_proceed(mut console, confirm_proceed_message(plan))? }
 
-    let agents = targets.final_targets.agents.clone()
     if is_pack && !(sources.any({ source => source.skill.renamed_from is .Some(_) })) {
-        let done = ctx.install_pack_skills(run, loaded, names, targets, plan)?
+        let done = install_pack_skills(console, host, mut github, policy, mut checkouts, mut telemetry, request, loaded, names, targets, plan)?
         sources = [sources[i].clone() for i in 0..sources.len() if !done.contains(i)]
         if sources.len() == 0 {
-            ctx.finish_with_notice(targets, names)
-            return .Some(AddOutcome { agents: .Some(agents) })
+            finish_with_notice(console, host.cwd, targets.chosen.global, names)
+            return .Some(installed_outcome(0, request, targets.chosen.agents))
         }
     }
 
-    let spinner = ctx.console.spinner()
+    let spinner = console.spinner()
     spinner.start("Installing skills…")
-    let results = install_to_targets(ctx.console, ctx.host, ctx.checkouts.roots, sources, targets.placement(run, plan))?
+    let results = install_to_targets(console, host, checkouts.roots, sources, targets.placement(request, plan))?
     spinner.stop("Installation complete")
 
-    let status = ctx.record_well_known(run, url, sources, targets, results)?
-    .Some(AddOutcome { status: std.num.max(status, ctx.finish_add(results, targets, plan, names)), agents: .Some(agents) })
+    let status = record_well_known(console, host.cwd, checkouts.roots, mut telemetry, mut github, request, url, sources, targets, results)?
+    .Some(installed_outcome(std.num.max(status, finish_add(console, host.cwd, results, targets, plan, names)), request, targets.chosen.agents))
 }
 
 /// Asks the site what it offers. Empty when it offers nothing.
-priv fn Context.discover_well_known(ctx: Context, mut run: AddRun, url: str) -> Vec<bskills.sources.DiscoveredWellKnownSkill> needs { CommandServices } fails { AddEnded } {
-    let spinner = ctx.console.spinner()
+priv fn discover_well_known(console: bskills.ui.Console, max_index_bytes: u64, selectors: Vec<str>, url: str) -> Vec<bskills.sources.DiscoveredWellKnownSkill>
+    needs { std.sys.Env, std.sys.Stdio, http.Client, std.tasks.Tasks } fails { AddEnded } {
+    let spinner = console.spinner()
     spinner.start("Discovering skills from well-known endpoint...")
     let found: Result<Vec<bskills.sources.DiscoveredWellKnownSkill>, bskills.core.Diag> = try { .Ok(spinner.while_busy() {
         bskills.sources.discover_well_known_skills(url, bskills.sources.WellKnownOptions {
-            include_internal: includes_named_internal_skills(run.options.skills), max_index_bytes: ctx.policy.max_index_bytes,
+            include_internal: includes_named_internal_skills(selectors), max_index_bytes,
         })?
     }) } catch { d => .Err(d) }
     let discovered: Vec<bskills.sources.DiscoveredWellKnownSkill> = match move found {
@@ -160,24 +158,24 @@ priv fn Context.discover_well_known(ctx: Context, mut run: AddRun, url: str) -> 
         .Err(error) => {
             if discovery_failure_label(error) is .Some(label) {
                 spinner.fail_with(label)
-                fail ctx.end_with_error(mut run, error)
+                fail end_with_error(console, error)
             }
             []
         },
     }
     if discovered.len() == 0 {
-        spinner.stop(ctx.console.palette.dim("No well-known skills found; trying direct download..."))
+        spinner.stop(console.palette.dim("No well-known skills found; trying direct download..."))
     } else { spinner.clear() }
     discovered
 }
 
 /// The skills for the summary: a pack names each skill's repository.
-priv fn Context.well_known_summary_items(ctx: Context, loaded: Vec<bskills.sources.WellKnownSkill>, names: Vec<str>, is_pack: bool) -> Vec<SummaryItem> {
+priv fn well_known_summary_items(palette: bskills.ui.Palette, loaded: Vec<bskills.sources.WellKnownSkill>, names: Vec<str>, is_pack: bool) -> Vec<SummaryItem> {
     let items: Vec<SummaryItem> = []
     for i in 0..loaded.len() {
         let extra: Vec<str> = []
-        if is_pack { if pack_skill_pointer(loaded[i]) is .Some(pointer) { extra.push("  ${ctx.console.palette.dim("source:")} ${pointer.repo}") } }
-        if loaded[i].files.len() > 1 { extra.push("  ${ctx.console.palette.dim("files:")} ${loaded[i].files.len()}") }
+        if is_pack { if pack_skill_pointer(loaded[i]) is .Some(pointer) { extra.push("  ${palette.dim("source:")} ${pointer.repo}") } }
+        if loaded[i].files.len() > 1 { extra.push("  ${palette.dim("files:")} ${loaded[i].files.len()}") }
         items.push(SummaryItem { name: names[i].clone(), extra })
     }
     items
@@ -185,42 +183,47 @@ priv fn Context.well_known_summary_items(ctx: Context, loaded: Vec<bskills.sourc
 
 /// Installs the skills of a pack from their own repositories where that gives the same files.
 /// Answers the places of the installed ones in `loaded`.
-priv fn Context.install_pack_skills(mut ctx: Context, run: AddRun, loaded: Vec<bskills.sources.WellKnownSkill>, names: Vec<str>, targets: AddTargets, plan: InstallPlan) -> Vec<u64>
-    needs { CommandServices } fails { bskills.core.Diag } {
+priv fn install_pack_skills(
+    console: bskills.ui.Console, host: bskills.agents.Host, mut github: bskills.sources.GitHubApi, policy: bskills.config.RuntimePolicy, mut checkouts: Checkouts,
+    mut telemetry: bskills.utils.Telemetry, request: AddRequest, loaded: Vec<bskills.sources.WellKnownSkill>, names: Vec<str>, targets: AddTargets, plan: InstallPlan,
+) -> Vec<u64> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.sys.Random, http.Client, std.tasks.Tasks } fails { bskills.core.Diag } {
     // Like upstream, an installation from the source does not leave out category conflicts.
-    let done = ctx.install_pack_sources(run, loaded, InstallPlacement { skip: [], ..targets.placement(run, plan) }, targets.final_targets.agents)?
-    if done.len() == 0 || !run.updates_gitignore(ctx.config) || targets.final_targets.global { return done }
+    let placement = InstallPlacement { skip: [], ..targets.placement(request, plan) }
+    let done = install_pack_sources(console, host, mut github, policy, mut checkouts, mut telemetry, request.metadata, loaded, placement, targets.chosen.agents)?
+    if done.len() == 0 || !request.updates_gitignore || targets.chosen.global { return done }
     let written: Vec<str> = []
     for at in done {
-        written.push(bskills.agents.get_canonical_path(names[at], false, ctx.host)?)
-        for target in targets.final_targets.targets {
-            if bskills.agents.get_agent(target.agent) is .Some(spec) { written.push(bskills.agents.get_install_path(names[at], spec, false, ctx.host, target.subagent)?) }
+        written.push(bskills.agents.get_canonical_path(names[at], false, host)?)
+        for target in targets.chosen.targets {
+            if bskills.agents.get_agent(target.agent) is .Some(spec) { written.push(bskills.agents.get_install_path(names[at], spec, false, host, target.subagent)?) }
         }
     }
-    ctx.ignore_skill_paths(written)
+    ignore_skill_paths(console, host.cwd, written)
     done
 }
 
 /// Reports the installation to telemetry, and writes the lock and `.gitignore`. Answers the exit
 /// status.
-priv fn Context.record_well_known(mut ctx: Context, run: AddRun, url: str, sources: Vec<SourceSkill>, targets: AddTargets, results: Vec<TargetInstallResult>) -> u8
-    needs { CommandServices } fails { std.sys.IoError } {
-    let global = targets.final_targets.global
+priv fn record_well_known(
+    console: bskills.ui.Console, cwd: str, roots: bskills.sources.CloneRoots, mut telemetry: bskills.utils.Telemetry, mut github: bskills.sources.GitHubApi, request: AddRequest,
+    url: str, sources: Vec<SourceSkill>, targets: AddTargets, results: Vec<TargetInstallResult>,
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, http.Client } fails { std.sys.IoError } {
+    let global = targets.chosen.global
     let origin = SourceOrigin { parsed: bskills.core.ParsedSource { kind: .WellKnown, url: url.clone() } }
-    track_source_install(mut ctx.telemetry, mut ctx.github, origin, sources, InstallReport { agents: targets.final_targets.agents.clone(), global, metadata: run.options.metadata.clone() })
+    track_source_install(mut telemetry, mut github, origin, sources, InstallReport { agents: targets.chosen.agents.clone(), global, metadata: request.metadata.clone() })
 
     let successful: Vec<TargetInstallResult> = [r.clone() for r in results if r.result.succeeded()]
     let status: u8 = 0
-    if successful.len() > 0 && run.writes_lock(ctx.config) {
+    if successful.len() > 0 && request.writes_lock {
         if global {
             let installed: Vec<SourceSkill> = [source.clone() for source in sources if successful.any({ r => r.skill == source.skill.name })]
-            status = report_lock_write_failures(ctx.console, record_global_well_known_lock(url, installed, targets.lock_as_copied), bskills.lock.global_lock_path())
+            status = report_lock_write_failures(console, record_global_well_known_lock(url, installed, targets.lock_as_copied), bskills.lock.global_lock_path())
         } else {
             let written: Vec<TargetInstallResult> = [r.clone() for r in successful if !r.result.is_skipped() || r.result.canonical_path is .Some(_)]
-            let installed = collect_installed(ctx.checkouts.roots, sources, written)?
-            status = report_lock_write_failures(ctx.console, record_project_lock(ctx.console, ctx.host.cwd, origin, installed, LockNotes { copied: targets.lock_as_copied }), bskills.lock.local_lock_path(ctx.host.cwd))
+            let installed = collect_installed(roots, sources, written)?
+            status = report_lock_write_failures(console, record_project_lock(console, cwd, origin, installed, LockNotes { copied: targets.lock_as_copied }), bskills.lock.local_lock_path(cwd))
         }
     }
-    if run.updates_gitignore(ctx.config) && !global { ctx.ignore_installed_skills(successful) }
+    if request.updates_gitignore && !global { ignore_installed_skills(console, cwd, successful) }
     status
 }

@@ -211,3 +211,21 @@ test "a spinner lets a failure of the work through" {
         assert result is .Err(_)
     }
 }
+
+test "an output prints as its fields say, whatever the console that it came from prints" {
+    provide { std.sys.Stdio.Capture } {
+        let console = plain_console()
+        let quiet = Output { quiet: true, ..console.output() }
+        quiet.log_info("hidden")
+        quiet.log_warn("kept")
+        console.log_info("shown")
+        assert std.sys.Stdio.Capture.stdout_text()? == "  • shown\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "  ! kept\n"
+
+        console.print_as(Output { json: true, marks_warnings: true, ..console.output() })
+        console.log_info("to standard error")
+        console.warn(bskills.core.diag("SKILLS_X", "Marked"))
+        assert std.sys.Stdio.Capture.stdout_text()? == "  • shown\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "  ! kept\n  • to standard error\n  ! [SKILLS_X] Marked\n"
+    }
+}

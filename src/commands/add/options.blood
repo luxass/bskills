@@ -38,6 +38,11 @@ pub struct ParsedAddOptions {
     pub errors: Vec<bskills.core.Diag>,
 }
 
+/// How the run prints. Warnings line up with the other lines of `add`.
+pub fn AddOptions.output(options: AddOptions, palette: bskills.ui.Palette) -> bskills.ui.Output {
+    bskills.ui.Output { palette, quiet: options.quiet, json: options.json, marks_warnings: true }
+}
+
 pub fn add_command() -> CommandSpec {
     CommandSpec {
         name: "add",

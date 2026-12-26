@@ -1,0 +1,130 @@
+/// What `add` decides without touching anything: the request, how skills are chosen, and what the
+/// lock gets.
+namespace bskills.commands
+
+priv fn plain_palette() -> bskills.ui.Palette { bskills.ui.Palette { enabled: false } }
+
+test "plan_add: --all asks for every skill and agent without a question" {
+    let request = plan_add(AddOptions { all: true, skills: ["alpha"], agents: ["codex"] }, bskills.config.SkillsConfig { }, .None)?
+    assert request.skills == ["*"]
+    assert request.agents == ["*"]
+    assert request.yes
+    // `--all` is no explicit yes to critical audit findings.
+    assert !request.accepts_critical
+    assert request.named_agents == ["codex"]
+    assert request.may_ask_exclusive
+}
+
+test "plan_add: the config fills in what the command line leaves open" {
+    let config = bskills.config.SkillsConfig {
+        scope: .Some(.Global), mode: .Some(.Copy), lockfile: .Some(false), gitignore: .Some(.Always), full_depth: .Some(true), include_internal: .Some(true),
+        exclude: .Some(["beta", "gamma"]), agents: .Some(bskills.config.AgentsConfig { default: .Some(["codex", "cursor"]), exclude: .Some(["cursor"]) }),
+    }
+    let request = plan_add(AddOptions { exclude: ["gamma", "delta"] }, config, .None)?
+    assert request.global == .Some(true)
+    assert request.mode == .Some(.Copy)
+    assert !request.writes_lock
+    assert request.updates_gitignore
+    assert request.full_depth
+    assert request.include_internal == .Some(true)
+    assert request.exclude == ["beta", "gamma", "delta"]
+    assert request.agents == ["codex"]
+    assert request.named_agents == ["codex"]
+    assert !request.yes
+
+    let flags = plan_add(AddOptions {
+        global: .Some(false), symlink: true, full_depth: .Some(false), include_internal: .Some(false), gitignore: .Some(false), agents: ["cursor"],
+    }, config, .None)?
+    assert flags.global == .Some(false)
+    assert flags.mode == .Some(.Symlink)
+    assert !flags.full_depth
+    assert flags.include_internal == .Some(false)
+    assert !flags.updates_gitignore
+    // Whether the config allows a named agent is checked later, with a message that names it.
+    assert flags.agents == ["cursor"]
+}
+
+test "plan_add: default agents that the config excludes leave nothing to install to" {
+    let config = bskills.config.SkillsConfig { agents: .Some(bskills.config.AgentsConfig { default: .Some(["cursor"]), exclude: .Some(["cursor"]) }) }
+    let planned: Result<AddRequest, bskills.core.Diag> = try plan_add(AddOptions { }, config, .None)
+    assert planned is .Err(error) && error.code == "SKILLS_NO_TARGET_AGENTS"
+}
+
+test "plan_add: a running AI agent answers yes and installs for itself" {
+    let request = plan_add(AddOptions { }, bskills.config.SkillsConfig { }, .Some("claude"))?
+    assert request.yes
+    assert !request.accepts_critical
+    assert !request.may_ask_exclusive
+    assert request.agents.contains("claude-code")
+    // The agents that read the shared folder get the skill with it.
+    assert request.agents.contains("codex")
+    // It did not name itself, so no folder is made for it.
+    assert request.named_agents == []
+    assert plan_add(AddOptions { agents: ["codex"] }, bskills.config.SkillsConfig { }, .Some("claude"))?.agents == ["codex"]
+}
+
+test "plan_add: an explicit answer about critical findings wins over --yes" {
+    assert plan_add(AddOptions { yes: true }, bskills.config.SkillsConfig { }, .None)?.accepts_critical
+    assert !plan_add(AddOptions { yes: true, explicit_yes: .Some(false) }, bskills.config.SkillsConfig { }, .None)?.accepts_critical
+}
+
+test "flag_conflict: --quiet and --json refuse the flags that they cannot work with" {
+    let cases: Vec<(AddRequest, Option<str>)> = [
+        (AddRequest { quiet: true, yes: true }, .None),
+        (AddRequest { json: true, yes: true }, .None),
+        (AddRequest { quiet: true, list: true }, .Some("[SKILLS_INVALID_OPTION_VALUE] --quiet must be used without --list")),
+        (AddRequest { quiet: true, json: true, yes: true }, .Some("[SKILLS_INVALID_OPTION_VALUE] --quiet must be used without --json")),
+        (AddRequest { json: true }, .Some("The --json flag requires --yes (or --all) to run non-interactively.")),
+        (AddRequest { json: true, yes: true, list: true }, .Some("The --json flag cannot be combined with --list.")),
+    ]
+    for (request, expected) in cases { assert request.flag_conflict(plain_palette()) == expected }
+}
+
+test "plan_skill_choice: names choose, then --yes or a single skill, then a question" {
+    let none = AddSelection { available: [], selected: [], skipped: [] }
+    let unmatched = AddSelection { available: [], selected: [], skipped: [("missing", false), ("beta", true)] }
+    let excluded = AddSelection { available: [], selected: [], skipped: [("beta", true)] }
+    assert plan_skill_choice(AddRequest { skills: ["alpha"] }, none, 1) == .Named
+    assert plan_skill_choice(AddRequest { skills: ["missing", "beta"] }, unmatched, 0) == .NoneNamed { missing: ["missing"] }
+    assert plan_skill_choice(AddRequest { skills: ["beta"] }, excluded, 0) == .NoneNamed { missing: [] }
+    assert plan_skill_choice(AddRequest { skills: ["*"] }, none, 3) == .All
+    assert plan_skill_choice(AddRequest { yes: true }, none, 3) == .All
+    assert plan_skill_choice(AddRequest { }, none, 1) == .All
+    assert plan_skill_choice(AddRequest { }, none, 3) == .Ask
+}
+
+priv fn planned_skill(name: str) -> SourceSkill { SourceSkill { skill: bskills.core.Skill { name: name.clone(), description: "", path: "/src/${name}" } } }
+
+priv fn planned_result(skill: str, move status: bskills.agents.InstallStatus) -> TargetInstallResult {
+    TargetInstallResult { skill: skill.clone(), target: InstallTarget { agent: "codex" }, result: bskills.agents.InstallResult { status, path: "/project/.agents/skills/${skill}", mode: .Symlink } }
+}
+
+priv fn origin_of_kind(kind: bskills.core.SourceType, url: str) -> SourceOrigin { SourceOrigin { parsed: bskills.core.ParsedSource { kind, url: url.clone() } } }
+
+test "plan_lock_record: only what was installed, and only from a source that an update can find" {
+    let selected: Vec<SourceSkill> = [planned_skill("alpha"), planned_skill("beta")]
+    let results: Vec<TargetInstallResult> = [planned_result("alpha", .Installed), planned_result("beta", .Failed("no space"))]
+    let hashes: Map<str, str> = Map.new()
+    hashes.insert("alpha", "hash-a")
+    let local = origin_of_kind(.Local, "/src")
+    let github = origin_of_kind(.Github, "https://github.com/acme/skills.git")
+
+    assert plan_lock_record(local, false, false, selected, [planned_result("alpha", .Failed("no"))], hashes) == .Nothing
+    assert plan_lock_record(local, false, false, selected, results, hashes) == .Project { installed: [InstalledSource { source: planned_skill("alpha"), hash: "hash-a" }] }
+    // A project skill whose hash could not be read is installed, but not locked.
+    assert plan_lock_record(local, false, false, selected, results, Map.new()) == .Project { installed: [] }
+
+    assert plan_lock_record(local, false, true, selected, results, hashes) == .Global { skills: [planned_skill("alpha")] }
+    assert plan_lock_record(github, false, true, selected, results, hashes) == .Global { skills: [planned_skill("alpha")] }
+    // A download has no repository, also when its URL looks like one.
+    assert plan_lock_record(github, true, true, selected, results, hashes) == .Nothing
+    assert plan_lock_record(origin_of_kind(.Download, "https://example.com/skill.tgz"), true, true, selected, results, hashes) == .Nothing
+    let notion = SourceOrigin { downloads: .Some([DownloadRoot { url: "notion://packs/p", root_dir: "/tmp/p" }]), ..origin_of_kind(.Local, "/tmp/p") }
+    assert plan_lock_record(notion, true, true, selected, results, hashes) == .Global { skills: [planned_skill("alpha")] }
+}
+
+test "installed_outcome: find-skills is only offered after a run that asked the user" {
+    assert installed_outcome(0, AddRequest { }, ["codex"]).asked_for == .Some(["codex"])
+    // `--yes`, `--all` and a running AI agent all end in `yes`.
+    assert installed_outcome(1, AddRequest { yes: true }, ["codex"]).asked_for is .None
+}

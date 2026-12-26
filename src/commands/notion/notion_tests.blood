@@ -83,7 +83,7 @@ test "stages selected packs as one grouped local install source" {
     provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeNtn([("/v1/users/me", me_json("\"Acme HQ\"")), ("/v1/ai/plugins ", list_page([pack_json(">tO?", "Company-wide", "a")])), ("/v1/ai/plugins/", directory_json(">tO?", "https://downloads.example/company-wide.tgz"))]), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(move config), std.sys.Random.Fixed, std.tasks.PoolTasks } {
         for dir in ["/project", "/tmp"] { std.sys.Fs.make_dir_all(dir)? }
         let ctx = new_context([], "/project", "1.0.0")?
-        let prepared = ctx.prepare_notion_packs(NotionPackRequest { yes: true, list: false, names: [] })? ?? fail std.NotFound {}
+        let prepared = prepare_notion_packs(mut ctx.console, NotionPackRequest { yes: true, list: false, names: [] })? ?? fail std.NotFound {}
         assert prepared.pack_count == .Some(1)
         assert prepared.skill_count == 1
         assert prepared.downloads.len() == 1
