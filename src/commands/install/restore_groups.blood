@@ -67,7 +67,8 @@ priv fn RestoreGroup.locked_paths(group: RestoreGroup) -> Vec<str> {
     paths
 }
 
-pub fn Context.restore_request(ctx: Context, group: RestoreGroup) -> SourceRequest needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
+/// What to fetch for the group.
+pub fn RestoreGroup.request(group: RestoreGroup) -> SourceRequest needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
     let is_download = group.source_type is .Download
     let paths = group.locked_paths()
     SourceRequest {

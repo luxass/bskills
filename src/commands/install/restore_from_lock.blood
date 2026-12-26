@@ -2,211 +2,47 @@
 /// upstream's `src/commands/install.ts`.
 namespace bskills.commands
 
-/// What a restore did so far.
-priv struct RestoreProgress {
-    priv failed_names: Vec<str> = [],
-    priv restored: u64 = 0,
-    priv lock_entries: Vec<bskills.lock.NamedLocalEntry> = [],
+/// What a restore, or a part of it, did.
+pub struct RestoreOutcome {
+    pub failed_names: Vec<str> = [],
+    pub restored: u64 = 0,
+    /// The entries of the restored skills, for one write of the lock at the end.
+    pub lock_entries: Vec<bskills.lock.NamedLocalEntry> = [],
     /// Something went wrong that `failed_names` does not show.
-    priv has_errors: bool = false,
+    pub has_errors: bool = false,
 }
 
-pub fn Context.skill_names_text(ctx: Context, names: Vec<str>) -> str {
-    std.text.join([ctx.console.palette.cyan(bskills.skills.sanitize_metadata(name)) for name in names], ", ")
-}
-
-priv fn Context.skill_count_text(ctx: Context, count: u64) -> str {
-    let word = if count == 1 { "skill" } else { "skills" }
-    "${ctx.console.palette.cyan("${count}")} ${word}"
-}
-
-/// The mode that `--copy` or the config sets for all skills, or `.None` for the locked one.
-priv fn Context.restore_mode(ctx: Context, copy: bool) -> Option<bskills.agents.InstallMode> {
-    if copy { .Some(.Copy) } else { configured_install_mode(ctx.config.mode) }
-}
-
-/// What a restore will do.
-priv struct RestorePlan {
-    /// The agents to restore for.
-    agents: Vec<str>,
-    /// The agents among them that do not read the shared folder.
-    linked_agents: Vec<str>,
-    override_mode: Option<bskills.agents.InstallMode>,
-    /// The locked names that npm packages provide; `sync` installs them.
-    package_skills: Vec<str> = [],
-    /// Installed as the lock says.
-    current: Vec<str> = [],
-    /// Installed, but with other files than the lock says.
-    modified: Vec<str> = [],
-    groups: Vec<RestoreGroup> = [],
-}
-
-/// Restores the project's skills from its lock file. A source that fails leaves the others alone and
-/// gives status 1.
-pub fn Context.restore_from_lock(mut ctx: Context, options: InstallFromLockOptions) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
-    let cwd = ctx.host.cwd.clone()
-    let frozen = options.frozen_lockfile ?? bskills.utils.is_ci()
-    let may_write = !frozen && !options.dry_run
-    let lock = if may_write { bskills.lock.read_and_migrate_local_lock(cwd)? } else { bskills.lock.read_local_lock(cwd)? }
-    if lock.skill_names().len() == 0 { return ctx.report_empty_lock(frozen) }
-    let agents = ctx.restore_agents(options.agents) catch {
-        bskills.core.Diag { code, why, fix } => {
-            ctx.console.log_error(ctx.console.palette.format_diag(bskills.core.Diag { code, why, fix }))
-            return 1
-        },
-    }
-
-    let progress = RestoreProgress { }
-    let plan = ctx.plan_restore(mut progress, lock, agents, options)
-    ctx.print_restore_plan(plan, lock.skill_names().len(), options.dry_run)
-    if options.dry_run { ctx.print_restore_groups(plan.groups) } else { ctx.restore_groups(mut progress, plan, lock, frozen)? }
-    if may_write { ctx.record_restored(mut progress, plan.current) }
-    if plan.package_skills.len() > 0 { ctx.sync_package_skills(mut progress, plan, frozen, options) }
-    ctx.finish_restore(progress)
-}
-
-/// Tells that the lock has no skills, which is an error only for a frozen lock.
-priv fn Context.report_empty_lock(ctx: Context, frozen: bool) -> u8 needs { std.sys.Stdio } {
-    let console = ctx.console.clone()
-    let palette = console.palette
-    if frozen {
-        console.log_error("Cannot install with --frozen-lockfile because skills-lock.json is absent or has no skills")
-        return 1
-    }
-    console.log_warn("No project skills found in skills-lock.json")
-    console.log_info("Add project-level skills with ${palette.cyan("bskills add <package>")} (without ${palette.cyan("-g")})")
-    0
-}
-
-/// Sorts the locked skills by what they need. A skill that cannot be restored fails here already.
-priv fn Context.plan_restore(ctx: Context, mut progress: RestoreProgress, lock: bskills.lock.LockDocument, agents: Vec<str>, options: InstallFromLockOptions) -> RestorePlan
-    needs { std.sys.Fs, std.sys.Stdio } {
-    let palette = ctx.console.palette
-    let plan = RestorePlan {
-        agents: agents.clone(), linked_agents: [id.clone() for id in agents if !agent_has(id, { spec => spec.is_universal() })], override_mode: ctx.restore_mode(options.copy),
-    }
-    for name in lock.skill_names() {
-        let .Some(entry) = lock.local_entry(name) else { continue }
-        if entry.source_type is .NodeModules { plan.package_skills.push(name.clone()); continue }
-        if !options.force {
-            let state = bskills.lock.locked_skill_state(entry.computed_hash, bskills.lock.installed_skill_dir(name, ctx.host.cwd))
-            if state == .Tracked { plan.current.push(name.clone()); continue }
-            if state == .Modified { plan.modified.push(name.clone()) }
-        }
-        let .Some(group) = restore_group_of(bskills.lock.NamedLocalEntry { name: name.clone(), entry }, plan.override_mode) else {
-            ctx.console.log_error(palette.format_diag(bskills.core.Diag {
-                code: "SKILLS_LOCK_MISSING_SOURCE_URL",
-                why: "Cannot restore ${palette.cyan(bskills.skills.sanitize_metadata(name))}: skills-lock.json is missing sourceUrl for this generic Git source",
-                fix: "Add the skill again to record it.",
-            }))
-            progress.failed_names.push(name.clone())
-            continue
-        }
-        if plan.groups.find_index({ known => known.key == group.key }) is .Some(at) {
-            plan.groups[at].entries.push(group.entries[0].clone())
-        } else { plan.groups.push(group.clone()) }
-    }
-    plan
-}
-
-/// Says what the restore does with the `locked_count` skills of the lock.
-priv fn Context.print_restore_plan(ctx: Context, plan: RestorePlan, locked_count: u64, dry_run: bool) needs { std.sys.Stdio } {
-    let console = ctx.console.clone()
-    let palette = console.palette
-    if plan.current.len() > 0 {
-        console.log_info("${ctx.skill_count_text(plan.current.len())} already installed ${palette.dim("(use --force to reinstall)")}")
-    }
-    if plan.modified.len() > 0 {
-        let verb = if plan.modified.len() == 1 { "does" } else { "do" }
-        let action = if dry_run { "would restore" } else { "restoring" }
-        console.log_warn("${ctx.skill_names_text(plan.modified)} ${verb} not match skills-lock.json; ${action} the locked version")
-    }
-    let restore_count = locked_count - plan.package_skills.len() - plan.current.len()
-    if restore_count > 0 {
-        console.log_info("${if dry_run { "Would restore" } else { "Restoring" }} ${ctx.skill_count_text(restore_count)} from skills-lock.json into ${palette.dim(".agents/skills/")}")
-    }
-    if plan.linked_agents.len() > 0 && (restore_count > 0 || plan.current.len() > 0) {
-        let is_copy = plan.override_mode == .Some(.Copy)
-        let action = if dry_run { if is_copy { "Would copy" } else { "Would link" } } else if is_copy { "Copying" } else { "Linking" }
-        console.log_info("${action} to ${bskills.ui.format_list([agent_display_name(id) for id in plan.linked_agents])}")
-    }
-}
-
-/// Lists for a dry run what comes from which source.
-priv fn Context.print_restore_groups(ctx: Context, groups: Vec<RestoreGroup>) needs { std.sys.Stdio } {
-    for group in groups {
-        let suffix = if group.mode == .Copy { " (copy)" } else { "" }
-        ctx.console.log_message("${ctx.skill_names_text(group.names())} ${ctx.console.palette.dim("from ${bskills.skills.sanitize_metadata(group.source)}${suffix}")}")
-    }
+pub fn RestoreOutcome.add(mut outcome: RestoreOutcome, move part: RestoreOutcome) {
+    outcome.failed_names.append_move(part.failed_names)
+    outcome.restored += part.restored
+    outcome.lock_entries.append_move(part.lock_entries)
+    if part.has_errors { outcome.has_errors = true }
 }
 
 /// Links the skills that are installed already, then fetches and installs the others.
-priv fn Context.restore_groups(mut ctx: Context, mut progress: RestoreProgress, plan: RestorePlan, lock: bskills.lock.LockDocument, frozen: bool)
-    needs { CommandServices } fails { bskills.core.Diag } {
-    if !ctx.link_installed_skills(plan.current, lock, plan.linked_agents, plan.override_mode)? { progress.has_errors = true }
+pub fn restore_groups(
+    console: bskills.ui.Console, host: bskills.agents.Host, github: bskills.sources.GitHubApi, policy: bskills.config.RuntimePolicy, mut checkouts: Checkouts, plan: RestorePlan,
+    lock: bskills.lock.LockDocument, frozen: bool,
+) -> RestoreOutcome needs { FetchServices } fails { bskills.core.Diag } {
+    let outcome = RestoreOutcome { }
+    if !link_installed_skills(console, host, checkouts.roots, plan.current, lock, plan.linked_agents, plan.override_mode)? { outcome.has_errors = true }
     let requests: Vec<SourceRequest> = []
-    for group in plan.groups { requests.push(ctx.restore_request(group)?) }
-    let fetched = fetch_sources(ctx.console, ctx.github, ctx.policy, mut ctx.checkouts, requests)
+    for group in plan.groups { requests.push(group.request()?) }
+    let fetched = fetch_sources(console, github, policy, mut checkouts, requests)
     let at: u64 = 0
     for answer in move fetched {
-        ctx.restore_group(mut progress, plan.groups[at], move answer, plan.agents, lock, frozen)
+        outcome.add(restore_group(console, host, mut checkouts, plan.groups[at], move answer, plan.agents, if frozen { .Some(lock.clone()) } else { .None }))
         at += 1
     }
+    outcome
 }
 
-/// Writes the restored skills to the lock, and the commits of the `current` ones that lack one.
-priv fn Context.record_restored(mut ctx: Context, mut progress: RestoreProgress, current: Vec<str>) needs { CommandServices } {
-    let console = ctx.console.clone()
-    let palette = console.palette
-    // One write for the whole restore.
-    let written: Result<(), bskills.core.Diag> = try write_project_lock(ctx.host.cwd, progress.lock_entries)
-    if written is .Err(error) {
-        console.log_error("Failed to update skills-lock.json: ${palette.format_diag(error)}")
-        progress.has_errors = true
-    }
-    try {
-        let pinned = pin_project_skill_commits(ctx.console, ctx.host, ctx.github, ctx.policy, mut ctx.checkouts, current)?
-        if pinned > 0 { console.log_info("Recorded the installed commit for ${ctx.skill_count_text(pinned)} in skills-lock.json") }
-    } catch {
-        std.sys.IoError { kind, path } => console.log_warn("Could not record installed commits: ${io_diag(kind, path).why}"),
-        d => console.log_warn("Could not record installed commits: ${palette.format_diag(d)}"),
-    }
-}
-
-/// Lets `sync` install the locked skills that come from npm packages.
-priv fn Context.sync_package_skills(mut ctx: Context, mut progress: RestoreProgress, plan: RestorePlan, frozen: bool, options: InstallFromLockOptions) needs { CommandServices } {
-    let console = ctx.console.clone()
-    console.log_info("${ctx.skill_count_text(plan.package_skills.len())} from node_modules")
-    let options_of_sync = SyncOptions { dry_run: options.dry_run, frozen_lockfile: .Some(frozen), yes: true, agents: plan.agents.clone(), copy: options.copy }
-    try {
-        if ctx.sync_skills(options_of_sync)? != 0 { progress.has_errors = true }
-    } catch {
-        bskills.core.Diag { code, why, fix } => {
-            console.log_error("Failed to sync node_modules skills: ${console.palette.format_diag(bskills.core.Diag { code, why, fix })}")
-            for name in plan.package_skills { progress.failed_names.push(name.clone()) }
-        },
-        std.sys.IoError { kind, path } => {
-            console.log_error("Failed to sync node_modules skills: ${io_diag(kind, path).why}")
-            for name in plan.package_skills { progress.failed_names.push(name.clone()) }
-        },
-    }
-}
-
-/// Names the skills that failed, and answers the exit status.
-priv fn Context.finish_restore(ctx: Context, progress: RestoreProgress) -> u8 needs { std.sys.Stdio } {
-    let failed = progress.failed_names.len()
-    if failed > 0 {
-        let prefix = if progress.restored > 0 { "Restored ${bskills.ui.pluralize(progress.restored, "skill")}; failed" } else { "Failed" }
-        ctx.console.log_error("${prefix} to restore ${bskills.ui.pluralize(failed, "skill")} from skills-lock.json: ${ctx.skill_names_text(progress.failed_names)}")
-    }
-    if failed > 0 || progress.has_errors { 1 } else { 0 }
-}
-
-/// Installs the locked skills of one fetched source, and reports them.
-priv fn Context.restore_group(
-    mut ctx: Context, mut progress: RestoreProgress, group: RestoreGroup, move answer: Result<FetchedSource, bskills.core.Diag>, agents: Vec<str>, lock: bskills.lock.LockDocument, frozen: bool,
-) needs { CommandServices } {
-    let console = ctx.console.clone()
+/// Installs the locked skills of one fetched source, and says what became of each. With
+/// `frozen_lock`, nothing is installed that differs from that lock.
+priv fn restore_group(
+    console: bskills.ui.Console, host: bskills.agents.Host, mut checkouts: Checkouts, group: RestoreGroup, move answer: Result<FetchedSource, bskills.core.Diag>, agents: Vec<str>,
+    move frozen_lock: Option<bskills.lock.LockDocument>,
+) -> RestoreOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let palette = console.palette
     let source_text = palette.cyan(bskills.skills.sanitize_metadata(group.source))
     let via: Map<str, str> = Map.new()
@@ -219,46 +55,66 @@ priv fn Context.restore_group(
             // A source without any skill is an error of its own, not a list of missing names.
             let any: Result<Vec<SourceSkill>, bskills.core.Diag> = try fetched.select_skills([])
             if any is .Err(nothing) {
-                ctx.checkouts.release(move fetched)
+                checkouts.release(move fetched)
                 SourceInstallResult { error: .Some(nothing.clone()) }
             } else {
                 selection = group.select(fetched)
                 if group.pinned { fetched.origin.parsed.git_ref = group.git_ref.clone() }
-                install_from_source(ctx.console, ctx.host, mut ctx.checkouts, move fetched, selection.selected, SourceInstallOptions {
-                    agents: agents.clone(), subagents: group.subagents.clone(), mode: group.mode, via, record_lock: false,
-                    frozen_lock: if frozen { .Some(lock.clone()) } else { .None },
+                install_from_source(console, host, mut checkouts, move fetched, selection.selected, SourceInstallOptions {
+                    agents: agents.clone(), subagents: group.subagents.clone(), mode: group.mode, via, record_lock: false, frozen_lock,
                 })
             }
         },
     }
-    let error = result.error.clone()
-    if error is .Some(e) {
-        console.log_error("Failed to restore ${ctx.skill_names_text(group.names())} from ${source_text}: ${e.why}")
-        for name in group.names() { progress.failed_names.push(name.clone()) }
-        return
+    let outcome = RestoreOutcome { }
+    if result.error is .Some(e) {
+        console.log_error("Failed to restore ${skill_names_text(palette, group.names())} from ${source_text}: ${e.why}")
+        outcome.failed_names = group.names()
+        return outcome
     }
 
     for item in result.lock_entries {
         let entry = item.entry.clone()
         // The mode of this run is not what the lock asks for.
         entry.copied = if group.entry(item.name) is .Some(locked) { locked.copied } else { false }
-        progress.lock_entries.push(bskills.lock.NamedLocalEntry { name: item.name.clone(), entry })
+        outcome.lock_entries.push(bskills.lock.NamedLocalEntry { name: item.name.clone(), entry })
     }
     for moved in selection.moved {
-        console.log_info("${ctx.skill_names_text([moved.name.clone()])} moved to ${palette.dim(bskills.skills.sanitize_metadata(moved.skill_path))}")
+        console.log_info("${skill_names_text(palette, [moved.name.clone()])} moved to ${palette.dim(bskills.skills.sanitize_metadata(moved.skill_path))}")
     }
-    progress.restored += result.installed.len()
-    if result.installed.len() > 0 { console.log_success("Restored ${ctx.skill_names_text(result.installed)}") }
+    outcome.restored = result.installed.len()
+    if result.installed.len() > 0 { console.log_success("Restored ${skill_names_text(palette, result.installed)}") }
     if selection.missing.len() > 0 {
-        console.log_error("${ctx.skill_names_text(selection.missing)} not found in ${source_text}")
-        for name in selection.missing { progress.failed_names.push(name.clone()) }
+        console.log_error("${skill_names_text(palette, selection.missing)} not found in ${source_text}")
+        outcome.failed_names.append_cloned(selection.missing)
     }
     for name in selection.ambiguous {
-        console.log_error("Cannot restore ${ctx.skill_names_text([name.clone()])} from ${source_text}: more than one skill in the source has that name")
-        progress.failed_names.push(name.clone())
+        console.log_error("Cannot restore ${skill_names_text(palette, [name.clone()])} from ${source_text}: more than one skill in the source has that name")
+        outcome.failed_names.push(name.clone())
     }
     for failure in result.failed { console.log_error(failure) }
-    if result.failed.len() > 0 { progress.has_errors = true }
+    if result.failed.len() > 0 { outcome.has_errors = true }
+    outcome
+}
+
+/// Writes the restored skills to the lock, and the commits of the `current` ones that lack one.
+/// Answers `false` when the lock could not be written.
+pub fn record_restored(
+    console: bskills.ui.Console, host: bskills.agents.Host, github: bskills.sources.GitHubApi, policy: bskills.config.RuntimePolicy, mut checkouts: Checkouts,
+    entries: Vec<bskills.lock.NamedLocalEntry>, current: Vec<str>,
+) -> bool needs { FetchServices } {
+    let palette = console.palette
+    // One write for the whole restore.
+    let written: Result<(), bskills.core.Diag> = try write_project_lock(host.cwd, entries)
+    if written is .Err(error) { console.log_error("Failed to update skills-lock.json: ${palette.format_diag(error)}") }
+    try {
+        let pinned = pin_project_skill_commits(console, host, github, policy, mut checkouts, current)?
+        if pinned > 0 { console.log_info("Recorded the installed commit for ${skill_count_text(palette, pinned)} in skills-lock.json") }
+    } catch {
+        std.sys.IoError { kind, path } => console.log_warn("Could not record installed commits: ${io_diag(kind, path).why}"),
+        d => console.log_warn("Could not record installed commits: ${palette.format_diag(d)}"),
+    }
+    written is .Ok(_)
 }
 
 /// Whether `install_path` is a link of its own to the shared copy, and not the shared copy itself
@@ -273,25 +129,28 @@ priv fn links_to_shared_copy(install_path: str, shared_path: str) -> bool needs 
 
 /// Adds the agent links or copies that are missing for skills that are already installed. Answers
 /// `false` when one failed.
-priv fn Context.link_installed_skills(ctx: Context, names: Vec<str>, lock: bskills.lock.LockDocument, agents: Vec<str>, override_mode: Option<bskills.agents.InstallMode>) -> bool
+priv fn link_installed_skills(
+    console: bskills.ui.Console, host: bskills.agents.Host, roots: bskills.sources.CloneRoots, names: Vec<str>, lock: bskills.lock.LockDocument, agents: Vec<str>,
+    override_mode: Option<bskills.agents.InstallMode>,
+) -> bool
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { bskills.core.Diag } {
     let all_linked = true
     for name in names {
         let .Some(entry) = lock.local_entry(name) else { continue }
-        let shared = bskills.agents.get_canonical_path(name, false, ctx.host)?
+        let shared = bskills.agents.get_canonical_path(name, false, host)?
         let mode = override_mode ?? (if entry.copied { bskills.agents.InstallMode.Copy } else { bskills.agents.InstallMode.Symlink })
         for target in project_placement(agents, mode, entry.subagents.clone() ?? []).targets {
             let .Some(spec) = bskills.agents.get_agent(target.agent) else { continue }
-            let path = bskills.agents.get_install_path(name, spec, false, ctx.host, target.subagent)?
+            let path = bskills.agents.get_install_path(name, spec, false, host, target.subagent)?
             // A link of the user to some other folder stays.
             if (std.sys.Fs.exists(path) ?? false) && !(mode == .Copy && links_to_shared_copy(path, shared)) { continue }
             let skill = bskills.core.Skill { name: name.clone(), description: "", path: shared.clone() }
-            let result = bskills.agents.install_skill_for_agent(skill, spec, ctx.host, bskills.agents.InstallOptions {
-                mode, subagent: target.subagent.clone(), create_missing_agent_root: true, clones: ctx.checkouts.roots.clone(),
+            let result = bskills.agents.install_skill_for_agent(skill, spec, host, bskills.agents.InstallOptions {
+                mode, subagent: target.subagent.clone(), create_missing_agent_root: true, clones: roots.clone(),
             })
-            for warning in result.warnings { ctx.console.warn(warning) }
+            for warning in result.warnings { console.warn(warning) }
             if !result.succeeded() {
-                ctx.console.log_error("Failed to link ${ctx.skill_names_text([name.clone()])} to ${spec.display_name}: ${result.error() ?? "Unknown error"}")
+                console.log_error("Failed to link ${skill_names_text(console.palette, [name.clone()])} to ${spec.display_name}: ${result.error() ?? "Unknown error"}")
                 all_linked = false
             }
         }

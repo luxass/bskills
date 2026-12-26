@@ -1,0 +1,164 @@
+/// The options of `update` and `check`.
+namespace bskills.commands
+
+/// What the command line asks for. Upstream's `UpdateCheckOptions`.
+@derive(Eq, Show)
+pub struct UpdateOptions {
+    pub global: bool = false,
+    pub project: bool = false,
+    pub yes: bool = false,
+    pub prune: bool = false,
+    pub discover: bool = false,
+    pub bypass_audit: bool = false,
+    pub audit: bool = false,
+    pub json: bool = false,
+    pub source: Option<str> = .None,
+    pub skills: Vec<str> = [],
+}
+
+/// `update` carries out what it finds. `check` only says it.
+@derive(Eq, Show, Copy)
+pub enum UpdateMode { Check, Apply }
+
+/// The word for the mode in messages and hints.
+pub fn UpdateMode.verb(mode: UpdateMode) -> str { if mode is .Check { "check" } else { "update" } }
+
+pub fn update_command() -> CommandSpec {
+    CommandSpec {
+        name: "update",
+        aliases: ["upgrade"],
+        operands: "[skills...]",
+        group: .Updates,
+        summary: "Update skills to their latest versions",
+        options: [
+            switch_option(.Global, "Global skills only"),
+            switch_option(.Project, "Project skills only"),
+            switch_option(.Yes, "Skip scope prompt (auto-detect: project if in a project, else global)"),
+            single_value_option(.Source, "<source>", "a skill source", "Only check or update skills from this lock source"),
+            switch_option(.Prune, "Remove verified project skills deleted upstream (update only)"),
+            switch_option(.Discover, "Install new skills from tracked Git sources (update only)"),
+            switch_option(.Audit, "Run skills.sh security audit checks (overrides audit: false)"),
+            switch_option(.BypassAudit, "Skip skills.sh security audit checks"),
+            switch_option(.Json, "Output check or update results as JSON (update requires -y)"),
+            no_telemetry_option(),
+            no_config_option(),
+        ],
+        examples: [
+            example("update"),
+            example("update my-skill", "update a single skill"),
+            example("update -g", "update global skills only"),
+        ],
+    }
+}
+
+/// `check` reads the options of `update`, and then never asks, installs or removes anything.
+pub fn check_command() -> CommandSpec {
+    CommandSpec {
+        name: "check",
+        aliases: [],
+        summary: "Check for updates without installing them",
+        details: ["Also reports skills that were changed locally."],
+        examples: [example("check", "show what update would change")],
+        ..update_command()
+    }
+}
+
+pub fn parse_update_options(args: Vec<str>) -> UpdateOptions fails { bskills.core.Diag } {
+    let parsed = update_command().verify(args)?
+    UpdateOptions {
+        global: parsed.has(.Global),
+        project: parsed.has(.Project),
+        yes: parsed.has(.Yes),
+        prune: parsed.has(.Prune),
+        discover: parsed.has(.Discover),
+        bypass_audit: parsed.has(.BypassAudit),
+        audit: parsed.has(.Audit),
+        json: parsed.has(.Json),
+        source: parsed.first(.Source),
+        skills: parsed.positionals.clone(),
+    }
+}
+
+/// The options that `mode` leaves: `check` never asks, installs or removes anything.
+pub fn UpdateOptions.for_mode(move options: UpdateOptions, mode: UpdateMode) -> UpdateOptions {
+    if mode is .Check { UpdateOptions { yes: true, prune: false, discover: false, ..options } } else { options }
+}
+
+/// Whether the options pick some of the locked skills.
+pub fn UpdateOptions.has_filter(options: UpdateOptions) -> bool { options.skills.len() > 0 || options.source is .Some(_) }
+
+/// Whether to update global and project skills, in this order.
+@derive(Eq, Show, Copy)
+pub struct UpdateScope {
+    pub global: bool,
+    pub project: bool,
+}
+
+/// The name of the scope for telemetry.
+pub fn UpdateScope.id(scope: UpdateScope) -> str {
+    if scope.global && scope.project { "both" } else if scope.global { "global" } else { "project" }
+}
+
+/// The scope that the flags or the config name, or `.None` when neither does.
+pub fn UpdateOptions.named_scope(options: UpdateOptions, configured: Option<bskills.config.Scope>) -> Option<UpdateScope> {
+    if options.skills.len() > 0 {
+        // Both flags with names mean the global scope, as upstream.
+        if options.global { return .Some(UpdateScope { global: true, project: false }) }
+        return .Some(UpdateScope { global: !options.project, project: true })
+    }
+    if options.global || options.project { return .Some(UpdateScope { global: options.global, project: options.project }) }
+    let scope = configured ?? return .None
+    .Some(UpdateScope { global: scope is .Global, project: scope is .Project })
+}
+
+pub fn matches_skill_filter(name: str, filter: Vec<str>) -> bool {
+    if filter.len() == 0 { return true }
+    let lower = bskills.utils.to_lowercase(name)
+    filter.any({ pattern => bskills.utils.to_lowercase(pattern) == lower })
+}
+
+/// The wanted names, with a folder name such as `web-design` replaced by its lock key `Web Design`.
+/// An exact name wins, and a folder that two keys share matches neither.
+pub fn UpdateOptions.with_locked_names(options: UpdateOptions, names: Vec<str>) -> UpdateOptions {
+    let skills: Vec<str> = []
+    for input in options.skills {
+        if names.any({ name => matches_skill_filter(name, [input.clone()]) }) { skills.push(input.clone()); continue }
+        let folder = bskills.utils.nfc(bskills.utils.to_lowercase(input))
+        let matches: Vec<str> = [name.clone() for name in names if bskills.skills.sanitize_name(name) == folder]
+        skills.push(if matches.len() == 1 { matches[0].clone() } else { input.clone() })
+    }
+    UpdateOptions { skills, ..options.clone() }
+}
+
+/// One run of `update` or `check`: what was asked, and the settings of the run that it follows.
+pub struct UpdateJob {
+    /// As [[UpdateOptions.for_mode]] leaves them.
+    pub options: UpdateOptions,
+    pub mode: UpdateMode,
+    pub config: bskills.config.SkillsConfig = bskills.config.SkillsConfig { },
+    pub policy: bskills.config.RuntimePolicy = bskills.config.RuntimePolicy { },
+    /// The AI agent that runs this process, or `.None` for a person.
+    pub running_agent: Option<str> = .None,
+}
+
+/// The part of an [[UpdateJob]] for the global or the project scope. The functions that lead
+/// through a scope take all of it; the others take the field that they use.
+pub struct ScopeJob {
+    /// With the names as the lock of the scope has them.
+    pub options: UpdateOptions,
+    pub global: bool,
+    pub mode: UpdateMode,
+    pub config: bskills.config.SkillsConfig = bskills.config.SkillsConfig { },
+    pub policy: bskills.config.RuntimePolicy = bskills.config.RuntimePolicy { },
+    pub running_agent: Option<str> = .None,
+}
+
+/// The job for one scope, whose lock has the skills `locked_names`.
+pub fn UpdateJob.in_scope(job: UpdateJob, global: bool, locked_names: Vec<str>) -> ScopeJob {
+    ScopeJob {
+        options: job.options.with_locked_names(locked_names), global, mode: job.mode,
+        config: job.config.clone(), policy: job.policy.clone(), running_agent: job.running_agent.clone(),
+    }
+}
+
+pub fn ScopeJob.applies(job: ScopeJob) -> bool { job.mode is .Apply }

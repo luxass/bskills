@@ -1,6 +1,7 @@
 /// Restores skills from `skills-lock.json`: `bskills install`. With a source it
 /// works like `bskills add`, unless `lock_only` is set, as for the old `experimental_install`.
-/// Mirrors upstream's `src/commands/install.ts`; the restore is in `restore_from_lock.blood`.
+/// Mirrors upstream's `src/commands/install.ts`. `restore_plan.blood` decides what to restore, and
+/// `restore_from_lock.blood` restores it.
 namespace bskills.commands
 
 /// What the command line of `install` asks for.
@@ -53,30 +54,92 @@ pub fn parse_install_options(args: Vec<str>) -> InstallFromLockOptions fails { b
     }
 }
 
+/// Restores the project's skills from its lock file. A source that fails leaves the others alone and
+/// gives status 1.
 pub fn run_install(mut ctx: Context, args: Vec<str>, lock_only: bool) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
     if !lock_only && parse_add_options(args).sources.len() > 0 { return run_add(mut ctx, args)? }
     let options = parse_install_options(args)?
     ctx.load_config(args)?
     ctx.console.marks_warnings = true
-    ctx.restore_from_lock(options)?
+    let cwd = ctx.host.cwd.clone()
+    let frozen = options.frozen_lockfile ?? bskills.utils.is_ci()
+    let may_write = !frozen && !options.dry_run
+    let lock = if may_write { bskills.lock.read_and_migrate_local_lock(cwd)? } else { bskills.lock.read_local_lock(cwd)? }
+    if lock.skill_names().len() == 0 { return report_empty_lock(ctx.console, frozen) }
+    let agents = restore_agents(ctx.config, ctx.host, options.agents) catch {
+        d => {
+            ctx.console.log_error(ctx.console.palette.format_diag(d))
+            return 1
+        },
+    }
+
+    let plan = plan_restore(cwd, lock, agents, restore_mode(ctx.config, options.copy), options.force)
+    print_restore_plan(ctx.console, plan, lock.skill_names().len(), options.dry_run)
+    let outcome = RestoreOutcome { failed_names: plan.unrestorable.clone() }
+    if options.dry_run { print_restore_groups(ctx.console, plan.groups) }
+    else { outcome.add(restore_groups(ctx.console, ctx.host, ctx.github, ctx.policy, mut ctx.checkouts, plan, lock, frozen)?) }
+    if may_write && !record_restored(ctx.console, ctx.host, ctx.github, ctx.policy, mut ctx.checkouts, outcome.lock_entries, plan.current) { outcome.has_errors = true }
+    if plan.package_skills.len() > 0 {
+        // `sync` installs the locked skills that come from npm packages.
+        ctx.console.log_info("${skill_count_text(ctx.console.palette, plan.package_skills.len())} from node_modules")
+        let failure: Option<str> = .None
+        try {
+            let synced = ctx.sync_skills(SyncOptions { dry_run: options.dry_run, frozen_lockfile: .Some(frozen), yes: true, agents: plan.agents.clone(), copy: options.copy })?
+            if synced != 0 { outcome.has_errors = true }
+        } catch {
+            std.sys.IoError { kind, path } => failure = .Some(io_diag(kind, path).why),
+            d => failure = .Some(ctx.console.palette.format_diag(d)),
+        }
+        if failure is .Some(why) {
+            ctx.console.log_error("Failed to sync node_modules skills: ${why}")
+            outcome.failed_names.append_cloned(plan.package_skills)
+        }
+    }
+    finish_restore(ctx.console, outcome)
+}
+
+/// Tells that the lock has no skills, which is an error only for a frozen lock.
+priv fn report_empty_lock(console: bskills.ui.Console, frozen: bool) -> u8 needs { std.sys.Stdio } {
+    if frozen {
+        console.log_error("Cannot install with --frozen-lockfile because skills-lock.json is absent or has no skills")
+        return 1
+    }
+    console.log_warn("No project skills found in skills-lock.json")
+    console.log_info("Add project-level skills with ${console.palette.cyan("bskills add <package>")} (without ${console.palette.cyan("-g")})")
+    0
 }
 
 /// The agents to restore for, without a question: the `requested` ones, else the default of the
 /// config, else the last choice of `add`, else the installed ones. The universal agents come along.
-pub fn Context.restore_agents(ctx: Context, requested: Vec<str>) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
+pub fn restore_agents(config: bskills.config.SkillsConfig, host: bskills.agents.Host, requested: Vec<str>) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
     let known = bskills.agents.get_agent_ids()
-    if requested.contains("*") { return allowed_agents(ctx.config, known) }
-    let defaults: Vec<str> = if ctx.config.agents is .Some(rules) { rules.default.clone() ?? [] } else { [] }
+    if requested.contains("*") { return allowed_agents(config, known) }
+    let defaults: Vec<str> = if config.agents is .Some(rules) { rules.default.clone() ?? [] } else { [] }
     let chosen: Vec<str> = []
     if requested.len() > 0 {
-        validate_requested_agents(ctx.config, requested)?
+        validate_requested_agents(config, requested)?
         chosen = requested.clone()
     } else if defaults.len() > 0 {
-        chosen = allowed_agents(ctx.config, defaults)
+        chosen = allowed_agents(config, defaults)
     } else {
         chosen = [id.clone() for id in remembered_agents() ?? [] if known.contains(id)]
-        if chosen.len() == 0 { chosen = bskills.agents.detect_installed_agents(ctx.host) }
-        chosen = allowed_agents(ctx.config, chosen)
+        if chosen.len() == 0 { chosen = bskills.agents.detect_installed_agents(host) }
+        chosen = allowed_agents(config, chosen)
     }
-    union_of(chosen, allowed_agents(ctx.config, bskills.agents.get_universal_agents()))
+    union_of(chosen, allowed_agents(config, bskills.agents.get_universal_agents()))
+}
+
+/// The mode that `--copy` or the config sets for all skills, or `.None` for the locked one.
+priv fn restore_mode(config: bskills.config.SkillsConfig, copy: bool) -> Option<bskills.agents.InstallMode> {
+    if copy { .Some(.Copy) } else { configured_install_mode(config.mode) }
+}
+
+/// Names the skills that failed, and answers the exit status.
+priv fn finish_restore(console: bskills.ui.Console, outcome: RestoreOutcome) -> u8 needs { std.sys.Stdio } {
+    let failed = outcome.failed_names.len()
+    if failed > 0 {
+        let prefix = if outcome.restored > 0 { "Restored ${bskills.ui.pluralize(outcome.restored, "skill")}; failed" } else { "Failed" }
+        console.log_error("${prefix} to restore ${bskills.ui.pluralize(failed, "skill")} from skills-lock.json: ${skill_names_text(console.palette, outcome.failed_names)}")
+    }
+    if failed > 0 || outcome.has_errors { 1 } else { 0 }
 }

@@ -1,0 +1,119 @@
+/// Fetches the repositories of locked Git skills: a file list from the GitHub API where that can
+/// answer, a clone otherwise. Mirrors that part of upstream's `src/commands/update/update.ts`.
+namespace bskills.commands
+
+/// What a fetch of one group gave.
+pub enum SourceCheckout {
+    /// The pinned commit is still the newest.
+    Unchanged
+    MissingUrl
+    FetchFailed
+    /// The file list from the GitHub API. `root_hash` is the tree of the root folder, when the list
+    /// cannot tell it.
+    Tree { tree: bskills.sources.RepoTree, root_hash: Option<str> }
+    /// A clone in the folder `dir`, and why the API was not enough, to tell the user.
+    Clone { dir: str, note: Option<str> }
+}
+
+/// Fetches the groups, several at a time. `unchanged` holds the places of those that need no fetch.
+/// Every `Clone` must be given back with [[release_checkouts]].
+pub fn fetch_checkouts(
+    console: bskills.ui.Console, github: bskills.sources.GitHubApi, policy: bskills.config.RuntimePolicy, mut checkouts: Checkouts, groups: Vec<GitGroup>, global: bool, unchanged: Vec<u64>,
+) -> Vec<SourceCheckout> needs { FetchServices } {
+    let base = SourceFetcher.new(console, github, policy)
+    base.in_background = true
+    let env = environment_copy()
+    let places: Vec<u64> = [i for i in 0..groups.len() if !unchanged.contains(i)]
+    let limit = if groups.any({ group => !group.uses_tree_api }) { bskills.utils.fetch_concurrency() } else { bskills.utils.http_concurrency() }
+    let fetched = bskills.utils.map_concurrent(places, limit, { i: u64 => checkout_with_env(env, base, groups[i], global) })
+    let found: Vec<SourceCheckout> = [.Unchanged for _ in groups]
+    for at in 0..places.len() {
+        for warning in fetched[at].warnings { console.warn(warning) }
+        if fetched[at].checkout is .Clone { dir, .. } { checkouts.hold_dir(dir) }
+        found[places[at]] = fetched[at].checkout.clone()
+    }
+    found
+}
+
+/// Gives the clones among `found` back.
+pub fn release_checkouts(mut checkouts: Checkouts, found: Vec<SourceCheckout>) needs { std.sys.Env, std.sys.Fs } {
+    for checkout in found { if checkout is .Clone { dir, .. } { checkouts.release_dir(dir) } }
+}
+
+/// The places of the project groups whose pinned commit is still the newest and whose installed
+/// files match the lock. They need no clone.
+pub fn find_unchanged_groups(cwd: str, groups: Vec<GitGroup>, on_disk: Vec<str>) -> Vec<u64>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let places: Vec<u64> = []
+    for i in 0..groups.len() {
+        let group = groups[i]
+        let pin = std.text.ascii_lower_str(group.first().commit)
+        if group.clone_url is .None || !bskills.sources.is_commit_sha(pin) { continue }
+        if group.locked.any({ skill => std.text.ascii_lower_str(skill.commit) != pin }) { continue }
+        let is_ready = group.items.all({ item =>
+            item.hash != "" && on_disk.contains(item.name) && bskills.lock.locked_skill_state(item.hash, bskills.lock.installed_skill_dir(item.name, cwd)) == .Tracked
+        })
+        if is_ready { places.push(i) }
+    }
+    let env = environment_copy()
+    let heads = bskills.utils.map_concurrent(places, bskills.utils.http_concurrency(), { i: u64 => remote_head_with_env(env, groups[i]) })
+    [places[at] for at in 0..places.len() if heads[at] == .Some(std.text.ascii_lower_str(groups[places[at]].first().commit))]
+}
+
+/// A checkout with the warnings to print once all are done.
+priv struct FetchedCheckout {
+    priv checkout: SourceCheckout,
+    priv warnings: Vec<bskills.core.Diag> = [],
+}
+
+/// Runs in a task, which cannot use the environment of the process, so it gets a copy.
+priv fn checkout_with_env(env: std.sys.EnvMap, f: SourceFetcher, group: GitGroup, global: bool) -> FetchedCheckout
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Random, http.Client, std.tasks.Tasks } {
+    provide { std.sys.Env.Fixed(env.clone()), bskills.ui.FixedTty(80, 24) } {
+        let fetcher = f.clone()
+        let checkout: SourceCheckout = if global { checkout_global(mut fetcher, group) } else if group.clone_url is .Some(url) {
+            checkout_clone(mut fetcher, group, url, .None)
+        } else { .MissingUrl }
+        FetchedCheckout { checkout, warnings: fetcher.warnings }
+    }
+}
+
+/// Runs in a task, which cannot use the environment of the process, so it gets a copy.
+priv fn remote_head_with_env(env: std.sys.EnvMap, group: GitGroup) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    provide { std.sys.Env.Fixed(env.clone()) } { bskills.sources.remote_head_commit(group.clone_url ?? "", group.first().source.git_ref) }
+}
+
+/// Uses the GitHub API when it can answer for every locked path, and a clone otherwise.
+priv fn checkout_global(mut f: SourceFetcher, group: GitGroup) -> SourceCheckout needs { CommandServices } {
+    let source = group.first().source
+    let url = if source.source_url != "" { source.source_url.clone() } else { source.source.clone() }
+    if !group.uses_tree_api { return checkout_clone(mut f, group, url, .None) }
+    let found = f.github.fetch_repo_tree(source.source, source.git_ref, bskills.sources.github_host())
+    let .Some(tree) = found else { return checkout_clone(mut f, group, url, .Some("GitHub API unavailable; checking via Git clone")) }
+    let paths = tree_file_paths(tree)
+    for skill in group.locked {
+        if skill.source.skill_path != "" && resolve_tree_skill_path(paths, skill.source.skill_path) is .None {
+            return checkout_clone(mut f, group, url, .Some("Skill paths changed; resolving via Git clone"))
+        }
+    }
+    if !(group.items.any({ item => is_root_tree_lock(item) && item.commit != tree.sha && item.hash != tree.sha })) { return .Tree { tree, root_hash: .None } }
+    let .Some(dir) = clone_group(mut f, group, url) else { return .FetchFailed }
+    let root_hash = bskills.sources.git_tree_hash(dir, "SKILL.md")
+    remove_temp_dir(mut f.clones, dir)
+    .Tree { tree, root_hash }
+}
+
+priv fn checkout_clone(mut f: SourceFetcher, group: GitGroup, url: str, note: Option<str>) -> SourceCheckout needs { CommandServices } {
+    let .Some(dir) = clone_group(mut f, group, url) else { return .FetchFailed }
+    if !bskills.sources.fetch_submodules(f.clones, dir, bskills.sources.SubmoduleOptions { }, mut f.warnings) {
+        std.sys.Stdio.eprintln(bskills.sources.SUBMODULES_FAILED_WARNING)
+    }
+    .Clone { dir, note: note.clone() }
+}
+
+priv fn clone_group(mut f: SourceFetcher, group: GitGroup, url: str) -> Option<str> needs { CommandServices } {
+    let parsed = bskills.core.ParsedSource { kind: .Git, url: url.clone(), git_ref: group.first().source.git_ref.clone() }
+    try f.clone_source(parsed)
+}
+
+priv fn tree_file_paths(tree: bskills.sources.RepoTree) -> Vec<str> { [entry.path.clone() for entry in tree.entries if entry.kind is .Blob] }

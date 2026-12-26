@@ -1,0 +1,135 @@
+/// Updates or checks all skills of one scope. Mirrors `updateScopeSkills` of upstream's
+/// `src/commands/update/update.ts`.
+namespace bskills.commands
+
+/// One scope before its run: the lock, and the skills of it that the options ask for.
+pub struct ScopeInput {
+    pub job: ScopeJob,
+    pub lock: bskills.lock.LockDocument,
+    pub selected: Vec<LockedSkill>,
+}
+
+/// The selected skill `name`.
+pub fn ScopeInput.selected_skill(input: ScopeInput, name: str) -> Option<view LockedSkill> {
+    input.selected.get_view(input.selected.find_index({ skill => skill.name == name }) ?? return .None)
+}
+
+/// Reads the lock of one scope and selects the skills that `job` asks for.
+pub fn read_scope(cwd: str, job: UpdateJob, global: bool) -> ScopeInput needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag, std.sys.IoError } {
+    let lock = read_scope_lock(cwd, global)?
+    let scope_job = job.in_scope(global, lock.skill_names())
+    let selected = select_scope_skills(lock, global, scope_job.options)?
+    ScopeInput { job: scope_job, lock, selected }
+}
+
+/// The selected skills, sorted by how they are updated.
+priv struct ScopeWork {
+    sites: Vec<WellKnownGroup> = [],
+    downloads: Vec<LockedSkill> = [],
+    git_skills: Vec<LockedSkill> = [],
+    /// Global skills without a version to compare.
+    uncheckable: Vec<UncheckableSkill> = [],
+    /// Project skills that were locked before their path was recorded.
+    legacy: Vec<LockedSkill> = [],
+}
+
+priv fn ScopeWork.checkable_count(work: ScopeWork) -> u64 {
+    let site_skills: u64 = 0
+    for site in work.sites { site_skills += site.items.len() }
+    work.git_skills.len() + site_skills + work.downloads.len()
+}
+
+/// Sorts `selected` by the way to update.
+priv fn sort_scope_skills(selected: Vec<LockedSkill>, global: bool) -> ScopeWork {
+    let work = ScopeWork { }
+    for skill in selected {
+        let source = skill.source
+        let site_url = if global { source.source_base_url } else { source.source_url }
+        if source.source_type is .WellKnown && site_url != "" && skill.well_known_digest != "" {
+            let item = WellKnownUpdateItem {
+                name: skill.name.clone(), skill_name: skill.skill_name.clone(), digest: skill.well_known_digest.clone(), subagents: skill.subagents.clone(), copied: skill.copied,
+            }
+            if work.sites.find_index({ site => site.base_url == site_url }) is .Some(at) { work.sites[at].items.push(item) } else { work.sites.push(WellKnownGroup { base_url: site_url.clone(), items: [item] }) }
+        } else if source.source_type is .Download && source.source_url != "" {
+            work.downloads.push(skill.clone())
+        } else if global && (source.skill_path == "" || (skill.hash == "" && !skill.is_git())) {
+            work.uncheckable.push(UncheckableSkill { skill: skill.clone(), reason: uncheckable_reason(skill) })
+        } else if !global && source.skill_path == "" {
+            work.legacy.push(skill.clone())
+        } else { work.git_skills.push(skill.clone()) }
+    }
+    work
+}
+
+/// Checks the selected skills of one scope against their sources, and installs what is newer
+/// unless this is `check`. Answers what happened to each skill.
+pub fn update_scope(
+    mut console: bskills.ui.Console, host: bskills.agents.Host, mut github: bskills.sources.GitHubApi, mut checkouts: Checkouts, mut telemetry: bskills.utils.Telemetry, input: ScopeInput,
+) -> ScopeLog needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    let job = input.job
+    let lock = input.lock
+    let selected = input.selected
+    let log = ScopeLog { }
+    if (if job.global { lock.skill_names().len() == 0 } else { selected.len() == 0 }) {
+        if !job.options.has_filter() { print_nothing_to_update(console, job.global) }
+        return log
+    }
+    let work = sort_scope_skills(selected, job.global)
+    for item in work.uncheckable { log.record_skipped(item.skill.name, item.reason) }
+    for skill in work.legacy { log.record_skipped(skill.name, "Installed before skillPath tracking") }
+    if !job.global {
+        log.considered = selected.len()
+        if work.checkable_count() == 0 {
+            say_dim(console, "No project skills can be updated in place.")
+            print_legacy_project_skills(console, work.legacy, std.path.host_flavor())
+            return log
+        }
+        print_project_agents(console, host.cwd)
+        say_text(console, "Checking ${work.checkable_count()} skill(s)…")
+        console.print_line()
+    }
+
+    let sites_changed = update_site_skills(mut console, host, github, mut checkouts, mut telemetry, job, mut log, work.sites, lock)?
+    let quiet_sites = log.updated_count == 0 && log.failed_count == 0
+    let current_downloads = update_download_skills(console, host, github, mut checkouts, job, mut log, work.downloads, lock)?
+    // The installs above wrote to the project lock.
+    let current_lock = if job.global { lock.clone() } else { read_scope_lock(host.cwd, false)? }
+    let git = update_git_skills(mut console, host, mut github, mut checkouts, mut telemetry, job, mut log, work.git_skills, current_lock)?
+
+    if !job.global {
+        clean_updated_legacy_links(host, job, log)?
+        let up_to_date = current_downloads + git.up_to_date
+        if up_to_date > 0 {
+            if git.printed_notice { console.print_line() }
+            if up_to_date == work.git_skills.len() + work.downloads.len() && quiet_sites { say_text(console, "✓ All project skills are up to date") }
+            else { say_dim(console, "${up_to_date} project skill(s) already up to date") }
+        }
+        print_legacy_project_skills(console, work.legacy, std.path.host_flavor())
+        return log
+    }
+
+    if work.git_skills.len() > 0 && !console.json { std.sys.Stdio.write_out(bskills.ui.clear_line())? }
+    let checked = work.checkable_count() + work.uncheckable.len()
+    if checked == 0 {
+        if !job.options.has_filter() { say_dim(console, "No global skills to check.") }
+        return log
+    }
+    log.considered = checked
+    if git.global_updates.len() == 0 {
+        let is_all_current = !sites_changed && current_downloads == work.downloads.len() && work.uncheckable.len() == 0 && log.failed_count == 0
+        if is_all_current { say_text(console, "✓ All global skills are up to date") }
+    } else if job.applies() {
+        install_global_updates(mut console, host, mut github, mut checkouts, telemetry, job, mut log, current_lock, git.global_updates)?
+    } else {
+        report_updates(console, mut log, git.global_updates)
+    }
+    clean_updated_legacy_links(host, job, log)?
+    print_uncheckable_skills(console, work.uncheckable, std.path.host_flavor())
+    log
+}
+
+/// Unlinks the symlinks in legacy agent folders that lead to the shared copies of updated skills.
+priv fn clean_updated_legacy_links(host: bskills.agents.Host, job: ScopeJob, log: ScopeLog) needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag, std.sys.IoError } {
+    if !job.applies() { return }
+    let _ = cleanup_legacy_skill_dirs(host, log.updated_names, job.global)?
+}

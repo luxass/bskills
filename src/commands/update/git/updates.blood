@@ -1,0 +1,265 @@
+/// Updates the skills that came from Git repositories: fetches each repository once, compares it
+/// with the lock, and reports or installs what its plan holds.
+namespace bskills.commands
+
+/// What checking the repositories gave, besides the reports.
+pub struct GitUpdates {
+    /// The global skills to install again. Their sources are fetched once more, each for its skill,
+    /// so they wait until every repository is checked.
+    pub global_updates: Vec<SkillUpdate> = [],
+    /// How many project skills are up to date.
+    pub up_to_date: u64 = 0,
+    /// Something was printed about a source, so a blank line follows.
+    pub printed_notice: bool = false,
+}
+
+/// Checks every repository of `items`. Project skills are installed at once; global updates are
+/// collected in the answer.
+pub fn update_git_skills(
+    mut console: bskills.ui.Console, host: bskills.agents.Host, mut github: bskills.sources.GitHubApi, mut checkouts: Checkouts, mut telemetry: bskills.utils.Telemetry,
+    job: ScopeJob, mut log: ScopeLog, items: Vec<LockedSkill>, lock: bskills.lock.LockDocument,
+) -> GitUpdates needs { CommandServices } fails { bskills.core.Diag } {
+    let updates = GitUpdates { }
+    if items.len() == 0 { return updates }
+    let on_disk = installed_skill_names(host, job.global)
+    let groups = group_git_skills(job, items, lock)
+    let unchanged: Vec<u64> = if job.global || job.options.discover { [] } else { find_unchanged_groups(host.cwd, groups, on_disk) }
+    print_fetching(console, if job.global { groups.len() } else { groups.count({ group => group.clone_url is .Some(_) }) - unchanged.len() })
+    let fetched = fetch_checkouts(console, github, job.policy, mut checkouts, groups, job.global, unchanged)
+    defer release_checkouts(mut checkouts, fetched)
+    let planner = PlacementPlanner { global: job.global }
+    for at in 0..groups.len() {
+        update_git_group(mut console, host, mut github, mut checkouts, mut telemetry, job, mut log, mut planner, mut updates, lock, on_disk, groups[at], fetched[at]) catch {
+            std.sys.IoError { kind, path } => fail io_diag(kind, path),
+            _ => ?,
+        }
+    }
+    updates
+}
+
+/// Says what one fetched repository has, and installs it for a project.
+priv fn update_git_group(
+    mut console: bskills.ui.Console, host: bskills.agents.Host, mut github: bskills.sources.GitHubApi, mut checkouts: Checkouts, mut telemetry: bskills.utils.Telemetry,
+    job: ScopeJob, mut log: ScopeLog, mut planner: PlacementPlanner, mut updates: GitUpdates, lock: bskills.lock.LockDocument, on_disk: Vec<str>, group: GitGroup, checkout: SourceCheckout,
+) needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    let label = group.first().source_label(job.global)
+    if console.json { label = sanitize_json_source(label) ?? "[redacted]" }
+    let fail_reason = if label == "[redacted]" { "Failed to check skill source" } else { "Failed to check skills from ${label}" }
+    if job.global && !(checkout is .Unchanged) { print_checking_source(console, label) }
+    match checkout {
+        .Unchanged => updates.up_to_date += group.items.len(),
+        .MissingUrl => {
+            for item in group.items { log.record_failed(item.name, "Lock file is missing sourceUrl for this generic Git source") }
+            say_dim(console, "✗ Cannot update ${label}: skills-lock.json is missing sourceUrl for this generic Git source")
+        },
+        .FetchFailed => {
+            for item in group.items { log.record_failed(item.name, fail_reason) }
+            say_fetch_failure(console, job.global, label)
+        },
+        .Tree { tree, root_hash } => {
+            let plan = plan_tree_group(on_disk, group, tree, root_hash)
+            collect_global_plan(host.cwd, job, lock, mut updates, plan)?
+            if !job.options.discover { print_new_skills_tip(console, label, find_new_tree_skills(mut github, tree, group.first(), lock, on_disk), true) }
+        },
+        .Clone { dir, note } => {
+            if note is .Some(text) { console.print_line("  ${console.palette.start_dim()}${text}${console.palette.reset()}") }
+            // A failure before the locked skills are matched with the clone says nothing about them.
+            let compared: Result<ComparedClone, bskills.core.Diag> = try compare_clone(mut console, host, github, mut telemetry, job, mut log, lock, group, label, dir)
+            match compared {
+                .Err(error) => report_clone_failure(console, job.global, mut log, group, label, fail_reason, error, false)?,
+                .Ok(clone) => {
+                    if !job.global && (clone.resolution.deleted.len() > 0 || clone.resolution.ambiguous.len() > 0) { updates.printed_notice = true }
+                    let done: Result<(), bskills.core.Diag> = try update_from_clone(mut console, host, mut github, mut checkouts, telemetry, job, mut log, mut planner, mut updates, lock, on_disk, group, clone)
+                    if done is .Err(error) { report_clone_failure(console, job.global, mut log, group, label, fail_reason, error, true)? }
+                },
+            }
+        },
+    }
+}
+
+priv fn say_fetch_failure(console: bskills.ui.Console, global: bool, label: str) needs { std.sys.Stdio } {
+    if global { say_failure(console, "Failed to check skills from ${label}") } else { say_dim(console, "✗ Failed to check for deleted skills from ${label}") }
+}
+
+/// Keeps the updates of a global plan for later, and corrects the paths that only the lock spells
+/// in another way.
+priv fn collect_global_plan(cwd: str, job: ScopeJob, lock: bskills.lock.LockDocument, mut updates: GitUpdates, move plan: SourcePlan)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bskills.core.Diag, std.sys.IoError } {
+    if job.applies() {
+        for (name, skill_path) in plan.path_fixes { update_lock_entry(cwd, lock, name, true, LockChange { skill_path: skill_path.clone() })? }
+    }
+    updates.global_updates.append_move(plan.updates)
+}
+
+/// Finds the skills of the clone in `dir`, matches the locked ones with them, and handles those
+/// that the source deleted. Under a commit policy, `update` first checks the commit.
+priv fn compare_clone(
+    mut console: bskills.ui.Console, host: bskills.agents.Host, github: bskills.sources.GitHubApi, mut telemetry: bskills.utils.Telemetry,
+    job: ScopeJob, mut log: ScopeLog, lock: bskills.lock.LockDocument, group: GitGroup, label: str, dir: str,
+) -> ComparedClone needs { CommandServices } fails { bskills.core.Diag } {
+    try {
+        let first = group.first()
+        if job.applies() && bskills.security.commit_policy(job.policy.git) is .Some(_) {
+            let url = group.clone_url.clone() ?? (if first.source.source_url != "" { first.source.source_url.clone() } else { first.source.source.clone() })
+            let fetcher = SourceFetcher.new(console, github, job.policy)
+            let _ = fetcher.checked_commit(dir, url)?
+        }
+        let found = find_clone_skills(console, job, group, dir)?
+        let names: Vec<str> = [skill.name.clone() for skill in group.locked]
+        let resolution = resolve_locked_locations(lock, names, job.global, found.locations)
+        report_ambiguous(console, mut log, label, resolution.ambiguous)
+        handle_deletions(mut console, host, github, mut telemetry, job, mut log, label, resolution.deleted, .Some(lock.clone()), if job.global { .None } else { .Some(dir.clone()) })?
+        let commit: Option<str> = if !job.global || job.options.discover { bskills.sources.head_commit(dir) } else { .None }
+        ComparedClone { dir: dir.clone(), label: label.clone(), first: first.to_owned(), found, resolution, commit }
+    } catch {
+        std.sys.IoError { kind, path } => fail io_diag(kind, path),
+        d => fail d,
+    }
+}
+
+/// The skills of the clone, with their warnings printed. Only a full search can find moved and new
+/// skills, and a project that has all its skills in place needs none.
+priv fn find_clone_skills(console: bskills.ui.Console, job: ScopeJob, group: GitGroup, dir: str) -> CloneSkills
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { bskills.core.Diag, std.sys.IoError } {
+    let warnings: Vec<bskills.core.Diag> = []
+    let in_place: Option<CloneSkills> = if job.global || job.options.discover { .None } else { read_locked_skills(dir, group.locked, mut warnings) }
+    for warning in warnings { console.warn(warning) }
+    if in_place is .Some(found) { return found }
+    let search_warnings: Vec<bskills.core.Diag> = []
+    let found = discover_clone_skills(dir, group.locked, group.has_content_hashes, mut search_warnings)?
+    for warning in search_warnings { console.warn(warning) }
+    found
+}
+
+/// Says or installs what the clone has: new skills first, then the plan of the locked ones.
+priv fn update_from_clone(
+    mut console: bskills.ui.Console, host: bskills.agents.Host, mut github: bskills.sources.GitHubApi, mut checkouts: Checkouts, telemetry: bskills.utils.Telemetry,
+    job: ScopeJob, mut log: ScopeLog, mut planner: PlacementPlanner, mut updates: GitUpdates, lock: bskills.lock.LockDocument, on_disk: Vec<str>, group: GitGroup, clone: ComparedClone,
+) needs { CommandServices } fails { bskills.core.Diag } {
+    try {
+        if clone.first.is_git() {
+            if job.options.discover { install_new_skills(console, host, checkouts.roots, job, mut planner, mut log, clone)? } else {
+                let names = new_clone_skill_names(clone, lock, on_disk, job.global)?
+                print_new_skills_tip(console, clone.label, names, job.global)
+                if names.len() > 0 { updates.printed_notice = true }
+            }
+        }
+        if job.global {
+            collect_global_plan(host.cwd, job, lock, mut updates, plan_global_clone(on_disk, group, clone)?)?
+            return
+        }
+        let plan = plan_project_clone(checkouts.roots, lock, on_disk, group, clone)
+        if job.applies() { install_project_plan(mut console, host, mut github, mut checkouts, telemetry, job, mut log, mut planner, lock, group, clone, plan)? }
+        else { report_updates(console, mut log, plan.updates) }
+        updates.up_to_date += plan.up_to_date
+    } catch {
+        std.sys.IoError { kind, path } => fail io_diag(kind, path),
+        d => fail d,
+    }
+}
+
+/// Carries out the plan of a project's clone: records the commits of skills that are current, and
+/// installs the others after their audit.
+priv fn install_project_plan(
+    mut console: bskills.ui.Console, host: bskills.agents.Host, mut github: bskills.sources.GitHubApi, mut checkouts: Checkouts, telemetry: bskills.utils.Telemetry,
+    job: ScopeJob, mut log: ScopeLog, mut planner: PlacementPlanner, lock: bskills.lock.LockDocument, group: GitGroup, clone: ComparedClone, plan: SourcePlan,
+) needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    if clone.commit is .Some(commit) {
+        let pins: Vec<bskills.lock.CommitPin> = []
+        for named in plan.unpinned {
+            if find_restorable_skill(console, github, job.policy, mut checkouts, clone.dir, named, commit) is .Some(_) {
+                pins.push(bskills.lock.CommitPin { name: named.name.clone(), entry: named.entry.clone(), commit: commit.clone() })
+            }
+        }
+        if pins.len() > 0 { let _ = bskills.lock.pin_local_commits(host.cwd, pins)? }
+    }
+    if plan.updates.len() == 0 { return }
+    let audited: Vec<bskills.core.Skill> = []
+    for update in plan.updates { if update.content is .Some(content) { audited.push(content.skill.clone()) } }
+    let flagged = audit_update_skills(console, mut github, job.policy, telemetry, [(bskills.sources.parse_source(group.clone_url ?? "")?, audited)], job.options.bypass_audit)
+    for update in plan.updates {
+        if !approve_flagged(mut console, job, update.skill.name, flagged)? { continue }
+        install_update(console, host, checkouts.roots, job, mut planner, mut log, lock, update, .Some(clone.commit.clone()))?
+    }
+}
+
+/// A refused commit and a source that cannot be read fail its skills; a blocked audit ends the run.
+/// `was_matched` says that the locked skills were matched with the clone before the failure.
+priv fn report_clone_failure(console: bskills.ui.Console, global: bool, mut log: ScopeLog, group: GitGroup, label: str, fail_reason: str, error: bskills.core.Diag, was_matched: bool)
+    needs { std.sys.Stdio } fails { bskills.core.Diag } {
+    if error.code == "SKILLS_AUDIT_BLOCKED" { fail error.clone() }
+    let policy_codes: Vec<str> = [
+        "SKILLS_COMMIT_METADATA_UNAVAILABLE", "SKILLS_VERIFICATION_UNSUPPORTED", "SKILLS_COMMIT_UNVERIFIED",
+        "SKILLS_VERIFICATION_UNAVAILABLE", "SKILLS_COMMIT_AGE_BLOCKED",
+    ]
+    if policy_codes.contains(error.code) {
+        let reason = failure_text(console.palette, error)
+        for item in group.items { log.record_failed(item.name, reason) }
+        say_dim(console, "✗ ${label}: ${reason}")
+        return
+    }
+    if global || !was_matched { for item in group.items { log.record_failed(item.name, fail_reason) } }
+    say_fetch_failure(console, global, label)
+}
+
+/// Fetches and installs the global skills that changed, each from its own folder where possible.
+pub fn install_global_updates(
+    mut console: bskills.ui.Console, host: bskills.agents.Host, mut github: bskills.sources.GitHubApi, mut checkouts: Checkouts, telemetry: bskills.utils.Telemetry,
+    job: ScopeJob, mut log: ScopeLog, lock: bskills.lock.LockDocument, updates: Vec<SkillUpdate>,
+) needs { CommandServices } fails { bskills.core.Diag } {
+    say_text(console, "Found ${updates.len()} global update(s)")
+    console.print_line()
+    let installable: Vec<SkillUpdate> = []
+    let requests: Vec<SourceRequest> = []
+    for update in updates {
+        let source = update.skill.source
+        let .Some(address) = source.global_install_source() else {
+            log.record_failed(update.skill.name, "Lock file is missing sourceUrl for this generic Git source")
+            say_failure(console, "Cannot update ${bskills.skills.sanitize_metadata(update.skill.name)}: lock file is missing sourceUrl for this generic Git source")
+            continue
+        }
+        let parsed = parse_locked_source(address, source.source_type)?
+        if source.locked_subpath() is .Some(subpath) { parsed.subpath = .Some(subpath) }
+        requests.push(SourceRequest { parsed, skills: [update.skill.source_name()], full_depth: source.uses_full_depth() })
+        installable.push(update.clone())
+    }
+    let fetched = fetch_sources(console, github, job.policy, mut checkouts, requests)
+    defer checkouts.release_all(move fetched)
+    install_refetched(mut console, host, mut github, checkouts.roots, telemetry, job, mut log, lock, installable, fetched) catch {
+        std.sys.IoError { kind, path } => fail io_diag(kind, path),
+        _ => ?,
+    }
+}
+
+/// A locked GitHub skill is always on github.com, whatever `GH_HOST` says.
+priv fn parse_locked_source(address: str, source_type: bskills.lock.LockedSourceType) -> bskills.core.ParsedSource needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
+    let host: Option<str> = if source_type is .Github { .Some("github.com") } else { .None }
+    bskills.sources.parse_source(address, bskills.sources.ParseOptions { github_host: host })?
+}
+
+/// Installs each global update from its own fetch, `fetched[i]` for `updates[i]`, after the audit.
+priv fn install_refetched(
+    mut console: bskills.ui.Console, host: bskills.agents.Host, mut github: bskills.sources.GitHubApi, roots: bskills.sources.CloneRoots, telemetry: bskills.utils.Telemetry,
+    job: ScopeJob, mut log: ScopeLog, lock: bskills.lock.LockDocument, updates: Vec<SkillUpdate>, fetched: Vec<Result<FetchedSource, bskills.core.Diag>>,
+) needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    let audited: Vec<(bskills.core.ParsedSource, Vec<bskills.core.Skill>)> = []
+    for at in 0..updates.len() {
+        let .Ok(source) = fetched[at] else { continue }
+        let item = updates[at].skill
+        let chosen: Option<Vec<SourceSkill>> = try source.select_skills([item.source_name()])
+        audited.push((source.origin.parsed.clone(), [item.named(found).skill.clone() for found in chosen ?? []]))
+    }
+    let flagged = audit_update_skills(console, mut github, job.policy, telemetry, audited, job.options.bypass_audit)
+    let planner = PlacementPlanner { global: true }
+    for at in 0..updates.len() {
+        let item = updates[at].skill
+        if !approve_flagged(mut console, job, item.name, flagged)? { continue }
+        let placement = plan_placement(console, host, job.config, job.running_agent, mut planner, .Some(item.name.clone()), [], item.copied)?
+        let outcome = install_fetched_skill(console, host, roots, fetched[at], item.name, item.skill_name, placement)
+        if outcome.installed.len() > 0 {
+            let commit: Option<str> = if fetched[at] is .Ok(source) { source.origin.commit.clone() } else { .None }
+            update_lock_entry(host.cwd, lock, item.name, true, LockChange { skill_path: updates[at].skill_path.clone(), hash: .Some(updates[at].hash.clone() ?? ""), commit: .Some(commit) })?
+        }
+        report_install(console, mut log, item.name, fetched_outcome(console.palette, outcome))
+    }
+}

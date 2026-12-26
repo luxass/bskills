@@ -65,7 +65,7 @@ test "omits unsafe Windows refresh commands when legacy lock names or sources co
             ("safe", project_entry("", "").replace("owner/repo", "owner/repo%COMSPEC%")),
         ])?
         let ctx = new_context([], "/project", "1.0.0")?
-        ctx.print_legacy_project_skills(locked_skills_of(bskills.lock.read_local_lock("/project")?, false), .Windows)
+        print_legacy_project_skills(ctx.console, locked_skills_of(bskills.lock.read_local_lock("/project")?, false), .Windows)
         let hints = lines_after(std.sys.Stdio.Capture.stdout_text()?, "To refresh: ")
         assert hints.len() == 3
         for hint in hints {
@@ -363,7 +363,7 @@ test "omits unsafe Windows update hints and falls back to a manual reinstall mes
         let entry = global_entry("", "", "", "other/repo")
         write_global_entries("/home/u", [("alpha", entry.clone()), ("evil$$x&calc", entry.clone()), ("--no-config", entry.clone()), ("badSource", entry.replace("https://github.com/other/repo.git", "C:\\\\skills\\\\$$x&calc"))])?
         let ctx = new_context([], "/project", "1.0.0")?
-        ctx.print_uncheckable_skills([UncheckableSkill { skill: skill.clone(), reason: uncheckable_reason(skill) } for skill in locked_skills_of(bskills.lock.read_global_lock()?, true)], .Windows)
+        print_uncheckable_skills(ctx.console, [UncheckableSkill { skill: skill.clone(), reason: uncheckable_reason(skill) } for skill in locked_skills_of(bskills.lock.read_global_lock()?, true)], .Windows)
         assert lines_after(std.sys.Stdio.Capture.stdout_text()?, "To update: ") == [
             "bskills add https://github.com/other/repo.git --skill alpha -g -y",
             "reinstall evil$$x&calc, --no-config manually; the source or skill name cannot be safely represented as a command.",
@@ -523,9 +523,13 @@ test "sanitizes terminal escape sequences in ambiguous and deleted skill notices
         write_lock_entries("/project", [("gone-${hidden}skill", project_entry("skills/gone/SKILL.md", "x")), ("dup-${hidden}skill", project_entry("skills/old-dup/SKILL.md", "x", "\"skillName\":\"dup\","))])?
         let ctx = new_context([], "/project", "1.0.0")?
         let lock = bskills.lock.read_local_lock("/project")?
-        let run = UpdateRun { options: UpdateOptions { yes: true }, global: false, check_only: false }
+        let job = ScopeJob { options: UpdateOptions { yes: true }, global: false, mode: .Apply }
+        let log = ScopeLog { }
+        let source = "owner/\x1b]0;pwned\x07\x1b[2Jrepo"
         let found: Vec<DiscoveredLocation> = [DiscoveredLocation { name: "dup", skill_path: "skills/dup-${at}/SKILL.md" } for at in ["a", "b"]]
-        let _ = ctx.check_deletions(mut run, "owner/\x1b]0;pwned\x07\x1b[2Jrepo", lock.skill_names(), lock, found, .None)?
+        let resolution = resolve_locked_locations(lock, lock.skill_names(), false, found)
+        report_ambiguous(ctx.console, mut log, source, resolution.ambiguous)
+        handle_deletions(mut ctx.console, ctx.host, ctx.github, mut ctx.telemetry, job, mut log, source, resolution.deleted, .Some(lock.clone()), .None)?
         let out = std.sys.Stdio.Capture.stdout_text()?
         for text in ["pwned", "\x1b]0;", "\x1b[2J", "\x07"] { assert !out.contains(text) }
         for text in ["owner/repo", "gone-skill", "dup-skill"] { assert out.contains(text) }

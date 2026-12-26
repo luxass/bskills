@@ -1,0 +1,134 @@
+/// The lock entries of a scope as updates read them, and what an update writes back.
+namespace bskills.commands
+
+/// A lock entry of either scope, with the fields that updates need. As in the lock, an empty text
+/// is a missing field.
+pub struct LockedSkill {
+    pub name: str,
+    pub source: UpdateSource,
+    /// The source's own name for a renamed skill.
+    pub skill_name: Option<str>,
+    pub commit: str,
+    /// `skillFolderHash` or `computedHash`.
+    pub hash: str,
+    pub well_known_digest: str,
+    /// Eve's subagents, for project skills only.
+    pub subagents: Vec<str> = [],
+    pub copied: bool,
+}
+
+pub fn LockedSkill.source_name(locked: LockedSkill) -> str { (locked.skill_name ?? locked.name).clone() }
+
+pub fn LockedSkill.is_git(locked: LockedSkill) -> bool { locked.source.source_type.is_git() }
+
+/// `source` under the locked name, when the lock says that it was renamed.
+pub fn LockedSkill.named(locked: LockedSkill, source: SourceSkill) -> SourceSkill {
+    if locked.skill_name is .Some(_) { source.renamed(locked.name) } else { source.clone() }
+}
+
+/// Names the repository and ref that the skill follows.
+pub fn LockedSkill.tracked_source_key(locked: LockedSkill) -> str {
+    let source = locked.source
+    "${source.source_type.id()}\n${if source.source_url != "" { source.source_url } else { source.source }}\n${source.git_ref ?? ""}"
+}
+
+/// What the user calls the source: the repository for a global skill, the URL for a project one.
+pub fn LockedSkill.source_label(locked: LockedSkill, global: bool) -> str {
+    if global || locked.source.source_url == "" { locked.source.source.clone() } else { locked.source.source_url.clone() }
+}
+
+pub fn LockedSkill.reinstall(skill: LockedSkill) -> ReinstallSkill {
+    ReinstallSkill { name: skill.name.clone(), skill_name: skill.skill_name.clone(), is_copy: skill.copied }
+}
+
+priv fn locked_skill_of(lock: bskills.lock.LockDocument, name: str, global: bool) -> Option<LockedSkill> {
+    let raw = lock.raw_entry(name) ?? return .None
+    if global {
+        let entry = bskills.lock.GlobalLockEntry.from_json(raw)
+        return .Some(LockedSkill {
+            name: name.clone(), source: UpdateSource.of_global(entry), skill_name: entry.skill_name, commit: entry.commit ?? "",
+            hash: entry.skill_folder_hash, well_known_digest: entry.well_known_digest ?? "", copied: entry.copied,
+        })
+    }
+    let entry = bskills.lock.LocalLockEntry.from_json(raw)
+    .Some(LockedSkill {
+        name: name.clone(), source: UpdateSource.of_local(entry), skill_name: entry.skill_name, commit: entry.commit ?? "",
+        hash: entry.computed_hash, well_known_digest: entry.well_known_digest ?? "", subagents: entry.subagents ?? [], copied: entry.copied,
+    })
+}
+
+priv fn locked_skills_of(lock: bskills.lock.LockDocument, global: bool) -> Vec<LockedSkill> {
+    let skills: Vec<LockedSkill> = []
+    for name in lock.skill_names() { if locked_skill_of(lock, name, global) is .Some(locked) { skills.push(locked) } }
+    skills
+}
+
+pub fn read_scope_lock(cwd: str, global: bool) -> bskills.lock.LockDocument needs { std.sys.Fs, std.sys.Env } fails { bskills.core.Diag, std.sys.IoError } {
+    if global { bskills.lock.read_global_lock()? } else { bskills.lock.read_local_lock(cwd)? }
+}
+
+/// The locked skills that `options` asks for. Local and npm skills of a project have no upstream.
+pub fn select_scope_skills(lock: bskills.lock.LockDocument, global: bool, options: UpdateOptions) -> Vec<LockedSkill>
+    needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
+    let selected: Vec<LockedSkill> = []
+    for skill in locked_skills_of(lock, global) {
+        if !global && skill.source.source_type is .NodeModules | .Local { continue }
+        if !matches_skill_filter(skill.name, options.skills) { continue }
+        if options.source is .Some(wanted) { if !matches_update_source(skill.source, wanted)? { continue } }
+        selected.push(skill.clone())
+    }
+    selected
+}
+
+/// The names of the skills that are installed in the scope.
+pub fn installed_skill_names(host: bskills.agents.Host, global: bool) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let found = bskills.agents.list_installed_skills(host, bskills.agents.detect_installed_agents(host), bskills.agents.ListOptions { global: .Some(global) })
+    [skill.name.clone() for skill in found.skills]
+}
+
+/// The project skills that `options` asks for whose files differ from the lock.
+pub fn find_modified_skills(host: bskills.agents.Host, lock: bskills.lock.LockDocument, options: UpdateOptions) -> Vec<str>
+    needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
+    let installed = bskills.agents.list_installed_skills(host, bskills.agents.detect_installed_agents(host), bskills.agents.ListOptions { global: .Some(false) })
+    let modified: Vec<str> = []
+    for skill in locked_skills_of(lock, false) {
+        if !matches_skill_filter(skill.name, options.skills) { continue }
+        if options.source is .Some(wanted) { if !matches_update_source(skill.source, wanted)? { continue } }
+        let folder = bskills.skills.sanitize_name(skill.name)
+        let dir = bskills.lock.installed_skill_dir(skill.name, host.cwd)
+        for found in installed.skills { if bskills.skills.sanitize_name(found.name) == folder { dir = found.path.clone() } }
+        if bskills.lock.locked_skill_state(skill.hash, dir) == .Modified { modified.push(skill.name.clone()) }
+    }
+    modified
+}
+
+/// What an update writes to a lock entry.
+pub struct LockChange {
+    pub skill_path: str,
+    pub hash: Option<str> = .None,
+    /// `.None` keeps the old commit, and `.Some(.None)` removes it.
+    pub commit: Option<Option<str>> = .None,
+}
+
+/// Writes `change` to the entry `name` of `lock` and leaves its other fields as they are.
+pub fn update_lock_entry(cwd: str, lock: bskills.lock.LockDocument, name: str, global: bool, move change: LockChange)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bskills.core.Diag, std.sys.IoError } {
+    let raw = lock.raw_entry(name) ?? return
+    if global {
+        let entry = bskills.lock.GlobalLockEntry.from_json(raw)
+        entry.skill_path = .Some(change.skill_path)
+        if change.hash is .Some(hash) { entry.skill_folder_hash = hash }
+        if change.commit is .Some(commit) { entry.commit = commit }
+        bskills.lock.add_to_global_lock([bskills.lock.NamedGlobalEntry { name: name.clone(), entry }])?
+        return
+    }
+    let entry = bskills.lock.LocalLockEntry.from_json(raw)
+    entry.skill_path = .Some(change.skill_path)
+    if change.hash is .Some(hash) { entry.computed_hash = hash }
+    if change.commit is .Some(commit) {
+        entry.commit = commit
+        // A clone gives the hash of the whole folder.
+        entry.hash_covers_skill_file = false
+    }
+    let _ = bskills.lock.add_to_local_lock(cwd, [bskills.lock.NamedLocalEntry { name: name.clone(), entry }])?
+}

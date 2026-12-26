@@ -1,0 +1,277 @@
+/// Finds skills that a tracked source has gained, and installs them with `--discover`. Mirrors that
+/// part of upstream's `src/commands/update/update.ts`.
+namespace bskills.commands
+
+/// The most names that the tip about new skills shows.
+priv const MAX_NEW_SKILL_NAMES: u64 = 5
+
+/// The most unknown skills whose names are read from GitHub for that tip.
+pub const MAX_TREE_TIP_CANDIDATES: u64 = 20
+
+/// What the lock says about one source.
+priv struct TrackedSource {
+    /// The different ways in which its skills are installed.
+    placements: Vec<str> = [],
+    /// Folder names that locked skills of any source have, and the source's own names.
+    names: Vec<str> = [],
+    /// Paths in the source.
+    paths: Vec<str> = [],
+}
+
+/// With `resolved`, the current paths of the locked skills, the source is matched by its URL.
+priv fn tracked_source(first: LockedSkill, lock: bskills.lock.LockDocument, global: bool, resolved: Option<Vec<str>>) -> TrackedSource {
+    let tracked = TrackedSource {}
+    if resolved is .Some(paths) { tracked.paths = paths.clone() }
+    for skill in locked_skills_of(lock, global) {
+        add_name(mut tracked.names, bskills.skills.sanitize_name(skill.name))
+        let is_same = if resolved is .Some(_) { skill.tracked_source_key() == first.tracked_source_key() } else {
+            skill.source.source == first.source.source && skill.source.git_ref == first.source.git_ref
+        }
+        if !is_same { continue }
+        add_name(mut tracked.names, bskills.skills.sanitize_name(skill.source_name()))
+        if skill.source.skill_path != "" { add_name(mut tracked.paths, skill.source.skill_path.replace("\\", "/")) }
+        let subagents = skill.subagents.clone()
+        subagents.sort()
+        add_name(mut tracked.placements, "${if skill.copied { "copy" } else { "default" }}\n${std.text.join(subagents, "\n")}")
+    }
+    tracked
+}
+
+priv fn count_of(names: Vec<str>, name: str) -> u64 { names.count({ other => other == name }) }
+
+priv fn folder_name_of(skill_path: str) -> str { std.path.file_name(std.path.parent(skill_path) ?? "") ?? "" }
+
+/// The names of the skills in `tree` that are neither locked nor installed. When a name cannot be
+/// read, its skill is left out.
+pub fn find_new_tree_skills(mut github: bskills.sources.GitHubApi, tree: bskills.sources.RepoTree, first: LockedSkill, lock: bskills.lock.LockDocument, on_disk: Vec<str>) -> Vec<str>
+    needs { CommandServices } {
+    let tracked = tracked_source(first, lock, true, .None)
+    if tracked.placements.len() > 1 { return [] }
+    let paths = bskills.sources.find_skill_md_paths(tree, "", [])
+    if paths.len() == 0 { return [] }
+    let locked_paths: Vec<str> = [bskills.utils.to_lowercase(path) for path in tracked.paths]
+    let known = tracked.names.clone()
+    for name in on_disk { add_name(mut known, bskills.skills.sanitize_name(name)) }
+    for path in tracked.paths {
+        let folder = folder_name_of(path)
+        if folder != "" { add_name(mut known, bskills.skills.sanitize_name(folder)) }
+    }
+    let shas: Map<str, str> = Map.new()
+    for entry in tree.entries { if entry.kind is .Blob && entry.mode != "120000" { shas.insert(entry.path.clone(), entry.sha.clone()) } }
+    let host = bskills.sources.github_host()
+
+    // As in a search of a clone, a public skill at the root hides the others.
+    for path in paths {
+        if !is_root_skill(path) { continue }
+        if locked_paths.contains("skill.md") { return [] }
+        let .Some(blob_sha) = shas.lookup(path) else { return [] }
+        let read = github.fetch_tree_skill_frontmatters(first.source.source, tree.branch, [bskills.sources.TreeSkillCandidate { path: path.clone(), blob_sha }], host)
+        let .Some(root) = read[0] else { return [] }
+        if !bskills.skills.is_internal_skill(.Some(root.metadata.clone())) {
+            return if known.contains(bskills.skills.sanitize_name(root.name)) { [] } else { [root.name.clone()] }
+        }
+        break
+    }
+
+    let has_project_lock = tree.entries.any({ entry => entry.kind is .Blob && entry.path == "skills-lock.json" })
+    let agent_dirs = bskills.agents.agent_project_skill_dirs()
+    let pending: Vec<bskills.sources.TreeSkillCandidate> = []
+    for path in paths {
+        if is_root_skill(path) || locked_paths.contains(bskills.utils.to_lowercase(path)) { continue }
+        if has_project_lock && agent_dirs.any({ dir => path.starts_with("${dir}/") }) { continue }
+        if known.contains(bskills.skills.sanitize_name(folder_name_of(path))) { continue }
+        let .Some(blob_sha) = shas.lookup(path) else { continue }
+        pending.push(bskills.sources.TreeSkillCandidate { path: path.clone(), blob_sha })
+        if pending.len() >= MAX_TREE_TIP_CANDIDATES { break }
+    }
+    if pending.len() == 0 { return [] }
+    let names: Vec<str> = []
+    for read in github.fetch_tree_skill_frontmatters(first.source.source, tree.branch, pending, host) {
+        if read is .Some(skill) { if !bskills.skills.is_internal_skill(.Some(skill.metadata.clone())) { names.push(skill.name.clone()) } }
+    }
+    let keys: Vec<str> = [bskills.skills.sanitize_name(name) for name in names]
+    [names[i].clone() for i in 0..names.len() if !known.contains(keys[i]) && count_of(keys, keys[i]) == 1]
+}
+
+pub fn print_new_skills_tip(console: bskills.ui.Console, source: str, new_skills: Vec<str>, global: bool) needs { std.sys.Stdio } {
+    if new_skills.len() == 0 { return }
+    let palette = console.palette
+    let names: Vec<str> = [bskills.skills.sanitize_metadata(name) for name in new_skills if bskills.skills.sanitize_metadata(name) != ""]
+    let shown: Vec<str> = [names[i].clone() for i in 0..names.len() if i < MAX_NEW_SKILL_NAMES]
+    let extra = if names.len() > shown.len() { ", and ${names.len() - shown.len()} more" } else { "" }
+    let listed = if shown.len() == 0 { "" } else { " ${std.text.join(shown, ", ")}${extra}" }
+    let indent = if global { "  " } else { "" }
+    let label = if new_skills.len() == 1 { "1 new skill available" } else { "${new_skills.len()} new skills available" }
+    if !global { console.print_line() }
+    console.print_line("${indent}${palette.start_dim()}${label} from ${bskills.skills.sanitize_metadata(source)}${if listed == "" { "" } else { ":" }}${palette.reset()}${listed}")
+    console.print_line("${indent}  ${palette.start_dim()}Tip: To install new skills, run${palette.reset()} ${palette.start_text()}bskills update ${if global { "-g" } else { "-p" }} --discover${palette.reset()}")
+}
+
+/// The skills in the clone that no lock entry tracks, by name or by path. With `--discover` the
+/// search gives its warnings and may fail; for the tip, a failed search finds nothing.
+priv fn untracked_clone_skills(clone: ComparedClone, tracked: TrackedSource, is_strict: bool, mut warnings: Vec<bskills.core.Diag>) -> Vec<bskills.core.Skill>
+    needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag, std.sys.IoError } {
+    // The same search as `add`.
+    let options = bskills.skills.DiscoverOptions { agent_skill_dirs: bskills.agents.agent_project_skill_dirs(), include_duplicate_names: true }
+    let searched: Option<bskills.skills.DiscoveredSkills> = if is_strict { .Some(bskills.skills.discover_skills(clone.dir, "", options)?) } else {
+        try { .Some(bskills.skills.discover_skills(clone.dir, "", options)?) } catch {
+            bskills.core.Diag { .. } => .None,
+            std.sys.IoError { .. } => .None,
+        }
+    }
+    let found = searched ?? return []
+    if is_strict { warnings.append_cloned(found.warnings) }
+    found.skills
+}
+
+priv fn TrackedSource.has(tracked: TrackedSource, clone_dir: str, skill: bskills.core.Skill) -> bool {
+    tracked.names.contains(bskills.skills.sanitize_name(skill.name)) || tracked.paths.contains(relative_skill_path(clone_dir, skill) ?? "")
+}
+
+/// The names for the tip about new skills in a clone: public skills that are neither tracked nor
+/// installed, whose name only one skill of the clone has.
+pub fn new_clone_skill_names(clone: ComparedClone, lock: bskills.lock.LockDocument, on_disk: Vec<str>, global: bool) -> Vec<str>
+    needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag, std.sys.IoError } {
+    let tracked = tracked_source(clone.first, lock, global, .Some(clone.resolved_paths()))
+    if tracked.placements.len() > 1 { return [] }
+    let silent: Vec<bskills.core.Diag> = []
+    let candidates = untracked_clone_skills(clone, tracked, false, mut silent)?
+    let real_root = bskills.utils.real_path(clone.dir)?
+    let keys: Vec<str> = [bskills.skills.sanitize_name(skill.name) for skill in candidates]
+    let installed: Vec<str> = [bskills.skills.sanitize_name(name) for name in on_disk]
+    let names: Vec<str> = []
+    for skill in candidates {
+        if skill.internal || tracked.has(clone.dir, skill) { continue }
+        let key = bskills.skills.sanitize_name(skill.name)
+        if !installed.contains(key) && count_of(keys, key) == 1 && is_skill_file_inside(real_root, skill.path, entry_file(skill)) { names.push(skill.name.clone()) }
+    }
+    names
+}
+
+/// `--discover`: installs the skills of the clone that the lock does not track, where the skills of
+/// the source already are, and locks them.
+pub fn install_new_skills(
+    console: bskills.ui.Console, host: bskills.agents.Host, roots: bskills.sources.CloneRoots, job: ScopeJob, mut planner: PlacementPlanner, mut log: ScopeLog, clone: ComparedClone,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bskills.core.Diag, std.sys.IoError } {
+    // Skills that this run installed from another ref of the source are tracked now.
+    let lock = read_scope_lock(host.cwd, job.global)?
+    let tracked = tracked_source(clone.first, lock, job.global, .Some(clone.resolved_paths()))
+    let warnings: Vec<bskills.core.Diag> = []
+    let candidates = untracked_clone_skills(clone, tracked, true, mut warnings)?
+    for warning in warnings { console.warn(warning) }
+    let real_root = bskills.utils.real_path(clone.dir)?
+    let placement = plan_placement(console, host, job.config, job.running_agent, mut planner, .None, clone.first.subagents, clone.first.copied)?
+    let all_keys: Vec<str> = [bskills.skills.sanitize_name(skill.name) for skill in clone.found.skills]
+    for skill in candidates {
+        if skill.internal || tracked.has(clone.dir, skill) { continue }
+        let refusal: Option<str> = if tracked.placements.len() > 1 { .Some("tracked skills from this source have different install placements") }
+            else if count_of(all_keys, bskills.skills.sanitize_name(skill.name)) != 1 { .Some("multiple discovered skills have the same install name") }
+            else if !is_skill_file_inside(real_root, skill.path, entry_file(skill)) { .Some("the source resolves outside the repository") }
+            else { occupied_reason(host, skill.name, placement)? }
+        if refusal is .Some(reason) { warn_skill_skipped(console, skill.name, reason); continue }
+        let skill_path = relative_skill_path(clone.dir, skill) ?? entry_file(skill)
+        let source = SourceSkill { skill: skill.clone() }
+        let hash: Option<str> = if job.global && clone.first.source.source_type is .Github { bskills.sources.git_tree_hash(clone.dir, skill_path) } else { try source_skill_hash(roots, source) }
+        let .Some(folder_hash) = hash else { warn_skill_skipped(console, skill.name, "the source content cannot be verified"); continue }
+        install_new_skill(console, host, roots, job.global, mut log, clone, source, placement, NewSkillLock { skill_path, hash: folder_hash })
+    }
+}
+
+/// Why the new skill `name` cannot go to `placement`: every place where any agent could already have
+/// it must be free.
+priv fn occupied_reason(host: bskills.agents.Host, name: str, placement: InstallPlacement) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
+    let writes: Vec<str> = [bskills.agents.get_canonical_path(name, placement.global, host)?]
+    for target in placement.targets {
+        let spec = bskills.agents.get_agent(target.agent) ?? continue
+        writes.push(bskills.agents.get_install_path(name, spec, placement.global, host, target.subagent)?)
+    }
+    let checks = writes.clone()
+    let folder = bskills.skills.sanitize_name(name)
+    for place in bskills.agents.agent_skills_dirs(placement.global, host) { checks.push(std.path.join(place.dir, folder)) }
+    if !placement.global {
+        for place in bskills.agents.get_all_subagent_skills_dirs(host.cwd) { checks.push(std.path.join(place.dir, folder)) }
+        let outside: Option<str> = .Some("an install path resolves outside the project or cannot be inspected")
+        let root = real_path_or_none(host.cwd) ?? return outside
+        for path in writes { if !has_project_parent(path, root) { return outside } }
+    }
+    for path in checks { if !(path_state(path) is .Missing) { return .Some("an install path already exists") } }
+    .None
+}
+
+/// What the lock gets for a new skill.
+priv struct NewSkillLock {
+    skill_path: str,
+    hash: str,
+}
+
+/// Installs and locks one new skill, and reports it. A failure skips the skill and the run goes on.
+priv fn install_new_skill(
+    console: bskills.ui.Console, host: bskills.agents.Host, roots: bskills.sources.CloneRoots, global: bool, mut log: ScopeLog, clone: ComparedClone, source: SourceSkill,
+    placement: InstallPlacement, locked: NewSkillLock,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let name = source.skill.name
+    let from = clone.first.source.source
+    let done: Result<InstallOutcome, bskills.core.Diag> = try { .Ok(write_new_skill(console, host, roots, global, clone, source, placement, locked)?) } catch {
+        std.sys.IoError { kind, path } => .Err(io_diag(kind, path)),
+        d => .Err(d),
+    }
+    match move done {
+        .Ok(outcome) => {
+            if outcome.ok {
+                console.print_line("  ${console.palette.start_text()}✓${console.palette.reset()} Installed new skill ${bskills.skills.sanitize_metadata(name)}")
+                log.updated_count += 1
+                log.record(SkillReport { name: name.clone(), status: .Updated, source: .Some(from.clone()) })
+                return
+            }
+            let lines = std.text.join(outcome.failed, "; ")
+            log.failed_count += 1
+            log.record(SkillReport { name: name.clone(), status: .Failed, detail: .Some(if lines == "" { "Installation failed" } else { lines }), source: .Some(from.clone()) })
+        },
+        .Err(error) => {
+            let detail = "installation or lock update failed: ${bskills.skills.sanitize_metadata(failure_text(console.palette, error))}"
+            warn_skill_skipped(console, name, detail)
+            log.failed_count += 1
+            log.record(SkillReport { name: name.clone(), status: .Failed, detail: .Some(detail), source: .Some(from.clone()) })
+        },
+    }
+}
+
+/// Writes the new skill to its targets and, when one of them has it, to the lock.
+priv fn write_new_skill(
+    console: bskills.ui.Console, host: bskills.agents.Host, roots: bskills.sources.CloneRoots, global: bool, clone: ComparedClone, source: SourceSkill, placement: InstallPlacement,
+    locked: NewSkillLock,
+) -> InstallOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bskills.core.Diag, std.sys.IoError } {
+    check_lock_writable(host.cwd, global)?
+    let outcome = target_outcome(install_to_targets(console, host, roots, [source.clone()], placement)?)
+    for line in outcome.failed { warn_skill_skipped(console, source.skill.name, bskills.skills.sanitize_metadata(line)) }
+    if outcome.ok { lock_new_skill(host.cwd, global, clone, source, locked)? }
+    outcome
+}
+
+/// Fails when the lock file is read-only, before any skill is copied.
+priv fn check_lock_writable(cwd: str, global: bool) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let path = if global { bskills.lock.global_lock_path() } else { bskills.lock.local_lock_path(cwd) }
+    let mode = std.sys.Fs.stat(path)?.mode
+    if mode != 0 && mode & 0o222 == 0 { fail std.sys.IoError { kind: .Denied, path } }
+}
+
+/// Locks a new skill with the source of the skills that led to it.
+priv fn lock_new_skill(cwd: str, global: bool, clone: ComparedClone, source: SourceSkill, locked: NewSkillLock)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bskills.core.Diag, std.sys.IoError } {
+    let first = clone.first
+    let name = source.skill.name.clone()
+    if global {
+        let plugin: Option<str> = if source.skill.plugin_names.len() > 0 { .Some(bskills.skills.sanitize_metadata(source.skill.plugin_names[0])) } else { .None }
+        bskills.lock.add_to_global_lock([bskills.lock.NamedGlobalEntry { name, entry: bskills.lock.GlobalLockEntry {
+            source: first.source.source.clone(), source_type: first.source.source_type.clone(), source_url: first.source.source_url.clone(), git_ref: first.source.git_ref.clone(),
+            commit: clone.commit.clone(), skill_path: .Some(locked.skill_path.clone()), skill_folder_hash: locked.hash.clone(), plugin_name: plugin, copied: first.copied,
+        } }])?
+        return
+    }
+    let _ = bskills.lock.add_to_local_lock(cwd, [bskills.lock.NamedLocalEntry { name, entry: bskills.lock.LocalLockEntry {
+        source: first.source.source.clone(), source_type: first.source.source_type.clone(), git_ref: first.source.git_ref.clone(),
+        source_url: if first.source.source_url == "" { .None } else { .Some(first.source.source_url.clone()) },
+        commit: clone.commit.clone(), skill_path: .Some(locked.skill_path.clone()), computed_hash: locked.hash.clone(),
+        subagents: if first.subagents.len() == 0 { .None } else { .Some(first.subagents.clone()) }, copied: first.copied,
+    } }])?
+}

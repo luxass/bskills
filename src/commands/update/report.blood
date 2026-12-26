@@ -1,0 +1,150 @@
+/// What an update did to each skill of a scope, and the lines that say so.
+namespace bskills.commands
+
+/// What happened to a skill, as `--json` names it.
+@derive(Eq, Show, Copy)
+pub enum UpdateStatus { Updated, Failed, Skipped, Outdated, Missing }
+
+pub fn UpdateStatus.id(status: UpdateStatus) -> str {
+    match status { .Updated => "updated", .Failed => "failed", .Skipped => "skipped", .Outdated => "outdated", .Missing => "missing" }
+}
+
+@derive(Eq, Show)
+pub struct SkillReport {
+    pub name: str,
+    pub status: UpdateStatus,
+    pub detail: Option<str> = .None,
+    /// Where a skill came from that was not installed before.
+    pub source: Option<str> = .None,
+    pub latest_hash: Option<str> = .None,
+    pub compare_url: Option<str> = .None,
+}
+
+/// What the run of one scope did. Skills without a report are up to date. The functions that
+/// decide never get it; those that carry a decision out add to it.
+pub struct ScopeLog {
+    pub reports: Vec<SkillReport> = [],
+    pub updated_count: u64 = 0,
+    pub failed_count: u64 = 0,
+    pub updated_names: Vec<str> = [],
+    /// How many skills `check` found an update for.
+    pub outdated_count: u64 = 0,
+    /// A deleted skill could not be removed, so the exit status is 1.
+    pub has_removal_error: bool = false,
+    /// How many skills the scope looked at.
+    pub considered: u64 = 0,
+}
+
+pub fn ScopeLog.report_of(log: ScopeLog, name: str) -> Option<view SkillReport> {
+    log.reports.get_view(log.reports.find_index({ report => report.name == name }) ?? return .None)
+}
+
+/// A failure stays a failure, also when a later step reports the skill again.
+pub fn ScopeLog.record(mut log: ScopeLog, move report: SkillReport) {
+    match log.reports.find_index({ old => old.name == report.name }) {
+        .Some(at) => { if log.reports[at].status != .Failed { log.reports[at] = report } },
+        .None => log.reports.push(report),
+    }
+}
+
+pub fn ScopeLog.record_failed(mut log: ScopeLog, name: str, detail: str) {
+    log.failed_count += 1
+    log.record(SkillReport { name: name.clone(), status: .Failed, detail: .Some(detail.clone()) })
+}
+
+pub fn ScopeLog.record_skipped(mut log: ScopeLog, name: str, detail: str) {
+    log.record(SkillReport { name: name.clone(), status: .Skipped, detail: .Some(detail.clone()) })
+}
+
+/// Records an update that `check` found, and says so unless the output is JSON.
+pub fn report_outdated(console: bskills.ui.Console, mut log: ScopeLog, move report: SkillReport) needs { std.sys.Stdio } {
+    log.outdated_count += 1
+    if !console.json {
+        say_text(console, "↑ ${bskills.skills.sanitize_metadata(report.name)} has an update")
+        if report.compare_url is .Some(url) { console.print_line("  Repository changes: ${url}") }
+    }
+    log.record(report)
+}
+
+/// What an install gave for one skill.
+pub struct InstallOutcome {
+    pub ok: bool,
+    /// One line for each agent.
+    pub failed: Vec<str> = [],
+    pub error: Option<str> = .None,
+}
+
+/// What writing one skill to its agents gave.
+pub fn target_outcome(results: Vec<TargetInstallResult>) -> InstallOutcome {
+    InstallOutcome {
+        ok: results.any({ r => r.result.succeeded() }),
+        failed: ["${r.agent_name()}: ${r.result.error() ?? "Unknown error"}" for r in results if !r.result.succeeded()],
+    }
+}
+
+/// What installing a skill of a source that was fetched again gave.
+pub fn fetched_outcome(palette: bskills.ui.Palette, outcome: FetchedInstallOutcome) -> InstallOutcome {
+    let error: Option<str> = if outcome.error is .Some(d) { .Some(failure_text(palette, d)) } else { .None }
+    InstallOutcome { ok: outcome.installed.len() > 0, failed: outcome.failed.clone(), error }
+}
+
+/// Says and records how the install of the skill `name` ended.
+pub fn report_install(console: bskills.ui.Console, mut log: ScopeLog, name: str, outcome: InstallOutcome) needs { std.sys.Stdio } {
+    let safe_name = bskills.skills.sanitize_metadata(name)
+    for failure in outcome.failed { say_failure(console, failure) }
+    if outcome.ok && outcome.error is .None {
+        console.print_line("  ${console.palette.start_text()}✓${console.palette.reset()} Updated ${safe_name}")
+        log.updated_count += 1
+        add_name(mut log.updated_names, name)
+        log.record(SkillReport { name: name.clone(), status: .Updated })
+        return
+    }
+    let lines = std.text.join(outcome.failed, "; ")
+    let detail = if outcome.error is .Some(error) { ": ${error}" } else { "" }
+    say_failure(console, "Failed to update ${safe_name}${detail}")
+    log.record_failed(name, outcome.error ?? (if lines == "" { "Installation failed" } else { lines }))
+}
+
+/// The message of a failure for the user and for `--json`.
+pub fn failure_text(palette: bskills.ui.Palette, d: bskills.core.Diag) -> str {
+    if d.code == "" { d.why.clone() } else { palette.format_diag(d) }
+}
+
+pub fn say_dim(console: bskills.ui.Console, message: str) needs { std.sys.Stdio } {
+    console.print_line("${console.palette.start_dim()}${message}${console.palette.reset()}")
+}
+
+pub fn say_text(console: bskills.ui.Console, message: str) needs { std.sys.Stdio } {
+    console.print_line("${console.palette.start_text()}${message}${console.palette.reset()}")
+}
+
+/// `  <mark> <message>` with a dim line, as failures below a source are printed.
+pub fn say_failure(console: bskills.ui.Console, message: str) needs { std.sys.Stdio } {
+    console.print_line("  ${console.palette.start_dim()}✗ ${message}${console.palette.reset()}")
+}
+
+pub fn print_fetching(console: bskills.ui.Console, sources: u64) needs { std.sys.Stdio } {
+    if sources > 0 { say_dim(console, "Fetching ${sources} ${bskills.ui.noun_for(sources, "source")}…") }
+}
+
+pub fn print_checking_source(console: bskills.ui.Console, source: str) needs { std.sys.Stdio } {
+    let clear = if console.json { "" } else { bskills.ui.clear_line() }
+    console.print_line("${clear}${console.palette.start_dim()}Checking skills from source: ${source}${console.palette.reset()}")
+}
+
+pub fn warn_skill_skipped(console: bskills.ui.Console, name: str, reason: str) needs { std.sys.Stdio } {
+    console.warn(bskills.core.diag("SKILLS_SKILL_SKIPPED", "⚠ Skipped ${bskills.skills.sanitize_metadata(name)} — ${reason}"))
+}
+
+/// `source`, or `.None` for a URL that may hold a secret.
+priv fn sanitize_json_source(source: str) -> Option<str> {
+    let parsed: Option<std.url.Url> = try std.url.parse(source)
+    let .Some(url) = parsed else { return .Some(source.clone()) }
+    let holds_more = url.userinfo != "" || (url.query ?? "") != "" || (url.fragment ?? "") != ""
+    if holds_more { .None } else { .Some(source.clone()) }
+}
+
+/// `detail`, unless it could show a source that `--json` must not.
+pub fn source_failure_detail(json: bool, source: str, detail: str) -> str {
+    if json && sanitize_json_source(source) is .None { "Failed to check skill source" } else { detail.clone() }
+}
