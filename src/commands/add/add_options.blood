@@ -80,7 +80,7 @@ pub fn parse_add_options(args: Vec<str>) -> ParsedAddOptions {
 
     let exclude: Vec<str> = []
     for value in parsed.all("exclude") {
-        for pattern in bskills.skills.split_exclude_patterns(value) { exclude.push(pattern.clone()) }
+        for pattern in bskills.config.split_exclude_patterns(value) { exclude.push(pattern.clone()) }
     }
     if parsed.has("exclude") && exclude.len() == 0 { errors.push(invalid_option_value("--exclude", "at least one skill name or pattern")) }
 

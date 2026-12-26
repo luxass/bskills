@@ -31,16 +31,13 @@ pub fn Palette.bold(palette: Palette, text: str) -> str { palette.styled("1", "2
 pub fn Palette.dim(palette: Palette, text: str) -> str { palette.styled("2", "22", "\x1b[22m\x1b[2m", text) }
 pub fn Palette.underline(palette: Palette, text: str) -> str { palette.styled("4", "24", "\x1b[4m", text) }
 pub fn Palette.inverse(palette: Palette, text: str) -> str { palette.styled("7", "27", "\x1b[7m", text) }
-pub fn Palette.strikethrough(palette: Palette, text: str) -> str { palette.styled("9", "29", "\x1b[9m", text) }
 pub fn Palette.black(palette: Palette, text: str) -> str { palette.colored("30", text) }
 pub fn Palette.red(palette: Palette, text: str) -> str { palette.colored("31", text) }
 pub fn Palette.green(palette: Palette, text: str) -> str { palette.colored("32", text) }
 pub fn Palette.yellow(palette: Palette, text: str) -> str { palette.colored("33", text) }
 pub fn Palette.blue(palette: Palette, text: str) -> str { palette.colored("34", text) }
-pub fn Palette.magenta(palette: Palette, text: str) -> str { palette.colored("35", text) }
 pub fn Palette.cyan(palette: Palette, text: str) -> str { palette.colored("36", text) }
 pub fn Palette.white(palette: Palette, text: str) -> str { palette.colored("37", text) }
-pub fn Palette.gray(palette: Palette, text: str) -> str { palette.colored("90", text) }
 pub fn Palette.bg_red(palette: Palette, text: str) -> str { palette.styled("41", "49", "\x1b[41m", text) }
 pub fn Palette.bg_cyan(palette: Palette, text: str) -> str { palette.styled("46", "49", "\x1b[46m", text) }
 

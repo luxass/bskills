@@ -221,7 +221,7 @@ priv fn SourceTree.collect_everywhere(mut tree: SourceTree, dir: str, depth_left
 }
 
 /// The name for comparing skills: lowercase, with `-` for each run of spaces and underscores.
-priv fn normalize_skill_name(name: str) -> str {
+pub fn normalize_skill_name(name: str) -> str {
     let out = ""
     let in_space = false
     for c in bskills.utils.to_lowercase(name).chars() {

@@ -68,9 +68,7 @@ pub struct FetchedSource {
 }
 
 /// A file error as a failure of the command. Upstream gives it no code.
-pub fn io_diag(e: std.sys.IoError) -> bskills.core.Diag {
-    bskills.core.diag("", "${e.kind}: ${bskills.skills.sanitize_metadata(e.path)}")
-}
+pub fn io_diag(kind: std.sys.IoKind, path: str) -> bskills.core.Diag { bskills.core.diag("", bskills.skills.io_error_text(kind, path)) }
 
 /// The name that the source gives the skill, also after `--rename`.
 pub fn source_skill_name(skill: bskills.core.Skill) -> str {

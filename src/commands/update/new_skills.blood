@@ -228,8 +228,8 @@ pub fn Context.install_new_skill(mut ctx: Context, mut run: UpdateRun, clone: Co
         run.success_count += 1
         run.record(SkillReport { name: name.clone(), status: .Updated, source: .Some(from.clone()) })
     } catch {
-        bskills.core.Diag { code, why, fix } => failure = .Some(ctx.failure_text(bskills.core.Diag { code, why, fix })),
-        std.sys.IoError { kind, path } => failure = .Some(io_diag(std.sys.IoError { kind, path }).why),
+        std.sys.IoError { kind, path } => failure = .Some(io_diag(kind, path).why),
+        d => failure = .Some(ctx.failure_text(d)),
     }
     if failure is .Some(why) {
         let detail = "installation or lock update failed: ${bskills.skills.sanitize_metadata(why)}"

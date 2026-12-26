@@ -44,7 +44,7 @@ priv fn Context.refuse_critical_skills(ctx: Context, mut run: AddRun, added: Add
 
 pub fn Context.install_added(mut ctx: Context, mut run: AddRun, move added: AddSource) -> AddOutcome
     needs { CommandServices } fails { AddEnded, InstallCancelled, bskills.core.Diag, std.sys.IoError } {
-    let selected = apply_rename(added.selected, run.options.rename) catch { bskills.core.Diag { code, why, fix } => fail ctx.end_with_error(mut run, bskills.core.Diag { code, why, fix }) }
+    let selected = apply_rename(added.selected, run.options.rename) catch { d => fail ctx.end_with_error(mut run, d) }
     let names: Vec<str> = [bskills.skills.skill_display_name(source.skill) for source in selected]
     let targets = ctx.choose_add_targets(mut run, names, project_exclusive_prompt(ctx.console.palette, "eve", plain_skills(selected)))?
     let global = targets.final_targets.global

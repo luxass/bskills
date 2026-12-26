@@ -69,8 +69,6 @@ priv fn global_unsupported(spec: AgentSpec, mode: InstallMode) -> InstallResult 
     install_failure("", mode, "${spec.display_name} does not support global skill installation")
 }
 
-priv fn io_error_text(e: std.sys.IoError) -> str { "${e.kind}: ${bskills.skills.sanitize_metadata(e.path)}" }
-
 /// Installs the skill in `skill.path` for the agent.
 pub fn install_skill_for_agent(skill: bskills.core.Skill, spec: AgentSpec, host: Host, options: InstallOptions) -> InstallResult
     needs { std.sys.Env, std.sys.Fs } {
@@ -119,7 +117,7 @@ priv fn install_flat_skill(install_name: str, files: Vec<SkillFile>, spec: Agent
         write_file(path, std.bytes.of_str(text).view_of(), false)?
         InstallResult { success: true, path: path.clone(), mode: .Copy }
     } catch {
-        std.sys.IoError { kind, path: at } => install_failure(path, options.mode, io_error_text(std.sys.IoError { kind, path: at })),
+        std.sys.IoError { kind, path: at } => install_failure(path, options.mode, bskills.skills.io_error_text(kind, at)),
         std.Malformed { .. } => install_failure(path, options.mode, "The skill file is not valid UTF-8"),
         yaml.Error { .. } => install_failure(path, options.mode, "The skill's frontmatter is not valid YAML"),
     }
@@ -142,7 +140,7 @@ priv fn install_for_agent(name: str, source: InstallSource, spec: AgentSpec, hos
         install_to_dirs(source, spec, host, options, agent_dir, canonical_dir, mut warnings)?
     } catch {
         bskills.core.Diag { why, .. } => install_failure(agent_dir, options.mode, why),
-        std.sys.IoError { kind, path } => install_failure(agent_dir, options.mode, io_error_text(std.sys.IoError { kind, path })),
+        std.sys.IoError { kind, path } => install_failure(agent_dir, options.mode, bskills.skills.io_error_text(kind, path)),
         std.Malformed { .. } => install_failure(agent_dir, options.mode, "SKILL.md is not valid UTF-8"),
         yaml.Error { .. } => install_failure(agent_dir, options.mode, "The frontmatter of SKILL.md is not valid YAML"),
     }

@@ -35,19 +35,6 @@ pub fn LocationResolution.path_of(found: LocationResolution, name: str) -> Optio
     .None
 }
 
-/// `name` in lower case, with each run of spaces and underscores as one `-`.
-priv fn normalize_skill_name(name: str) -> str {
-    let out = ""
-    let in_gap = false
-    for c in bskills.utils.to_lowercase(name).chars() {
-        let is_gap = c == '_' || bskills.utils.is_js_space(c)
-        if is_gap && !in_gap { out.push("-") }
-        in_gap = is_gap
-        if !is_gap { std.text.push_scalar(mut out, c) }
-    }
-    out
-}
-
 /// `path` with single forward slashes.
 pub fn normalize_skill_path(path: str) -> str {
     let out = std.text.replace(path, "\\", "/")
@@ -87,9 +74,9 @@ pub fn resolve_skill_locations(locked: Vec<LockedLocation>, discovered: Vec<Disc
             if bskills.utils.to_lowercase(path) == lower && !candidates.contains(path) { candidates.push(path.clone()) }
         }
         if candidates.len() == 0 {
-            let wanted = normalize_skill_name(entry.skill_name ?? entry.name)
+            let wanted = bskills.skills.normalize_skill_name(entry.skill_name ?? entry.name)
             for i in 0..paths.len() {
-                if normalize_skill_name(discovered[i].name) == wanted && !candidates.contains(paths[i]) { candidates.push(paths[i].clone()) }
+                if bskills.skills.normalize_skill_name(discovered[i].name) == wanted && !candidates.contains(paths[i]) { candidates.push(paths[i].clone()) }
             }
         }
         if candidates.len() == 0 {

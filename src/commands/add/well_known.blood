@@ -117,7 +117,7 @@ pub fn Context.add_well_known_skills(mut ctx: Context, mut run: AddRun, url: str
     let chosen = ctx.choose_well_known(mut run, discovered, is_pack)?
     let loaded = ctx.load_well_known(mut run, chosen)?
     let sources = apply_rename([well_known_source_skill(skill) for skill in loaded], run.options.rename) catch {
-        bskills.core.Diag { code, why, fix } => fail ctx.end_with_error(mut run, bskills.core.Diag { code, why, fix }),
+        d => fail ctx.end_with_error(mut run, d),
     }
     let names: Vec<str> = [source.skill.name.clone() for source in sources]
     let targets = ctx.choose_add_targets(mut run, names, "")?
@@ -154,7 +154,7 @@ priv fn Context.discover_well_known(ctx: Context, mut run: AddRun, url: str) -> 
         bskills.sources.discover_well_known_skills(url, bskills.sources.WellKnownOptions {
             include_internal: includes_named_internal_skills(run.options.skills), max_index_bytes: ctx.policy.max_index_bytes,
         })?
-    }) } catch { bskills.core.Diag { code, why, fix } => .Err(bskills.core.Diag { code, why, fix }) }
+    }) } catch { d => .Err(d) }
     let discovered: Vec<bskills.sources.DiscoveredWellKnownSkill> = match move found {
         .Ok(skills) => skills,
         .Err(error) => {

@@ -69,8 +69,8 @@ pub fn Context.process_git_updates(mut ctx: Context, mut run: UpdateRun, items: 
     for at in 0..groups.len() {
         if stopped is .None {
             try { ctx.process_git_group(mut run, mut state, mut updates, groups[at], checkouts[at])? } catch {
-                bskills.core.Diag { code, why, fix } => stopped = .Some(bskills.core.Diag { code, why, fix }),
-                std.sys.IoError { kind, path } => stopped = .Some(io_diag(std.sys.IoError { kind, path })),
+                std.sys.IoError { kind, path } => stopped = .Some(io_diag(kind, path)),
+                d => stopped = .Some(d),
             }
         }
         if checkouts[at] is .Clone { dir, .. } { ctx.release_temp_dir(dir) }
@@ -102,8 +102,8 @@ pub fn Context.process_git_group(mut ctx: Context, mut run: UpdateRun, mut state
             let was_checked = false
             let failure: Option<bskills.core.Diag> = .None
             try { ctx.compare_with_clone(mut run, mut state, mut updates, group, label, dir, mut was_checked)? } catch {
-                bskills.core.Diag { code, why, fix } => failure = .Some(bskills.core.Diag { code, why, fix }),
-                std.sys.IoError { kind, path } => failure = .Some(io_diag(std.sys.IoError { kind, path })),
+                std.sys.IoError { kind, path } => failure = .Some(io_diag(kind, path)),
+                d => failure = .Some(d),
             }
             if failure is .Some(error) { ctx.report_clone_failure(mut run, group, label, fail_reason, error, was_checked)? }
         },
@@ -297,8 +297,8 @@ pub fn Context.apply_global_updates(mut ctx: Context, mut run: UpdateRun, lock: 
     let fetched = ctx.fetch_sources(requests)
     let stopped: Option<bskills.core.Diag> = .None
     try { ctx.install_global_updates(mut run, lock, installable, fetched)? } catch {
-        bskills.core.Diag { code, why, fix } => stopped = .Some(bskills.core.Diag { code, why, fix }),
-        std.sys.IoError { kind, path } => stopped = .Some(io_diag(std.sys.IoError { kind, path })),
+        std.sys.IoError { kind, path } => stopped = .Some(io_diag(kind, path)),
+        d => stopped = .Some(d),
     }
     for source in fetched { ctx.release_source(source) }
     if stopped is .Some(error) { fail error }

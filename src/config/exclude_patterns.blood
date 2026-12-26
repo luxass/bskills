@@ -1,4 +1,4 @@
-/// Splits the values of `exclude`.
+/// Splits the values of `exclude` and `--exclude`.
 namespace bskills.config
 
 /// The patterns in `value`, which commas separate. A comma inside `{a,b}`, `@(a,b)` or `[,]`, or
@@ -33,8 +33,8 @@ pub fn split_exclude_patterns(value: str) -> Vec<str> {
     let patterns: Vec<str> = []
     let start: u64 = 0
     for comma in commas {
-        let pattern = std.text.trim(value[start..comma])
-        if pattern != "" { patterns.push(pattern.clone()) }
+        let pattern = bskills.utils.trim_js(value[start..comma])
+        if pattern != "" { patterns.push(pattern) }
         start = comma + 1
     }
     patterns
@@ -62,9 +62,6 @@ priv fn character_class_end(value: str, start: u64) -> Option<u64> {
 }
 
 priv fn all_letters(text: str) -> bool {
-    for i in 0..text.len() {
-        let c = text.byte(i)
-        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) { return false }
-    }
+    for i in 0..text.len() { if !std.text.is_ascii_alpha(text.byte(i)) { return false } }
     true
 }

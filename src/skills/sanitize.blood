@@ -146,3 +146,8 @@ pub fn sanitize_name(name: str) -> str {
     if other_script != "" { return other_script }
     if end > start { hyphenated[start..end].clone() } else { "unnamed-skill" }
 }
+
+/// What a failed file operation on `path` tells the user.
+pub fn io_error_text(kind: std.sys.IoKind, path: str) -> str {
+    if path == "" { "${kind}" } else { "${kind}: ${sanitize_metadata(path)}" }
+}

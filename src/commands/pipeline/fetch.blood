@@ -153,7 +153,7 @@ priv fn SourceFetcher.download_and_discover(mut f: SourceFetcher, mut spinner: b
     let skills = f.discover(root, parsed.subpath ?? "", options) catch {
         std.sys.IoError { kind, path } => {
             remove_temp_dir(mut f.clones, downloaded.temp_dir)
-            fail io_diag(std.sys.IoError { kind, path })
+            fail io_diag(kind, path)
         },
         bskills.core.Diag { code, why, fix } => {
             remove_temp_dir(mut f.clones, downloaded.temp_dir)
@@ -175,7 +175,7 @@ priv fn SourceFetcher.resolve_skills(mut f: SourceFetcher, mut spinner: bskills.
         spinner.start("Discovering skills…")
         let root = parsed.local_path.clone() ?? parsed.url.clone()
         let skills = f.discover(root, parsed.subpath ?? "", options) catch {
-            std.sys.IoError { kind, path } => fail io_diag(std.sys.IoError { kind, path }),
+            std.sys.IoError { kind, path } => fail io_diag(kind, path),
             _ => ?,
         }
         return ResolvedSkills { skills: [SourceSkill { skill: skill.clone() } for skill in skills], root_dir: .Some(root) }

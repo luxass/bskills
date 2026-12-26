@@ -126,7 +126,7 @@ priv fn download_and_stage_pack(pack: NotionPack, packs_dir: str, folder: str) -
 
 priv fn stage_notion_packs(packs: Vec<NotionPack>, staging: str) -> PreparedNotionSource needs { CommandServices } fails { bskills.core.Diag } {
     let packs_dir = std.path.join(staging, "packs")
-    std.sys.Fs.make_dir_all(packs_dir) catch { std.sys.IoError { kind, path } => fail io_diag(std.sys.IoError { kind, path }) }
+    std.sys.Fs.make_dir_all(packs_dir) catch { std.sys.IoError { kind, path } => fail io_diag(kind, path) }
     let plugins: buf<std.json.Value> = std.buf.new()
     let prepared = PreparedNotionSource { root_dir: staging.clone(), temp_dir: staging.clone(), downloads: [], pack_count: .Some(packs.len()) }
     for i in 0..packs.len() {
@@ -135,7 +135,7 @@ priv fn stage_notion_packs(packs: Vec<NotionPack>, staging: str) -> PreparedNoti
         if name.len > 100 { name = name[0..100].clone() }
         let staged = download_and_stage_pack(pack, packs_dir, "pack-${i + 1}-${name}") catch {
             bskills.core.Diag { why, .. } => fail pack_prepare_failed(pack.name, why),
-            std.sys.IoError { kind, path } => fail pack_prepare_failed(pack.name, io_diag(std.sys.IoError { kind, path }).why),
+            std.sys.IoError { kind, path } => fail pack_prepare_failed(pack.name, io_diag(kind, path).why),
         }
         plugins.push(staged.manifest)
         prepared.downloads.push(staged.download)
@@ -150,7 +150,7 @@ priv fn stage_notion_packs(packs: Vec<NotionPack>, staging: str) -> PreparedNoti
     try {
         std.sys.Fs.make_dir_all(manifest_dir)?
         std.sys.Fs.write(std.path.join(manifest_dir, "marketplace.json"), std.bytes.of_str(std.json.encode_pretty(manifest)))?
-    } catch { std.sys.IoError { kind, path } => fail io_diag(std.sys.IoError { kind, path }) }
+    } catch { std.sys.IoError { kind, path } => fail io_diag(kind, path) }
     prepared
 }
 

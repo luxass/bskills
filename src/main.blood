@@ -9,8 +9,8 @@ pub const VERSION: str = "0.1.0"
 pub fn run(args: Vec<str>, cwd: str) -> u8 needs { bskills.commands.CommandServices } {
     let palette = bskills.ui.new_console(args).palette
     try { run_command_line(args, cwd)? } catch {
-        bskills.core.Diag { code, why, fix } => failed_with_diag(palette, bskills.core.Diag { code, why, fix }),
-        std.sys.IoError { path, kind } => failed_with_io(std.sys.IoError { path, kind }),
+        std.sys.IoError { path, kind } => failed_with_io(kind, path),
+        d => failed_with_diag(palette, d),
     }
 }
 
@@ -20,10 +20,10 @@ priv fn failed_with_diag(palette: bskills.ui.Palette, d: bskills.core.Diag) -> u
     1
 }
 
-/// Prints `error` and answers the exit status of a failure.
-priv fn failed_with_io(error: std.sys.IoError) -> u8 needs { std.sys.Stdio } {
+/// Prints a failed file operation on `path` and answers the exit status of a failure.
+priv fn failed_with_io(kind: std.sys.IoKind, path: str) -> u8 needs { std.sys.Stdio } {
     // After a broken pipe the reader of the output has gone, so there is no one to tell.
-    if error.kind != .BrokenPipe { std.sys.Stdio.eprintln("Error: ${error}") }
+    if kind != .BrokenPipe { std.sys.Stdio.eprintln("Error: ${bskills.skills.io_error_text(kind, path)}") }
     1
 }
 
@@ -53,8 +53,8 @@ priv fn run_command_line(args: Vec<str>, cwd: str) -> u8
     run_and_flush(mut ctx) { mut ctx =>
         try { run_command(mut ctx, command, rest)? } catch {
             // The error comes before the flush, because sending may take seconds.
-            bskills.core.Diag { code, why, fix } => failed_with_diag(console.palette, bskills.core.Diag { code, why, fix }),
-            std.sys.IoError { path, kind } => failed_with_io(std.sys.IoError { path, kind }),
+            std.sys.IoError { path, kind } => failed_with_io(kind, path),
+            d => failed_with_diag(console.palette, d),
         }
     }
 }

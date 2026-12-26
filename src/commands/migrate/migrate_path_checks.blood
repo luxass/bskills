@@ -16,10 +16,6 @@ priv struct CheckedDir {
 }
 
 /// What went wrong with a file operation, for messages.
-priv fn io_problem(e: std.sys.IoError) -> str {
-    if e.path == "" { "${e.kind}" } else { "${e.kind}: ${bskills.skills.sanitize_metadata(e.path)}" }
-}
-
 /// The names of the folders between `base` and `path` below it.
 priv fn path_segments(base: str, path: str) -> Vec<str> {
     [part.clone() for part in std.path.relative(base, path).split("/") if part != "" && part != "."]

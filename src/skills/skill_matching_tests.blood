@@ -62,6 +62,6 @@ test "excludes by name, slug and pattern, internal skills too" {
 }
 
 test "splits exclusions at commas outside patterns" {
-    assert split_exclude_patterns("a, b,,{c,d},@(e,f)") == ["a", "b", "{c,d}", "@(e,f)"]
-    assert split_exclude_patterns("[a,b],c\\,d,{e,f") == ["[a,b]", "c\\,d", "{e", "f"]
+    assert bskills.config.split_exclude_patterns("a, b,,{c,d},@(e,f)") == ["a", "b", "{c,d}", "@(e,f)"]
+    assert bskills.config.split_exclude_patterns("[a,b],c\\,d,{e,f") == ["[a,b]", "c\\,d", "{e", "f"]
 }

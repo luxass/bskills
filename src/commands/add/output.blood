@@ -40,24 +40,6 @@ pub fn PluginGroups.order(all: PluginGroups) -> Vec<u64> {
     order
 }
 
-/// Adds lines with a title for each plugin; `lines_of(i)` gives those of item `i`.
-pub fn lines_by_plugin(palette: bskills.ui.Palette, plugins_of: Vec<Vec<str>>, lines_of: |u64| -> Vec<str>) -> Vec<str> {
-    let lines: Vec<str> = []
-    let all = group_by_plugin(plugins_of)
-    let sections = all.groups.clone()
-    if all.ungrouped.len() > 0 { sections.push((if sections.len() > 0 { "General" } else { "" }, all.ungrouped.clone())) }
-    for section in sections {
-        if section.0 != "" {
-            if lines.len() > 0 { lines.push("") }
-            lines.push(palette.bold(section.0))
-        }
-        for i in section.1 {
-            for line in lines_of(i) { lines.push(line.clone()) }
-        }
-    }
-    lines
-}
-
 /// The plugins of something that is in one at most.
 priv fn as_plugins(plugin: Option<str>) -> Vec<str> {
     if plugin is .Some(name) { if name != "" { return [name.clone()] } }
@@ -297,6 +279,6 @@ pub fn Context.ignore_skill_paths(ctx: Context, written: Vec<str>) needs { std.s
     let paths = bskills.utils.collect_installed_paths_for_gitignore(ctx.host.cwd, written)
     if paths.len() == 0 { return }
     try { log_gitignore_update(ctx.console, bskills.utils.add_paths_to_gitignore(ctx.host.cwd, paths)?) } catch {
-        std.sys.IoError { kind, path } => ctx.console.log_warn("Could not update .gitignore: ${io_diag(std.sys.IoError { kind, path }).why}"),
+        std.sys.IoError { kind, path } => ctx.console.log_warn("Could not update .gitignore: ${io_diag(kind, path).why}"),
     }
 }

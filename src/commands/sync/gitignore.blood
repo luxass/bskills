@@ -32,7 +32,7 @@ pub fn Context.sync_gitignore(ctx: Context, mode: bskills.utils.GitignoreMode, f
         ""
     } catch {
         bskills.core.Diag { why, .. } => why,
-        std.sys.IoError { kind, path } => io_diag(std.sys.IoError { kind, path }).why,
+        std.sys.IoError { kind, path } => io_diag(kind, path).why,
     }
     if reason != "" { ctx.console.log_warn("Could not update .gitignore: ${reason}") }
 }

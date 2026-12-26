@@ -172,7 +172,7 @@ priv fn SourceFetcher.read_clone(mut f: SourceFetcher, mut spinner: bskills.ui.S
     spinner.stop("Repository cloned")
     spinner.start("Discovering skills…")
     let skills = f.discover_clone(mut spinner, dir, parsed.subpath ?? "", options) catch {
-        std.sys.IoError { kind, path } => fail io_diag(std.sys.IoError { kind, path }),
+        std.sys.IoError { kind, path } => fail io_diag(kind, path),
         _ => ?,
     }
     ResolvedSkills { skills: [SourceSkill { skill: skill.clone() } for skill in skills], temp_dir: .Some(dir.clone()), root_dir: .Some(dir.clone()), commit }
