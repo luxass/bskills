@@ -45,7 +45,7 @@ priv fn removal_row(result: RemoveSkillResult, before: Vec<bskills.agents.Instal
     }
     let row = text_row([("name", result.skill.clone()), ("status", "removed"), ("source", result.source.clone()), ("sourceType", result.source_type.id())])
     bskills.lock.set_member(mut row, "path", json_text_or_null(path))
-    bskills.lock.set_member(mut row, "scope", bskills.lock.json_text(if global { "global" } else { "project" }))
+    bskills.lock.set_member(mut row, "scope", bskills.lock.json_text(scope_id(global)))
     bskills.lock.set_member(mut row, "agents", json_texts(agent_names(agents)))
     bskills.lock.set_member(mut row, "keptByAgents", json_texts(result.kept_by_agents))
     row

@@ -100,7 +100,7 @@ pub enum FailedCopyRule {
 pub fn remove_for_update(
     mut console: bskills.ui.Console, host: bskills.agents.Host, config: bskills.config.SkillsConfig, running_agent: Option<str>,
     mut telemetry: bskills.utils.Telemetry, mut github: bskills.sources.GitHubApi, name: str, global: bool, failed_copy: FailedCopyRule,
-) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Tty, http.Client } fails { bskills.core.Diag, std.sys.IoError } {
     let rows: Vec<std.json.Value> = []
     let request = RemoveRequest { skills: [name.clone()], agents: [], global, all: false, yes: true, lockfile: config.lockfile ?? true, failed_copy }
     remove_requested(mut console, host, config, running_agent, mut telemetry, mut github, request, mut rows)?
@@ -132,7 +132,7 @@ priv struct RemovalChoice {
 priv fn remove_requested(
     mut console: bskills.ui.Console, host: bskills.agents.Host, config: bskills.config.SkillsConfig, running_agent: Option<str>,
     mut telemetry: bskills.utils.Telemetry, mut github: bskills.sources.GitHubApi, request: RemoveRequest, mut rows: Vec<std.json.Value>,
-) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Tty, http.Client } fails { bskills.core.Diag, std.sys.IoError } {
     let choice = choose_removal(mut console, host, config, running_agent, request, mut rows) catch { RemoveEnded { status } => return status, _ => ? }
     let results = remove_chosen(console, host, request, choice, mut rows)?
     track_removals(mut telemetry, mut github, results, choice.targets, request.global)

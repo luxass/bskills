@@ -919,7 +919,7 @@ test "does not let a colliding remote request overwrite a stale skill replaced d
         let options = SyncOptions { agents: ["claude-code"], frozen_lockfile: .Some(false) }
         let ctx = new_context([], project, "1.0.0")?
         ctx.load_config([])?
-        let plan = ctx.plan_sync(options)?
+        let plan = plan_sync(mut ctx.console, ctx.host, ctx.config, ctx.running_agent, options)?
 
         // While the question is open, the user installs another skill with this name.
         let mine = "---\nname: gone\ndescription: Explicit user skill\n---\nUser content\n"
@@ -927,7 +927,7 @@ test "does not let a colliding remote request overwrite a stale skill replaced d
         write_lock_entries(project, [("gone", r#"{"source":"org/explicit","sourceType":"github","computedHash":"new-hash"}"#)])?
         let replacement = locked_json(project, "gone")?
 
-        ctx.apply_sync(plan, options)?
+        apply_sync(ctx.console, ctx.host, mut ctx.github, ctx.policy, mut ctx.checkouts, mut ctx.telemetry, plan, options)?
         assert std.sys.Fs.read_text(note)? == "local changes"
         assert std.sys.Fs.read_text("$project/.agents/skills/gone/SKILL.md")? == mine
         assert locked_json(project, "gone")? == replacement
@@ -951,11 +951,11 @@ test "keeps lock entries added by another process while sync prunes" {
         let options = SyncOptions { yes: true, agents: ["claude-code"], frozen_lockfile: .Some(false) }
         let ctx = new_context([], project, "1.0.0")?
         ctx.load_config([])?
-        let plan = ctx.plan_sync(options)?
+        let plan = plan_sync(mut ctx.console, ctx.host, ctx.config, ctx.running_agent, options)?
         bskills.lock.add_to_local_lock(project, [bskills.lock.NamedLocalEntry {
             name: "other", entry: bskills.lock.LocalLockEntry { source: "org/other", source_type: .Github, computed_hash: "hash-other" },
         }])?
-        assert ctx.apply_sync(plan, options)? == 0
+        assert apply_sync(ctx.console, ctx.host, mut ctx.github, ctx.policy, mut ctx.checkouts, mut ctx.telemetry, plan, options)? == 0
         assert !has_locked(project, "gone")?
         assert locked(project, "other")?.source == "org/other"
     }

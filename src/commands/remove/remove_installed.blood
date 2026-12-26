@@ -94,6 +94,8 @@ priv fn remove_one_skill(skill: str, host: bskills.agents.Host, scope: RemovalSc
 priv fn remove_agent_entries(plan: AgentEntriesPlan, failed_copy: FailedCopyRule, mut outcome: RemoveSkillsOutcome)
     needs { std.sys.Fs } fails { std.sys.IoError } {
     for entry in plan.entries {
+        // An earlier removal takes an entry along when one skills folder is a link to another.
+        if lstat_or_none(entry.path) is .None { continue }
         match entry.verdict {
             .IsSharedCopy => {},
             .KeepUnmanaged => outcome.warnings.push(remove_unmanaged_dir_kept(entry.path)),

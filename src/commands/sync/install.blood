@@ -18,26 +18,44 @@ priv struct SyncResult {
     result: bskills.agents.InstallResult,
 }
 
-/// Installs for one agent, and adds the result.
-pub fn Context.sync_to_agent(ctx: Context, mut results: Vec<SyncResult>, skill: bskills.core.Skill, origin: str, agent: str, options: bskills.agents.InstallOptions) -> bool
+/// A skill that a sync leaves alone, and why.
+priv struct SkippedSkill {
+    name: str,
+    reason: str,
+    /// The package that ships it, for a package skill.
+    package: Option<str> = .None,
+}
+
+priv fn skipped_package(item: PackageSkill, reason: str) -> SkippedSkill {
+    SkippedSkill { name: item.skill.name.clone(), reason: reason.clone(), package: .Some(item.package.clone()) }
+}
+
+priv fn warn_skipped_skills(console: bskills.ui.Console, skipped: Vec<SkippedSkill>) needs { std.sys.Stdio } {
+    let palette = console.palette
+    for item in skipped {
+        let from = if item.package is .Some(package) { " ${palette.dim("from ${bskills.skills.sanitize_metadata(package)}")}" } else { "" }
+        console.log_warn("Skipped ${palette.cyan(bskills.skills.sanitize_metadata(item.name))}${from}: ${item.reason}")
+    }
+}
+
+/// Links or copies a cached skill to the agents that lack it.
+priv fn sync_cached_skill(console: bskills.ui.Console, host: bskills.agents.Host, mut results: Vec<SyncResult>, item: CachedSkill, is_copy: bool)
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let .Some(spec) = bskills.agents.get_agent(agent) else { return false }
-    let result = bskills.agents.install_skill_for_agent(skill, spec, ctx.host, options)
-    for warning in result.warnings { ctx.console.warn(warning) }
-    // An agent that the project does not use still leaves the shared folder ready.
-    let is_shared_ready = result.succeeded() && result.canonical_path is .Some(_) && !(result.status == .SourceInPlace)
-    results.push(SyncResult { skill: skill.name.clone(), origin: origin.clone(), agent: agent.clone(), result })
-    is_shared_ready
+    for id in item.agents {
+        let _ = sync_to_agent(console, host, mut results, item.skill, item.source, id, bskills.agents.InstallOptions {
+            mode: if is_copy { .Copy } else { .Symlink }, create_missing_agent_root: true,
+        })
+    }
 }
 
 /// Installs a package's skill. Agents that rewrite `SKILL.md` always get a copy, because a link
 /// would let them change the package.
-pub fn Context.sync_package_skill(ctx: Context, mut results: Vec<SyncResult>, item: PackageSkill, agents: Vec<str>, is_copy: bool)
+priv fn sync_package_skill(console: bskills.ui.Console, host: bskills.agents.Host, mut results: Vec<SyncResult>, item: PackageSkill, agents: Vec<str>, is_copy: bool)
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let is_shared_ready = false
     for id in agents {
         let needs_copy = is_copy || agent_has(id, { spec => spec.rewrites_skill_md })
-        let is_ready = ctx.sync_to_agent(mut results, item.skill, item.package, id, bskills.agents.InstallOptions {
+        let is_ready = sync_to_agent(console, host, mut results, item.skill, item.package, id, bskills.agents.InstallOptions {
             mode: if needs_copy { .Copy } else { .Link }, create_missing_agent_root: needs_copy,
             canonical_already_prepared: is_shared_ready && !needs_copy,
         })
@@ -45,8 +63,21 @@ pub fn Context.sync_package_skill(ctx: Context, mut results: Vec<SyncResult>, it
     }
 }
 
-/// Locks the package skills that at least one agent got.
-pub fn Context.lock_package_skills(ctx: Context, skills: Vec<PackageSkill>, results: Vec<SyncResult>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+/// Installs for one agent, and adds the result. Answers whether the shared folder is ready now.
+priv fn sync_to_agent(
+    console: bskills.ui.Console, host: bskills.agents.Host, mut results: Vec<SyncResult>, skill: bskills.core.Skill, origin: str, agent: str, options: bskills.agents.InstallOptions,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some(spec) = bskills.agents.get_agent(agent) else { return false }
+    let result = bskills.agents.install_skill_for_agent(skill, spec, host, options)
+    for warning in result.warnings { console.warn(warning) }
+    // An agent that the project does not use still leaves the shared folder ready.
+    let is_shared_ready = result.succeeded() && result.canonical_path is .Some(_) && !(result.status == .SourceInPlace)
+    results.push(SyncResult { skill: skill.name.clone(), origin: origin.clone(), agent: agent.clone(), result })
+    is_shared_ready
+}
+
+/// The lock entries of the package skills that at least one agent got.
+priv fn package_lock_entries(skills: Vec<PackageSkill>, results: Vec<SyncResult>) -> Vec<bskills.lock.NamedLocalEntry> needs { std.sys.Fs } {
     let entries: Vec<bskills.lock.NamedLocalEntry> = []
     for item in skills {
         if !(results.any({ r => r.result.succeeded() && r.skill == item.skill.name })) { continue }
@@ -62,10 +93,15 @@ pub fn Context.lock_package_skills(ctx: Context, skills: Vec<PackageSkill>, resu
             version: item.version.clone(), via: item.via.clone(), computed_hash: hash, eve_hash,
         } })
     }
-    // The skills are installed all the same, so this is no failure of the sync.
-    try { let _ = bskills.lock.add_to_local_lock(ctx.host.cwd, entries)? } catch {
-        bskills.core.Diag { why, .. } => ctx.console.log_warn("Could not update skills-lock.json: ${why}"),
-        std.sys.IoError { kind, path } => ctx.console.log_warn("Could not update skills-lock.json: ${io_diag(kind, path).why}"),
+    entries
+}
+
+/// Writes the entries to `skills-lock.json`. A failure only warns: the skills are installed all
+/// the same.
+priv fn lock_package_skills(console: bskills.ui.Console, cwd: str, entries: Vec<bskills.lock.NamedLocalEntry>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    try { let _ = bskills.lock.add_to_local_lock(cwd, entries)? } catch {
+        bskills.core.Diag { why, .. } => console.log_warn("Could not update skills-lock.json: ${why}"),
+        std.sys.IoError { kind, path } => console.log_warn("Could not update skills-lock.json: ${io_diag(kind, path).why}"),
     }
 }
 
@@ -73,15 +109,13 @@ pub fn Context.lock_package_skills(ctx: Context, skills: Vec<PackageSkill>, resu
 priv struct DeclaredFetch { source: DeclaredSource, request: SourceRequest }
 
 /// The fetches for the sources. A frozen sync fetches the locked commits.
-pub fn Context.declared_fetches(ctx: Context, sources: Vec<DeclaredSource>, lock: bskills.lock.LockDocument, frozen: bool) -> Vec<DeclaredFetch> {
+priv fn declared_fetches(sources: Vec<DeclaredSource>, lock: bskills.lock.LockDocument, frozen: bool) -> Vec<DeclaredFetch> {
     let fetches: Vec<DeclaredFetch> = []
     for source in sources {
         let base = SourceRequest { parsed: source.parsed.clone(), skills: source.skills.clone() }
         let locked: Vec<bskills.lock.NamedLocalEntry> = if frozen { source.locked_skills(lock) } else { [] }
         let is_all_locked = locked.len() > 0
-        for selected in source.skills {
-            if !(locked.any({ item => selects_locked_skill(selected, item.name, item.entry) })) { is_all_locked = false }
-        }
+            && source.skills.all({ selected => locked.any({ item => selects_locked_skill(selected, item.name, item.entry) }) })
         if !is_all_locked { fetches.push(DeclaredFetch { source: source.clone(), request: base }); continue }
         let commits: Vec<Option<str>> = []
         for item in locked { if !commits.contains(item.entry.commit) { commits.push(item.entry.commit.clone()) } }
@@ -96,95 +130,110 @@ pub fn Context.declared_fetches(ctx: Context, sources: Vec<DeclaredSource>, lock
 }
 
 /// What installing from git sources needs to know of the rest of the sync.
-priv struct DeclaredInstall {
+priv struct DeclaredSetup {
     agents: Vec<str>,
     is_copy: bool,
     frozen: bool,
+    /// The lock as it was when the installs began.
     lock: bskills.lock.LockDocument,
     options: SyncOptions,
-    /// The folder names that another source already provides.
-    claimed: Vec<str>,
     /// Skills that another process changed while the user was asked.
     changed_meanwhile: Vec<str>,
+}
+
+/// What installing from git sources did.
+priv struct DeclaredOutcome {
     installed: Vec<str> = [],
     has_errors: bool = false,
 }
 
-/// The skills to install of those that the source offers. Warns about the others.
-pub fn Context.select_declared(ctx: Context, mut run: DeclaredInstall, source: DeclaredSource, offered: Vec<SourceSkill>, label: str) -> Vec<SourceSkill>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { bskills.core.Diag } {
-    let selected: Vec<SourceSkill> = []
-    for found in offered {
-        let name = bskills.skills.sanitize_name(found.skill.name)
-        if !source.allows(name, run.options) { continue }
-        let skill = found.clone()
-        for key in run.lock.skill_names() {
-            let .Some(entry) = run.lock.local_entry(key) else { continue }
-            let .Some(original) = entry.skill_name else { continue }
-            if bskills.skills.sanitize_name(original) == name && source.gave(entry) { skill = found.renamed(key); break }
-        }
-        let folder = bskills.skills.sanitize_name(skill.skill.name)
-        let reason: Option<str> = if run.claimed.contains(folder) { .Some("another source in this sync provides it") } else {
-            ctx.blocked_reason(folder, run.agents, locked_entry_of_folder(run.lock, folder))?
-        }
-        if reason is .None && run.changed_meanwhile.contains(folder) { reason = .Some("ownership changed while waiting for confirmation") }
-        if reason is .Some(why) {
-            ctx.console.log_warn("Skipped ${ctx.console.palette.cyan(folder)} from ${label}: ${why}")
-        } else {
-            run.claimed.push(folder)
-            selected.push(skill)
-        }
-    }
-    selected
-}
-
-/// Fetches the declared sources and installs their skills. A source that fails does not stop the others.
-pub fn Context.install_declared(mut ctx: Context, mut run: DeclaredInstall, sources: Vec<DeclaredSource>) needs { CommandServices } {
-    let fetches = ctx.declared_fetches(sources, run.lock, run.frozen)
-    let fetched = fetch_sources(ctx.console, ctx.github, ctx.policy, mut ctx.checkouts, [item.request.clone() for item in fetches])
-    let console = ctx.console.clone()
+/// Fetches the declared sources and installs their skills. A source that fails does not stop the
+/// others. `claimed` holds the folder names that the package skills provide; no source may take one.
+priv fn install_declared(
+    console: bskills.ui.Console, host: bskills.agents.Host, mut github: bskills.sources.GitHubApi, policy: bskills.config.RuntimePolicy, mut checkouts: Checkouts,
+    setup: DeclaredSetup, sources: Vec<DeclaredSource>, move claimed: Vec<str>,
+) -> DeclaredOutcome needs { FetchServices } {
+    let outcome = DeclaredOutcome { }
+    let fetches = declared_fetches(sources, setup.lock, setup.frozen)
+    let fetched = fetch_sources(console, github, policy, mut checkouts, [item.request.clone() for item in fetches])
     let at: u64 = 0
     for answer in move fetched {
         let wanted = fetches[at]
         at += 1
         let label = bskills.skills.sanitize_metadata(project_lock_source(wanted.source.parsed))
-        let result = ctx.install_declared_source(mut run, wanted, move answer, label)
+        let result = install_declared_source(console, host, mut checkouts, setup, wanted, move answer, mut claimed, label)
         if result.error is .Some(error) {
             console.log_error("Failed to install from ${console.palette.cyan(label)}: ${error.why}")
-            run.has_errors = true
+            outcome.has_errors = true
             continue
         }
         if result.installed.len() > 0 {
-            for name in result.installed { run.installed.push(name.clone()) }
-            console.log_success("Installed ${ctx.skill_names_text(result.installed)} from ${label}")
+            for name in result.installed { outcome.installed.push(name.clone()) }
+            let names: Vec<str> = [console.palette.cyan(bskills.skills.sanitize_metadata(name)) for name in result.installed]
+            console.log_success("Installed ${std.text.join(names, ", ")} from ${label}")
         }
         for failure in result.failed { console.log_error(failure) }
-        if result.failed.len() > 0 { run.has_errors = true }
+        if result.failed.len() > 0 { outcome.has_errors = true }
     }
+    outcome
 }
 
 /// Selects and installs the skills of one fetched source, and gives the source back.
-priv fn Context.install_declared_source(mut ctx: Context, mut run: DeclaredInstall, wanted: DeclaredFetch, move answer: Result<FetchedSource, bskills.core.Diag>, label: str) -> SourceInstallResult
-    needs { CommandServices } {
+priv fn install_declared_source(
+    console: bskills.ui.Console, host: bskills.agents.Host, mut checkouts: Checkouts, setup: DeclaredSetup, wanted: DeclaredFetch,
+    move answer: Result<FetchedSource, bskills.core.Diag>, mut claimed: Vec<str>, label: str,
+) -> SourceInstallResult needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let fetched = match move answer {
         .Ok(held) => held,
         .Err(error) => return SourceInstallResult { error: .Some(error) },
     }
+    let skipped: Vec<SkippedSkill> = []
     let selection: Result<Vec<SourceSkill>, bskills.core.Diag> = try {
-        ctx.select_declared(mut run, wanted.source, fetched.select_skills(wanted.request.skills)?, label)?
+        select_declared(host, setup, wanted.source, fetched.select_skills(wanted.request.skills)?, mut claimed, mut skipped)?
     }
+    for item in skipped { console.log_warn("Skipped ${console.palette.cyan(item.name)} from ${label}: ${item.reason}") }
     match selection {
         .Err(error) => {
-            ctx.checkouts.release(move fetched)
+            checkouts.release(move fetched)
             SourceInstallResult { error: .Some(error.clone()) }
         },
         .Ok(selected) => {
             let via: Map<str, str> = Map.new()
             for item in selected { via.insert(item.skill.name.clone(), wanted.source.via()) }
-            install_from_source(ctx.console, ctx.host, mut ctx.checkouts, move fetched, selected, SourceInstallOptions {
-                agents: run.agents.clone(), mode: if run.is_copy { .Copy } else { .Symlink }, via,
-                frozen_lock: if run.frozen { .Some(run.lock.clone()) } else { .None },
+            install_from_source(console, host, mut checkouts, move fetched, selected, SourceInstallOptions {
+                agents: setup.agents.clone(), mode: if setup.is_copy { .Copy } else { .Symlink }, via,
+                frozen_lock: if setup.frozen { .Some(setup.lock.clone()) } else { .None },
             })
         },
     }
+}
+
+/// The skills to install of those that the source offers, each under the name that the lock has for
+/// it. Adds their folders to `claimed`, and the others to `skipped`.
+priv fn select_declared(
+    host: bskills.agents.Host, setup: DeclaredSetup, source: DeclaredSource, offered: Vec<SourceSkill>, mut claimed: Vec<str>, mut skipped: Vec<SkippedSkill>,
+) -> Vec<SourceSkill> needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
+    let selected: Vec<SourceSkill> = []
+    for found in offered {
+        let name = bskills.skills.sanitize_name(found.skill.name)
+        if !source.allows(name, setup.options) { continue }
+        let skill = found.clone()
+        for key in setup.lock.skill_names() {
+            let .Some(entry) = setup.lock.local_entry(key) else { continue }
+            let .Some(original) = entry.skill_name else { continue }
+            if bskills.skills.sanitize_name(original) == name && source.gave(entry) { skill = found.renamed(key); break }
+        }
+        let folder = bskills.skills.sanitize_name(skill.skill.name)
+        let reason: Option<str> = if claimed.contains(folder) { .Some("another source in this sync provides it") } else {
+            blocked_reason(host, folder, setup.agents, locked_entry_of_folder(setup.lock, folder))?
+        }
+        if reason is .None && setup.changed_meanwhile.contains(folder) { reason = .Some("ownership changed while waiting for confirmation") }
+        if reason is .Some(why) {
+            skipped.push(SkippedSkill { name: folder, reason: why })
+        } else {
+            claimed.push(folder)
+            selected.push(skill)
+        }
+    }
+    selected
 }

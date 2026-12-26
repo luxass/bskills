@@ -1,0 +1,133 @@
+/// The skills that no dependency provides any more: which they are, what removing one deletes, and
+/// the removal itself.
+namespace bskills.commands
+
+/// A skill that no dependency provides any more. `lock_key` is missing for a link without an entry.
+@derive(Eq)
+pub struct StaleSkill { pub name: str, pub lock_key: Option<str> }
+
+/// The skills to remove, sorted. `provided` holds the folder names of the skills found now.
+pub fn find_stale_skills(host: bskills.agents.Host, lock: bskills.lock.LockDocument, provided: Vec<str>, sources: Vec<DeclaredSource>, options: SyncOptions) -> Vec<StaleSkill>
+    needs { std.sys.Fs } {
+    let stale: Vec<StaleSkill> = []
+    let kept = provided.clone()
+    for key in lock.skill_names() {
+        let .Some(entry) = lock.local_entry(key) else { continue }
+        let folder = bskills.skills.sanitize_name(key)
+        let is_kept_remote = entry.source_type != .NodeModules
+            && (!options.remote || (sources.any({ source => source.requests(key, entry) && source.allows(key, options) })))
+        if !is_owned_by_sync(entry) || is_kept_remote { kept.push(folder); continue }
+        // Of several keys for one folder, the last one counts.
+        if stale.find_index({ item => item.name == folder }) is .Some(at) { stale[at].lock_key = .Some(key.clone()) } else {
+            stale.push(StaleSkill { name: folder, lock_key: .Some(key.clone()) })
+        }
+    }
+    for name in linked_package_skills(host) {
+        if !(stale.any({ item => item.name == name })) { stale.push(StaleSkill { name: name.clone(), lock_key: .None }) }
+    }
+    let found: Vec<StaleSkill> = [item.clone() for item in stale if !kept.contains(item.name)]
+    found.sort_by_key({ item => item.name.clone() })
+    found
+}
+
+/// What happens to something that stands where a stale skill can be.
+@derive(Eq, Show, Copy)
+pub enum StaleVerdict {
+    /// Sync made it, so it goes: a link, or a folder with what it holds.
+    Remove,
+    /// A folder outside the hidden agent folders that differs from what sync wrote. It stays, with
+    /// a warning.
+    KeepUnmanaged,
+    /// Not from sync. It stays, and nothing is said.
+    KeepForeign,
+}
+
+@derive(Eq, Show)
+pub struct StalePlace { pub path: str, pub verdict: StaleVerdict }
+
+/// Plans the removal of one stale skill: every place where something stands, with what will happen
+/// to it. Changes nothing. `lock` is the lock that named the skill stale.
+pub fn plan_stale_removal(host: bskills.agents.Host, item: StaleSkill, lock: bskills.lock.LockDocument) -> Vec<StalePlace>
+    needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
+    let entry = lock.local_entry(item.lock_key ?? "")
+    let is_owned = if entry is .Some(locked) { is_owned_by_sync(locked) } else { false }
+    let places = skill_destinations(host, item.name, bskills.agents.get_agent_ids())?
+    let planned: Vec<StalePlace> = []
+    for path in places.all {
+        if entry_kind_at(path) is .None { continue }
+        let verdict: StaleVerdict = if is_owned && path != places.shared && is_unmanaged_dir(host.cwd, path, entry) { .KeepUnmanaged }
+            else if foreign_reason(host.cwd, path, places.shared, entry) is .None { .Remove }
+            else { .KeepForeign }
+        planned.push(StalePlace { path: path.clone(), verdict })
+    }
+    planned
+}
+
+/// The paths, relative to the project, that removing the skills would delete.
+pub fn stale_paths(host: bskills.agents.Host, stale: Vec<StaleSkill>, lock: bskills.lock.LockDocument) -> Vec<str>
+    needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
+    let paths: Vec<str> = []
+    for item in stale {
+        for place in plan_stale_removal(host, item, lock)? {
+            if place.verdict == .Remove { paths.push(std.path.relative(host.cwd, place.path)) }
+        }
+    }
+    paths
+}
+
+/// Removes the skills and their lock entries, each as [[plan_stale_removal]] plans it right before.
+/// Answers those that it left alone because another process changed their entries since `lock`
+/// was read.
+pub fn remove_stale_skills(console: bskills.ui.Console, host: bskills.agents.Host, stale: Vec<StaleSkill>, lock: bskills.lock.LockDocument) -> Vec<str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bskills.core.Diag, std.sys.IoError } {
+    let skipped: Vec<str> = []
+    if stale.len() == 0 { return skipped }
+    let current = bskills.lock.read_local_lock(host.cwd)?
+    for item in stale {
+        if !is_same_locked(locked_in_folder(current, item.name), locked_in_folder(lock, item.name)) { skipped.push(item.name.clone()); continue }
+        for place in plan_stale_removal(host, item, lock)? {
+            // An earlier removal takes a place along when one skills folder is a link to another.
+            if entry_kind_at(place.path) is .None { continue }
+            match place.verdict {
+                .Remove => std.sys.Fs.remove_tree(place.path)?,
+                .KeepUnmanaged => console.warn(bskills.core.Diag {
+                    code: "SKILLS_REMOVE_UNMANAGED_DIR_KEPT",
+                    why: "Kept ${bskills.ui.shorten_path(place.path, host.cwd)}: it is not an unmodified copy installed by skills",
+                    fix: "Delete it by hand if you no longer need it",
+                }),
+                .KeepForeign => {},
+            }
+        }
+        // Under the file lock, so that entries that others add meanwhile stay.
+        if item.lock_key is .Some(key) { let _ = bskills.lock.remove_from_local_lock(host.cwd, key)? }
+        console.log_info("Removed ${console.palette.cyan(bskills.skills.sanitize_metadata(item.name))} ${console.palette.dim("(no longer provided by a dependency)")}")
+    }
+    skipped
+}
+
+priv fn is_same_locked(a: Vec<bskills.lock.NamedLocalEntry>, b: Vec<bskills.lock.NamedLocalEntry>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].name != b[i].name || !is_same_json(a[i].entry.raw, b[i].entry.raw) { return false } }
+    true
+}
+
+/// Whether two JSON values mean the same. The order of members does not count, because every write of
+/// the lock may change it.
+priv fn is_same_json(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (.Object { keys, values }, .Object { keys: other_keys, .. }) => {
+            if keys.len() != other_keys.len() { return false }
+            for i in 0..keys.len() {
+                let .Some(other) = bskills.lock.member(b, keys[i]) else { return false }
+                if !is_same_json(values[i], other) { return false }
+            }
+            true
+        },
+        (.List { items }, .List { items: others }) => {
+            if items.len() != others.len() { return false }
+            for i in 0..items.len() { if !is_same_json(items[i], others[i]) { return false } }
+            true
+        },
+        _ => a == b,
+    }
+}

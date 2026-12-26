@@ -1,0 +1,78 @@
+/// Which agents a sync installs for: the running agent, else the named or configured ones, else the
+/// detected ones, or a question when there are several or none.
+namespace bskills.commands
+
+/// How the agents of a sync get known.
+@derive(Eq, Show)
+priv enum SyncAgentChoice {
+    /// The running agent, or the named or configured ones.
+    Settled(Vec<str>),
+    /// `*` asks for every agent that the config allows.
+    All(Vec<str>),
+    /// Nothing is detected and nothing may be asked, so the universal agents get the skills.
+    UniversalOnly(Vec<str>),
+    /// The user picks among `selectable`; the universal agents come along.
+    Ask { selectable: Vec<str>, preselected: Vec<str> },
+}
+
+/// The choice that needs no look at the machine, or `.None` when the agents must be detected.
+priv fn sync_agents_without_detection(requested: Vec<str>, config: bskills.config.SkillsConfig, running_agent: Option<str>) -> Option<SyncAgentChoice>
+    fails { bskills.core.Diag } {
+    if requested.len() == 0 {
+        if bskills.agents.agent_id_of_running_agent(running_agent ?? "") is .Some(running) {
+            let targets = allowed_agents(config, union_of([running], bskills.agents.get_universal_agents()))
+            if targets.len() == 0 { fail no_target_agents() }
+            return .Some(.Settled(targets))
+        }
+    }
+    let wanted = if requested.len() > 0 { requested.clone() } else if config.agents is .Some(rules) { rules.default.clone() ?? [] } else { [] }
+    if wanted.contains("*") { return .Some(.All(allowed_agents(config, bskills.agents.get_agent_ids()))) }
+    if wanted.len() == 0 { return .None }
+    validate_requested_agents(config, wanted)?
+    .Some(.Settled(wanted))
+}
+
+/// The choice from the detected agents `installed`, which the config allows.
+priv fn sync_agents_from_detected(installed: Vec<str>, config: bskills.config.SkillsConfig, yes: bool) -> SyncAgentChoice {
+    let universal = bskills.agents.get_universal_agents()
+    if installed.len() == 0 && yes { return .UniversalOnly(allowed_agents(config, universal)) }
+    if installed.len() == 1 || yes { return .Settled(union_of(installed, allowed_agents(config, universal))) }
+    .Ask {
+        selectable: [id.clone() for id in allowed_agents(config, bskills.agents.get_non_universal_agents()) if installed.len() == 0 || installed.contains(id)],
+        preselected: [id.clone() for id in installed if !universal.contains(id)],
+    }
+}
+
+/// Chooses the agents, and ends the sync when that fails or the user cancels.
+priv fn settle_sync_agents(mut console: bskills.ui.Console, host: bskills.agents.Host, config: bskills.config.SkillsConfig, running_agent: Option<str>, options: SyncOptions) -> Vec<str>
+    needs { PromptServices } fails { SyncEnded } {
+    let known = sync_agents_without_detection(options.agents, config, running_agent) catch {
+        d => {
+            console.log_error(console.palette.format_diag(d))
+            fail SyncEnded { status: 1 }
+        },
+    }
+    let choice = known ?? sync_agents_from_detected(allowed_agents(config, detect_agents_with_spinner(console, host)), config, options.yes)
+    match choice {
+        .Settled(agents) => agents,
+        .All(agents) => {
+            console.log_info("Installing to all ${agents.len()} agents")
+            agents
+        },
+        .UniversalOnly(agents) => {
+            console.log_info("Installing to universal agents")
+            agents
+        },
+        .Ask { selectable, preselected } => {
+            let answer = prompt_with_universal_locked(mut console, host, AgentPrompt {
+                selectable, visible_universal: bskills.agents.get_visible_universal_agents(),
+                fallback: preselected, universal: bskills.agents.get_universal_agents(),
+            })
+            let .Some(selected) = answer else {
+                console.cancel("Sync cancelled")
+                fail SyncEnded { status: 0 }
+            }
+            allowed_agents(config, selected)
+        },
+    }
+}
