@@ -44,7 +44,7 @@ priv fn folder_name_of(skill_path: str) -> str { std.path.file_name(std.path.par
 /// The names of the skills in `tree` that are neither locked nor installed. When a name cannot be
 /// read, its skill is left out.
 pub fn find_new_tree_skills(mut github: bskills.sources.GitHubApi, tree: bskills.sources.RepoTree, first: LockedSkill, lock: bskills.lock.LockDocument, on_disk: Vec<str>) -> Vec<str>
-    needs { CommandServices } {
+    needs { std.sys.Env, std.sys.Process, http.Client, std.tasks.Tasks } {
     let tracked = tracked_source(first, lock, true, .None)
     if tracked.placements.len() > 1 { return [] }
     let paths = bskills.sources.find_skill_md_paths(tree, "", [])
@@ -215,7 +215,7 @@ priv fn install_new_skill(
         std.sys.IoError { kind, path } => .Err(io_diag(kind, path)),
         d => .Err(d),
     }
-    match move done {
+    let detail = match move done {
         .Ok(outcome) => {
             if outcome.ok {
                 console.print_line("  ${console.palette.start_text()}✓${console.palette.reset()} Installed new skill ${bskills.skills.sanitize_metadata(name)}")
@@ -223,17 +223,16 @@ priv fn install_new_skill(
                 log.record(SkillReport { name: name.clone(), status: .Updated, source: .Some(from.clone()) })
                 return
             }
-            let lines = std.text.join(outcome.failed, "; ")
-            log.failed_count += 1
-            log.record(SkillReport { name: name.clone(), status: .Failed, detail: .Some(if lines == "" { "Installation failed" } else { lines }), source: .Some(from.clone()) })
+            if outcome.failed.len() == 0 { "Installation failed" } else { std.text.join(outcome.failed, "; ") }
         },
         .Err(error) => {
-            let detail = "installation or lock update failed: ${bskills.skills.sanitize_metadata(failure_text(console.palette, error))}"
-            warn_skill_skipped(console, name, detail)
-            log.failed_count += 1
-            log.record(SkillReport { name: name.clone(), status: .Failed, detail: .Some(detail), source: .Some(from.clone()) })
+            let why = "installation or lock update failed: ${bskills.skills.sanitize_metadata(failure_text(console.palette, error))}"
+            warn_skill_skipped(console, name, why)
+            why
         },
     }
+    log.failed_count += 1
+    log.record(SkillReport { name: name.clone(), status: .Failed, detail: .Some(detail), source: .Some(from.clone()) })
 }
 
 /// Writes the new skill to its targets and, when one of them has it, to the lock.

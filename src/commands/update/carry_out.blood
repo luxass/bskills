@@ -44,7 +44,7 @@ pub fn install_fetched_skill(
 pub fn audit_update_skills(
     console: bskills.ui.Console, mut github: bskills.sources.GitHubApi, policy: bskills.config.RuntimePolicy, telemetry: bskills.utils.Telemetry,
     sources: Vec<(bskills.core.ParsedSource, Vec<bskills.core.Skill>)>, bypass_audit: bool,
-) -> Vec<bskills.security.FlaggedSkillAudit> needs { CommandServices } {
+) -> Vec<bskills.security.FlaggedSkillAudit> needs { std.sys.Env, std.sys.Process, std.sys.Stdio, http.Client, std.tasks.Tasks } {
     if bypass_audit || sources.len() == 0 || !bskills.security.is_audit_enabled(policy, telemetry) { return [] }
     let targets: Vec<bskills.security.AuditTarget> = []
     let repos: Map<str, bskills.sources.GitHubRepoInfo> = Map.new()

@@ -19,7 +19,7 @@ pub enum SourceCheckout {
 /// Every `Clone` must be given back with [[release_checkouts]].
 pub fn fetch_checkouts(
     console: bskills.ui.Console, github: bskills.sources.GitHubApi, policy: bskills.config.RuntimePolicy, mut checkouts: Checkouts, groups: Vec<GitGroup>, global: bool, unchanged: Vec<u64>,
-) -> Vec<SourceCheckout> needs { FetchServices } {
+) -> Vec<SourceCheckout> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Random, http.Client, std.tasks.Tasks } {
     let base = SourceFetcher.new(console, github, policy)
     base.in_background = true
     let env = environment_copy()
@@ -68,7 +68,7 @@ priv struct FetchedCheckout {
 
 /// Runs in a task, which cannot use the environment of the process, so it gets a copy.
 priv fn checkout_with_env(env: std.sys.EnvMap, f: SourceFetcher, group: GitGroup, global: bool) -> FetchedCheckout
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Random, http.Client, std.tasks.Tasks } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random, http.Client } {
     provide { std.sys.Env.Fixed(env.clone()), bskills.ui.FixedTty(80, 24) } {
         let fetcher = f.clone()
         let checkout: SourceCheckout = if global { checkout_global(mut fetcher, group) } else if group.clone_url is .Some(url) {
@@ -84,7 +84,7 @@ priv fn remote_head_with_env(env: std.sys.EnvMap, group: GitGroup) -> Option<str
 }
 
 /// Uses the GitHub API when it can answer for every locked path, and a clone otherwise.
-priv fn checkout_global(mut f: SourceFetcher, group: GitGroup) -> SourceCheckout needs { CommandServices } {
+priv fn checkout_global(mut f: SourceFetcher, group: GitGroup) -> SourceCheckout needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Random, http.Client } {
     let source = group.first().source
     let url = if source.source_url != "" { source.source_url.clone() } else { source.source.clone() }
     if !group.uses_tree_api { return checkout_clone(mut f, group, url, .None) }
@@ -103,7 +103,7 @@ priv fn checkout_global(mut f: SourceFetcher, group: GitGroup) -> SourceCheckout
     .Tree { tree, root_hash }
 }
 
-priv fn checkout_clone(mut f: SourceFetcher, group: GitGroup, url: str, note: Option<str>) -> SourceCheckout needs { CommandServices } {
+priv fn checkout_clone(mut f: SourceFetcher, group: GitGroup, url: str, note: Option<str>) -> SourceCheckout needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Random } {
     let .Some(dir) = clone_group(mut f, group, url) else { return .FetchFailed }
     if !bskills.sources.fetch_submodules(f.clones, dir, bskills.sources.SubmoduleOptions { }, mut f.warnings) {
         std.sys.Stdio.eprintln(bskills.sources.SUBMODULES_FAILED_WARNING)
@@ -111,7 +111,7 @@ priv fn checkout_clone(mut f: SourceFetcher, group: GitGroup, url: str, note: Op
     .Clone { dir, note: note.clone() }
 }
 
-priv fn clone_group(mut f: SourceFetcher, group: GitGroup, url: str) -> Option<str> needs { CommandServices } {
+priv fn clone_group(mut f: SourceFetcher, group: GitGroup, url: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random } {
     let parsed = bskills.core.ParsedSource { kind: .Git, url: url.clone(), git_ref: group.first().source.git_ref.clone() }
     try f.clone_source(parsed)
 }

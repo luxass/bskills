@@ -241,7 +241,7 @@ priv fn parse_locked_source(address: str, source_type: bskills.lock.LockedSource
 priv fn install_refetched(
     mut console: bskills.ui.Console, host: bskills.agents.Host, mut github: bskills.sources.GitHubApi, roots: bskills.sources.CloneRoots, telemetry: bskills.utils.Telemetry,
     job: ScopeJob, mut log: ScopeLog, lock: bskills.lock.LockDocument, updates: Vec<SkillUpdate>, fetched: Vec<Result<FetchedSource, bskills.core.Diag>>,
-) needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Tty, http.Client, std.tasks.Tasks } fails { bskills.core.Diag, std.sys.IoError } {
     let audited: Vec<(bskills.core.ParsedSource, Vec<bskills.core.Skill>)> = []
     for at in 0..updates.len() {
         let .Ok(source) = fetched[at] else { continue }

@@ -1,0 +1,81 @@
+/// The decisions of `update` and `check`, tested without a run: the scope, the plan of a global
+/// source, and the rows of `--json`.
+namespace bskills.commands
+
+test "the flags name the update scope before the config, and names alone mean both scopes" {
+    let both = UpdateScope { global: true, project: true }
+    let global = UpdateScope { global: true, project: false }
+    let project = UpdateScope { global: false, project: true }
+    let cases: Vec<(UpdateOptions, Option<bskills.config.Scope>, Option<UpdateScope>)> = [
+        (UpdateOptions { }, .None, .None),
+        (UpdateOptions { }, .Some(.Global), .Some(global)),
+        (UpdateOptions { }, .Some(.Project), .Some(project)),
+        (UpdateOptions { project: true }, .Some(.Global), .Some(project)),
+        (UpdateOptions { global: true, project: true }, .None, .Some(both)),
+        (UpdateOptions { skills: ["alpha"] }, .Some(.Global), .Some(both)),
+        (UpdateOptions { skills: ["alpha"], project: true }, .None, .Some(project)),
+        // Both flags with names mean the global scope, as upstream.
+        (UpdateOptions { skills: ["alpha"], global: true, project: true }, .None, .Some(global)),
+    ]
+    for (options, configured, wanted) in cases { assert options.named_scope(configured) == wanted }
+}
+
+test "check keeps the filters and drops every option that asks, removes or installs" {
+    let asked = UpdateOptions { prune: true, discover: true, source: .Some("owner/repo"), skills: ["alpha"] }
+    assert asked.clone().for_mode(.Apply) == asked
+    assert asked.for_mode(.Check) == (UpdateOptions { yes: true, source: .Some("owner/repo"), skills: ["alpha"] })
+}
+
+priv fn planned_global_skill(name: str, path: str, hash: str) -> LockedSkill {
+    LockedSkill {
+        name: name.clone(), source: UpdateSource { source: "owner/repo", source_type: .Github, skill_path: path.clone() }, skill_name: .None, commit: "",
+        hash: hash.clone(), well_known_digest: "", copied: false,
+    }
+}
+
+test "plans a global skill when its folder changed, moved or is not installed, and only then" {
+    let tree = bskills.sources.RepoTree { sha: "root", branch: "main", entries: [
+        bskills.sources.RepoTreeEntry { path: "skills/same", kind: .Tree, sha: "s1" }, bskills.sources.RepoTreeEntry { path: "skills/same/SKILL.md", kind: .Blob, sha: "b1" },
+        bskills.sources.RepoTreeEntry { path: "skills/changed", kind: .Tree, sha: "c2" }, bskills.sources.RepoTreeEntry { path: "skills/changed/SKILL.md", kind: .Blob, sha: "b2" },
+        bskills.sources.RepoTreeEntry { path: "skills/Cased", kind: .Tree, sha: "k1" }, bskills.sources.RepoTreeEntry { path: "skills/Cased/SKILL.md", kind: .Blob, sha: "b3" },
+        bskills.sources.RepoTreeEntry { path: "skills/absent", kind: .Tree, sha: "a1" }, bskills.sources.RepoTreeEntry { path: "skills/absent/SKILL.md", kind: .Blob, sha: "b4" },
+    ] }
+    let items: Vec<LockedSkill> = [
+        planned_global_skill("same", "skills/same/SKILL.md", "s1"), planned_global_skill("changed", "skills/changed/SKILL.md", "c1"),
+        planned_global_skill("cased", "skills/cased/SKILL.md", "k1"), planned_global_skill("absent", "skills/absent/SKILL.md", "a1"),
+        // The tree has no such folder, so nothing is known about it.
+        planned_global_skill("unknown", "skills/unknown/SKILL.md", "u1"),
+    ]
+    let group = GitGroup { key: "owner/repo\n", locked: items.clone(), items, clone_url: .None, uses_tree_api: true, has_content_hashes: false }
+    let plan = plan_tree_group(["same", "changed", "cased", "unknown"], group, tree, .None)
+
+    assert [(update.skill.name.clone(), update.reason, update.hash.clone()) for update in plan.updates] == [("changed", UpdateReason.Outdated, Option.Some("c2")), ("absent", UpdateReason.Missing, Option.Some("a1"))]
+    // GitHub paths that differ only in letter case are the same skill: the lock takes the real path.
+    assert plan.path_fixes == [("cased", "skills/Cased/SKILL.md")]
+    assert plan.updates[0].report() == (SkillReport { name: "changed", status: .Outdated, latest_hash: .Some("c2") })
+    assert plan.updates[1].report() == (SkillReport { name: "absent", status: .Missing })
+}
+
+test "a --json row shows the locked hash, and explains a failed, skipped or pruned skill" {
+    let job = ScopeJob { options: UpdateOptions { }, global: true, mode: .Apply }
+    let locked = planned_global_skill("alpha", "skills/alpha/SKILL.md", "h1")
+    let secret = planned_global_skill("alpha", "skills/alpha/SKILL.md", "h1")
+    secret.source.source = "https://user:token@example.com/repo.git"
+    let outdated = SkillReport { name: "alpha", status: .Outdated, latest_hash: .Some("h2"), compare_url: .Some("https://github.com/owner/repo/compare/a..b") }
+    let failed = SkillReport { name: "alpha", status: .Failed }
+    let deleted = SkillReport { name: "alpha", status: .Skipped, detail: .Some(DELETED_UPSTREAM) }
+    let cases: Vec<(UpdateRow, str)> = [
+        (update_row(job, "alpha", .Some(locked), .None, .Some(locked.clone()), false), "{\"name\":\"alpha\",\"scope\":\"global\",\"source\":\"owner/repo\",\"status\":\"up_to_date\",\"hash\":\"h1\"}"),
+        (update_row(job, "alpha", .Some(secret), .None, .Some(locked.clone()), true), "{\"name\":\"alpha\",\"scope\":\"global\",\"source\":null,\"status\":\"modified\",\"hash\":\"h1\",\"modified\":true}"),
+        (update_row(job, "alpha", .Some(locked), .Some(outdated), .Some(locked.clone()), false),
+            "{\"name\":\"alpha\",\"scope\":\"global\",\"source\":\"owner/repo\",\"status\":\"outdated\",\"hash\":\"h1\",\"latestHash\":\"h2\",\"compareUrl\":\"https://github.com/owner/repo/compare/a..b\"}"),
+        (update_row(job, "alpha", .Some(locked), .Some(failed), .Some(locked.clone()), false), "{\"name\":\"alpha\",\"scope\":\"global\",\"source\":\"owner/repo\",\"status\":\"failed\",\"hash\":null,\"error\":\"Update failed\"}"),
+        (update_row(job, "alpha", .Some(locked), .Some(deleted), .Some(locked.clone()), false), "{\"name\":\"alpha\",\"scope\":\"global\",\"source\":\"owner/repo\",\"status\":\"skipped\",\"hash\":null,\"reason\":\"Deleted upstream\"}"),
+        // The entry is gone from the lock after the run.
+        (update_row(job, "alpha", .Some(locked), .Some(deleted), .None, false),
+            "{\"name\":\"alpha\",\"scope\":\"global\",\"source\":\"owner/repo\",\"status\":\"skipped\",\"hash\":null,\"reason\":\"Deleted upstream; removed by --prune\"}"),
+    ]
+    for (row, json) in cases { assert std.json.encode(row.to_json()) == json }
+    // Only `check` ends with status 1 for a row, and not for a skill that is current or skipped.
+    assert [row.is_issue() for (row, _) in cases] == [false, true, true, true, false, false]
+}
