@@ -1,7 +1,7 @@
 /// The table of every agent that skills can be installed for, in upstream's order. An agent reads the
 /// shared `.agents/skills` folders unless its row names others.
 ///
-/// `agent_table_tests.blood` compares it with a dump of upstream's table.
+/// `table_tests.blood` compares it with a dump of upstream's table.
 namespace bskills.agents
 
 /// Every supported agent. Callers use `get_agent` and the queries in `definitions.blood`.
