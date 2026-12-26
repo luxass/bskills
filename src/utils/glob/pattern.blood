@@ -1,0 +1,172 @@
+/// Reads the glob of one path part into text and the extended groups `?(..)`, `*(..)`, `+(..)`,
+/// `@(..)` and `!(..)`.
+namespace bskills.utils
+
+/// How deep groups may nest before a deeper one counts as plain text.
+priv const MAX_GROUP_DEPTH: u64 = 2
+
+/// A piece of a pattern.
+@derive(Eq)
+priv enum GlobPart {
+    /// Text without groups.
+    Text { text: str },
+    /// The rest of the pattern after a group that does not close.
+    Unclosed { text: str },
+    Group { group: GlobGroup },
+}
+
+@derive(Eq)
+priv struct GlobGroup {
+    kind: GroupKind,
+    options: Vec<GlobOption>,
+    /// Node's flag for `!()`. Node also sets it when nothing stands before the closing parenthesis
+    /// but a `|` or another group, so `!(a|)` matches any text.
+    is_empty: bool,
+}
+
+/// How often the options of a group may match.
+@derive(Eq, Copy)
+priv enum GroupKind {
+    /// `!(..)`
+    Not,
+    /// `?(..)`
+    Optional,
+    /// `@(..)`
+    Once,
+    /// `*(..)`
+    AnyTimes,
+    /// `+(..)`
+    AtLeastOnce,
+}
+
+@derive(Eq)
+priv struct GlobOption {
+    parts: Vec<GlobPart>,
+    /// Whether this option can stand at the start of the text. Node decides so when it adds the
+    /// option, and does not for the later options of a copied group.
+    can_start: bool,
+}
+
+priv fn parse_glob_parts(pattern: str) -> Vec<GlobPart> {
+    let parts: Vec<GlobPart> = []
+    let brackets = BracketTracker { }
+    let text_start: u64 = 0
+    let i: u64 = 0
+    while i < pattern.len() {
+        if !brackets.takes(pattern.byte(i), i) && group_kind_at(pattern, i) is .Some(kind) {
+            push_text_part(mut parts, pattern[text_start..i].clone())
+            let group = parse_group(pattern, i, kind, 1)
+            i = group.end
+            text_start = i
+            parts.push(move group.part)
+        } else {
+            i += 1
+        }
+    }
+    push_text_part(mut parts, pattern[text_start..].clone())
+    parts
+}
+
+/// A parsed group, or the text that takes its place, and the offset after it.
+priv struct ParsedGroup {
+    part: GlobPart,
+    end: u64,
+}
+
+/// Parses the group of the given `kind` at `start`.
+priv fn parse_group(pattern: str, start: u64, kind: GroupKind, depth: u64) -> ParsedGroup {
+    let options: Vec<GlobOption> = []
+    let parts: Vec<GlobPart> = []
+    let brackets = BracketTracker { }
+    let i = start + 2
+    let text_start = i
+    while i < pattern.len() {
+        let b = pattern.byte(i)
+        if brackets.takes(b, i) {
+            i += 1
+            continue
+        }
+        if group_kind_at(pattern, i) is .Some(inner) {
+            // A group that merges into this one does not make the pattern deeper.
+            let merges = nesting_of(kind, inner) is .Splice | .SpliceWithEmpty
+            if merges || depth <= MAX_GROUP_DEPTH {
+                push_text_part(mut parts, pattern[text_start..i].clone())
+                let group = parse_group(pattern, i, inner, if merges { depth } else { depth + 1 })
+                i = group.end
+                text_start = i
+                parts.push(move group.part)
+                continue
+            }
+        }
+        if b == '|' || b == ')' {
+            let is_empty = text_start == i
+            push_text_part(mut parts, pattern[text_start..i].clone())
+            options.push(GlobOption { parts: std.mem.take(mut parts), can_start: true })
+            text_start = i + 1
+            if b == ')' { return ParsedGroup { part: .Group { group: GlobGroup { kind, options, is_empty } }, end: i + 1 } }
+        }
+        i += 1
+    }
+    ParsedGroup { part: .Unclosed { text: pattern[start..].clone() }, end: pattern.len() }
+}
+
+/// The kind of the group that starts at `at`, if one does.
+priv fn group_kind_at(pattern: str, at: u64) -> Option<GroupKind> {
+    if at + 1 >= pattern.len() || pattern.byte(at + 1) != '(' { return .None }
+    match pattern.byte(at) {
+        '!' => .Some(.Not),
+        '?' => .Some(.Optional),
+        '@' => .Some(.Once),
+        '*' => .Some(.AnyTimes),
+        '+' => .Some(.AtLeastOnce),
+        _ => .None,
+    }
+}
+
+priv fn push_text_part(mut parts: Vec<GlobPart>, move text: str) {
+    if text != "" { parts.push(.Text { text: move text }) }
+}
+
+/// Follows `[..]` through a pattern, so that a parenthesis inside it is text.
+@derive(Copy)
+priv struct BracketTracker {
+    inside: bool = false,
+    start: u64 = 0,
+    negated: bool = false,
+}
+
+/// Whether the byte `b` at `at` belongs to a `[..]`.
+priv fn BracketTracker.takes(mut t: BracketTracker, b: u8, at: u64) -> bool {
+    if !t.inside {
+        if b == '[' { t = BracketTracker { inside: true, start: at } }
+        return t.inside
+    }
+    if at == t.start + 1 {
+        if b == '^' || b == '!' { t.negated = true }
+    } else if b == ']' && !(at == t.start + 2 && t.negated) {
+        t.inside = false
+    }
+    true
+}
+
+/// `parts` as a pattern again.
+priv fn glob_text(parts: [GlobPart]) -> str {
+    let out = ""
+    for part in parts {
+        match part {
+            .Text { text } | .Unclosed { text } => out.push(text),
+            .Group { group } => {
+                let mark = match group.kind {
+                    .Not => "!",
+                    .Optional => "?",
+                    .Once => "@",
+                    .AnyTimes => "*",
+                    .AtLeastOnce => "+",
+                }
+                let options: Vec<str> = [glob_text(option.parts) for option in group.options]
+                out.push("${mark}(${std.text.join(options, "|")})")
+            }
+        }
+    }
+    out
+}
