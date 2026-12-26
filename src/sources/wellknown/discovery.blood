@@ -1,0 +1,145 @@
+/// Skills that a website publishes under `/.well-known/`.
+namespace bskills.sources
+
+/// The name of this kind of source in lock files and telemetry.
+pub const WELL_KNOWN_PROVIDER_ID: str = "well-known"
+pub const WELL_KNOWN_DISPLAY_NAME: str = "Well-Known Skills"
+
+/// A skill from a website.
+@derive(Eq)
+pub struct WellKnownSkill {
+    pub name: str,
+    pub description: str,
+    /// The text of `SKILL.md`.
+    pub content: str,
+    /// The name in the index, which is the folder to install into.
+    pub install_name: str,
+    pub source_url: str,
+    /// The `metadata` of the frontmatter, or `Null` when it is no mapping.
+    pub metadata: std.json.Value,
+    /// Only `SKILL.md` until [[load_well_known_skill]] has fetched the rest.
+    pub files: Vec<ArchiveFile>,
+    pub entry: WellKnownEntry,
+}
+
+/// A skill whose supporting files may not be fetched yet.
+@derive(Eq)
+pub struct DiscoveredWellKnownSkill {
+    pub skill: WellKnownSkill,
+    /// Every file that the skill will have.
+    pub file_paths: Vec<str>,
+    /// The files that are still to be fetched.
+    priv unloaded: Vec<str>,
+}
+
+/// The skills that the page `url` publishes, with all their files.
+/// @fails bskills.core.Diag as [[discover_well_known_skills]] and [[load_well_known_skill]].
+pub fn fetch_all_well_known_skills(url: str, options: WellKnownOptions) -> Vec<WellKnownSkill> needs { http.Client, std.sys.Env, std.tasks.Tasks } fails { bskills.core.Diag } {
+    [load_well_known_skill(discovered)? for discovered in discover_well_known_skills(url, options)?]
+}
+
+/// The skills that the page `url` publishes, without the supporting files of version 0.1.0 entries.
+/// @fails bskills.core.Diag `SKILLS_WELLKNOWN_SCOPE_NOT_FOUND` when only the root of the site has
+/// skills, a wrong digest, or an index that is too large or rate limited.
+pub fn discover_well_known_skills(url: str, options: WellKnownOptions) -> Vec<DiscoveredWellKnownSkill> needs { http.Client, std.sys.Env, std.tasks.Tasks } fails { bskills.core.Diag } {
+    let page = parse_well_known_page(url) ?? return []
+    let indexes = find_indexes(page, options)?
+    let with_internal = options.include_internal || bskills.skills.should_install_internal_skills()
+    for index in indexes {
+        if !index.place.is_scoped { continue }
+        let results = bskills.utils.map_concurrent(index.entries, bskills.utils.http_concurrency(), { entry: WellKnownEntry => try discover_entry(entry) })
+        let skills: Vec<DiscoveredWellKnownSkill> = []
+        for result in move results {
+            let .Some(found) = result? else { continue }
+            if with_internal || !bskills.skills.is_internal_skill(.Some(found.skill.metadata.clone())) { skills.push(found) }
+        }
+        if !skills.is_empty() { return skills }
+    }
+    if indexes.any({ index => !index.place.is_scoped }) { fail scope_not_found(page.path, page.root_url) }
+    []
+}
+
+/// The skill of one index entry with all its files, or `None` when it cannot be read.
+/// @fails bskills.core.Diag as [[load_well_known_skill]], or for an artifact with the wrong digest.
+pub fn fetch_well_known_entry(entry: WellKnownEntry) -> Option<WellKnownSkill> needs { http.Client, std.sys.Env, std.tasks.Tasks } fails { bskills.core.Diag } {
+    .Some(load_well_known_skill(discover_entry(entry)? ?? return .None)?)
+}
+
+/// Fetches an artifact, or only the `SKILL.md` of a version 0.1.0 entry.
+priv fn discover_entry(entry: WellKnownEntry) -> Option<DiscoveredWellKnownSkill> needs { http.Client } fails { bskills.core.Diag } {
+    match entry.location {
+        .Files { files, .. } => {
+            let content = fetch_legacy_skill_md(entry) ?? return .None
+            let skill = well_known_skill(content, entry, [skill_md_file(content)]) ?? return .None
+            let unloaded = [path.clone() for path in files if !is_root_skill_md(path)]
+            let file_paths: Vec<str> = ["SKILL.md"]
+            file_paths.append_cloned(unloaded)
+            .Some(DiscoveredWellKnownSkill { skill, file_paths, unloaded })
+        },
+        .Artifact { url, digest, format } => {
+            let files = fetch_artifact_files(entry.name, url, digest, format)? ?? return .None
+            let at = files.find_index({ file => file.path == "SKILL.md" }) ?? return .None
+            let content = decode_text(files[at].contents)
+            files[at] = skill_md_file(content)
+            let skill = well_known_skill(content, entry, files) ?? return .None
+            .Some(DiscoveredWellKnownSkill { file_paths: [file.path.clone() for file in skill.files], skill, unloaded: [] })
+        },
+    }
+}
+
+priv fn skill_md_file(content: str) -> ArchiveFile { ArchiveFile { path: "SKILL.md", contents: std.bytes.of_str(content) } }
+
+/// The skill with `files`, or `None` when `SKILL.md` has no name or description.
+priv fn well_known_skill(content: str, entry: WellKnownEntry, move files: Vec<ArchiveFile>) -> Option<WellKnownSkill> {
+    let front = bskills.skills.parse_frontmatter(content) ?? return .None
+    let name = front.text("name") ?? return .None
+    let description = front.text("description") ?? return .None
+    let metadata = front.data.get("metadata") ?? .Null
+    .Some(WellKnownSkill {
+        name: bskills.skills.sanitize_metadata(name),
+        description: bskills.skills.sanitize_metadata(description),
+        content: content.clone(),
+        install_name: entry.name.clone(),
+        source_url: well_known_entry_source_url(entry),
+        metadata: if metadata is .Object { .. } { metadata } else { .Null },
+        files,
+        entry: entry.clone(),
+    })
+}
+
+/// The skill with all its files.
+/// @fails bskills.core.Diag `SKILLS_WELLKNOWN_FILE_FETCH_FAILED` as [[fetch_legacy_files]].
+pub fn load_well_known_skill(discovered: DiscoveredWellKnownSkill) -> WellKnownSkill needs { http.Client, std.sys.Env, std.tasks.Tasks } fails { bskills.core.Diag } {
+    let skill = discovered.skill.clone()
+    if skill.entry.location is .Files { base_url, well_known_path, .. } {
+        let directory = legacy_directory_url(skill.entry.name, base_url, well_known_path)
+        skill.files.append_move(fetch_legacy_files(skill.entry.name, directory, discovered.unloaded, skill.content.len())?)
+    }
+    skill
+}
+
+/// The host of `url` without `www.`, or `unknown`.
+pub fn well_known_source_identifier(url: str) -> str {
+    let parsed = std.url.parse(url) ?? return "unknown"
+    parsed.host.strip_prefix("www.") ?? parsed.host
+}
+
+/// A digest that changes when the skill does: the one in the index, or one over its files.
+pub fn compute_well_known_skill_digest(skill: WellKnownSkill) -> str {
+    let published = text_member(skill.entry.index_entry, "digest")
+    if published != "" { return published.to_owned() }
+    let order = [i for i in 0..skill.files.len()]
+    order.sort_by { a, b => skill.files[a].path.cmp(skill.files[b].path) }
+    let hasher = std.crypto.Sha256.new()
+    for i in order {
+        hasher.update(skill.files[i].path)
+        hasher.update("\0")
+        hasher.update(skill.files[i].contents)
+        hasher.update("\0")
+    }
+    "sha256:${std.enc.hex_str(hasher.finish())}"
+}
+
+priv fn scope_not_found(scope_path: str, root_url: str) -> bskills.core.Diag {
+    bskills.core.diag("SKILLS_WELLKNOWN_SCOPE_NOT_FOUND", "No skills found for the scoped path '$scope_path' on $root_url. Not falling back to the root skills index because that would install every skill the host publishes. Check the URL, or run 'skills add $root_url' to install from the root index.")
+}

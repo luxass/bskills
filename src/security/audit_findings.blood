@@ -1,0 +1,106 @@
+/// What the audits of a skill mean for the user: one finding for each provider that flags it, with
+/// text that is safe to print.
+namespace bskills.security
+
+/// A problem that one provider reports. Its text is safe to print.
+@derive(Eq, Show)
+pub struct AuditFinding {
+    pub provider: str,
+    /// Such as `Socket: 2 alerts`.
+    pub short_summary: str,
+    /// Such as `FAIL · HIGH`.
+    pub label: str,
+    pub status: str,
+    pub severity: str,
+    pub summary: str,
+    pub categories: Vec<str>,
+    /// Empty when the repository is not known.
+    pub review_url: str,
+}
+
+/// The findings in one skill's audits, in the order that providers are shown.
+pub fn extract_skill_findings(audits: Map<str, PartnerAudit>, source: Option<str>, slug: str) -> Vec<AuditFinding> {
+    let findings: Vec<AuditFinding> = []
+    for provider in AUDIT_PROVIDERS {
+        let .Some(audit) = audits.get_view(provider.key()) else { continue }
+        if is_flagged_audit(audit) { findings.push(finding_from(audit, provider, source, slug)) }
+    }
+    findings
+}
+
+priv fn finding_from(audit: PartnerAudit, provider: AuditProvider, source: Option<str>, slug: str) -> AuditFinding {
+    let alerts = audit.alerts ?? 0
+    let status = audit_word(audit.status ?? "warn", "warn")
+    // A critical summary stays critical when the details name a lower level.
+    let severity = if audit.risk == "critical" { "critical" } else { audit_word(audit.risk_level ?? audit.risk, "unknown") }
+    let short_detail = if provider is .Socket && alerts > 0 {
+        format_alert_count(alerts)
+    } else if is_risky(audit.risk) {
+        "${audit.risk} risk"
+    } else if alerts > 0 {
+        format_alert_count(alerts)
+    } else {
+        status.clone()
+    }
+    let fallback_summary = if alerts > 0 { "${format_alert_count(alerts)} reported." } else { "${capitalized(audit.risk)} risk reported." }
+    let categories = [bskills.skills.sanitize_metadata(category) for category in audit.categories ?? []]
+    categories.retain { category => category != "" }
+    let upper_status = status.upper()
+    let upper_severity = severity.upper()
+    AuditFinding {
+        provider: bskills.skills.sanitize_metadata(audit.provider ?? provider.label()),
+        short_summary: "${provider.short_label()}: $short_detail",
+        label: if upper_severity == "UNKNOWN" || upper_severity == upper_status { upper_status } else { "$upper_status · $upper_severity" },
+        status,
+        severity,
+        summary: bskills.skills.sanitize_metadata(audit.summary ?? fallback_summary),
+        categories,
+        review_url: match source {
+            .Some(repo) => provider_audit_url(repo, slug, provider.slug()),
+            .None => "",
+        },
+    }
+}
+
+priv fn format_alert_count(count: i64) -> str { if count == 1 { "1 alert" } else { "$count alerts" } }
+
+/// `text` with its first letter in upper case.
+priv fn capitalized(text: str) -> str {
+    if text == "" || text.byte(0) >= 0x80 { return text.clone() }
+    "${std.text.upper(text[..1])}${text[1..]}"
+}
+
+/// `text` in lowercase and safe to print, or `fallback` when nothing is left.
+priv fn audit_word(text: str, fallback: str) -> str {
+    let word = bskills.skills.sanitize_metadata(text.lower())
+    if word == "" { fallback.clone() } else { word }
+}
+
+/// Whether any finding is critical.
+pub fn has_critical_findings(findings: [AuditFinding]) -> bool {
+    findings.any({ finding => finding.severity.lower() == "critical" })
+}
+
+/// The page of the repository `source` on skills.sh.
+pub fn source_audit_base_url(source: str) -> str {
+    let url = "https://skills.sh"
+    for part in source.split("/") {
+        url.push("/")
+        std.url.encode_component(mut url, part)
+    }
+    url
+}
+
+/// The page of the skill `slug` on skills.sh.
+pub fn skill_audit_url(source: str, slug: str) -> str {
+    let url = "${source_audit_base_url(source)}/"
+    std.url.encode_component(mut url, slug)
+    url
+}
+
+/// The page with one provider's audit of the skill `slug` on skills.sh.
+pub fn provider_audit_url(source: str, slug: str, provider_slug: str) -> str {
+    let url = "${skill_audit_url(source, slug)}/security/"
+    std.url.encode_component(mut url, provider_slug)
+    url
+}

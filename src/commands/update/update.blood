@@ -6,7 +6,7 @@ pub fn run_update(mut ctx: Context, args: Vec<str>, check_only: bool) -> u8 need
     let audit: Option<bool> = if args.contains("--audit") { .Some(true) } else if args.contains("--bypass-audit") { .Some(false) } else { .None }
     ctx.load_config(args, audit)?
     let options = parse_update_options(args)?
-    ctx.console.rail_warnings = true
+    ctx.console.marks_warnings = true
     if options.json { ctx.update_as_json(options, check_only)? } else { ctx.update_with_text(options, check_only)? }
 }
 

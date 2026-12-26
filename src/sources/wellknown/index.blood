@@ -1,0 +1,263 @@
+/// The index in which a website lists its skills under `/.well-known/`. Version 0.2.0 lists artifacts
+/// with a digest, and version 0.1.0 lists the files of each skill. An index is untrusted.
+namespace bskills.sources
+
+priv const DISCOVERY_SCHEMA_V2: str = "https://schemas.agentskills.io/discovery/0.2.0/schema.json"
+
+/// Where an index can be, best first.
+priv const WELL_KNOWN_PATHS: [str; 2] = [".well-known/agent-skills", ".well-known/skills"]
+
+priv const DISCOVERY_TIMEOUT_MS: u64 = 10_000
+
+/// An index that was found.
+@derive(Eq)
+pub struct WellKnownIndex {
+    pub entries: Vec<WellKnownEntry>,
+    priv place: IndexPlace,
+}
+
+/// A valid entry of an index.
+@derive(Eq)
+pub struct WellKnownEntry {
+    pub name: str,
+    pub description: str,
+    pub location: WellKnownLocation,
+    /// The entry as published, with fields that this code does not know. Untrusted.
+    pub index_entry: std.json.Value,
+}
+
+/// Where the files of an indexed skill are.
+@derive(Eq)
+pub enum WellKnownLocation {
+    /// Version 0.1.0: `files` below `<base_url>/<well_known_path>/<skill name>`.
+    Files { files: Vec<str>, base_url: str, well_known_path: str },
+    /// Version 0.2.0: one file at `url`, whose SHA-256 is `digest`.
+    Artifact { url: str, digest: str, format: ArtifactFormat },
+}
+
+@derive(Eq, Copy)
+pub enum ArtifactFormat { SkillMd, Archive }
+
+@derive(Copy)
+pub struct WellKnownOptions {
+    pub include_internal: bool = false,
+    /// `max_index_bytes` of [[bskills.config.RuntimePolicy]].
+    pub max_index_bytes: u64 = bskills.config.DEFAULT_MAX_INDEX_BYTES,
+    /// Tells the server that this is an update check and no install.
+    pub is_update_check: bool = false,
+}
+
+/// The best index for the page `url`, or `None` when there is none.
+/// @fails bskills.core.Diag `SKILLS_WELLKNOWN_INDEX_TOO_LARGE` or `SKILLS_WELLKNOWN_INDEX_RATE_LIMITED`.
+pub fn fetch_well_known_index(url: str, options: WellKnownOptions) -> Option<WellKnownIndex> needs { http.Client, std.sys.Env, std.tasks.Tasks } fails { bskills.core.Diag } {
+    let page = parse_well_known_page(url) ?? return .None
+    find_indexes(page, options)?.get_cloned(0)
+}
+
+/// The page that a user named, split for the search of its index.
+priv struct WellKnownPage {
+    priv root_url: str,
+    /// Without a final `/`. Empty for the root of the site.
+    priv path: str,
+    priv is_pack_page: bool,
+}
+
+priv fn parse_well_known_page(url: str) -> Option<WellKnownPage> {
+    let parsed = std.url.parse(url) ?? return .None
+    if parsed.scheme != "http" && parsed.scheme != "https" { return .None }
+    let path = without_final_slash(parsed.path)
+    .Some(WellKnownPage { root_url: parsed.origin(), is_pack_page: skills_sh_pack_path(parsed) == .Some(path.clone()), path })
+}
+
+/// A place where an index can be.
+@derive(Eq)
+priv struct IndexPlace {
+    priv index_url: str,
+    priv base_url: str,
+    priv well_known_path: str,
+    /// It belongs to the page that the user named, and not to the root of its site.
+    priv is_scoped: bool,
+}
+
+/// The places to look for the index of `page`, best first: `agent-skills` before `skills`, then the
+/// page before the root of its site.
+priv fn index_places(page: WellKnownPage) -> Vec<IndexPlace> {
+    let places: Vec<IndexPlace> = []
+    for well_known_path in WELL_KNOWN_PATHS {
+        for is_scoped in [true, false] {
+            if !is_scoped && page.path == "" { continue }
+            let base_url = if is_scoped { "${page.root_url}${page.path}" } else { page.root_url.clone() }
+            places.push(IndexPlace { index_url: "$base_url/$well_known_path/index.json", base_url, well_known_path: well_known_path.clone(), is_scoped })
+        }
+    }
+    places
+}
+
+/// Every index for `page`, best first.
+priv fn find_indexes(page: WellKnownPage, options: WellKnownOptions) -> Vec<WellKnownIndex> needs { http.Client, std.sys.Env, std.tasks.Tasks } fails { bskills.core.Diag } {
+    let places = index_places(page)
+    let probes = bskills.utils.map_concurrent(places, bskills.utils.http_concurrency(), { place: IndexPlace => probe_index(place, options) })
+    let found: Vec<WellKnownIndex> = []
+    for i in 0..places.len() {
+        if probes[i] is .Found { entries } { found.push(WellKnownIndex { entries: entries.clone(), place: places[i].clone() }) }
+    }
+    // Never answer with the index of the whole site when that of the page could not be read.
+    if !(found.any({ index => index.place.is_scoped })) {
+        if url_with_probe(places, probes, .TooLarge, true) is .Some(url) { fail index_too_large(url, options.max_index_bytes) }
+        if found.is_empty() && url_with_probe(places, probes, .TooLarge, false) is .Some(url) { fail index_too_large(url, options.max_index_bytes) }
+        if page.is_pack_page && url_with_probe(places, probes, .RateLimited, true) is .Some(url) { fail index_rate_limited(url) }
+    }
+    found
+}
+
+@derive(Eq)
+priv enum IndexProbe {
+    Missing,
+    RateLimited,
+    TooLarge,
+    Found { entries: Vec<WellKnownEntry> },
+}
+
+/// The first of `places` whose probe ended as `outcome`.
+priv fn url_with_probe(places: [IndexPlace], probes: [IndexProbe], outcome: IndexProbe, is_scoped: bool) -> Option<str> {
+    for i in 0..places.len() {
+        if probes[i] == outcome && places[i].is_scoped == is_scoped { return .Some(places[i].index_url.clone()) }
+    }
+    .None
+}
+
+priv fn probe_index(place: IndexPlace, options: WellKnownOptions) -> IndexProbe needs { http.Client } {
+    let max_bytes = options.max_index_bytes
+    let headers: Vec<(str, str)> = if options.is_update_check { [("X-Skills-Update-Check", "1")] } else { [] }
+    let response = fetch_url(place.index_url, headers, DISCOVERY_TIMEOUT_MS, max_bytes) catch {
+        http.ClientError.Response { status, kind, .. } => {
+            if status == 429 { return .RateLimited }
+            return if is_success_status(status) && kind is .BodyTooLarge { .. } { .TooLarge } else { .Missing }
+        },
+        http.ClientError.Request { .. } => return .Missing,
+    }
+    if response.status == 429 { return .RateLimited }
+    if !response.is_ok() { return .Missing }
+    if is_body_over(response, max_bytes) { return .TooLarge }
+    .Found { entries: read_well_known_index(response.body, place) ?? return .Missing }
+}
+
+/// The entries in the index `bytes`, or `None` when it is no index that this version knows.
+/// One invalid entry makes a version 0.1.0 index invalid, and is left out of a 0.2.0 one.
+priv fn read_well_known_index(bytes: [u8], place: IndexPlace) -> Option<Vec<WellKnownEntry>> {
+    let index = parse_json(decode_text(bytes)) ?? return .None
+    let .Some(skills) = list_member(index, "skills") else { return .None }
+    let entries: Vec<WellKnownEntry> = []
+    if index.get_view("$$schema") is .None {
+        for skill in skills { entries.push(legacy_entry(skill, place) ?? return .None) }
+        return .Some(entries)
+    }
+    if text_member(index, "$$schema") != DISCOVERY_SCHEMA_V2 { return .None }
+    for skill in skills {
+        if artifact_entry(skill, place.index_url) is .Some(entry) { entries.push(entry) }
+    }
+    if entries.is_empty() { .None } else { .Some(entries) }
+}
+
+/// The entry `raw` of a version 0.1.0 index, or `None` when it is not valid.
+priv fn legacy_entry(raw: std.json.Value, place: IndexPlace) -> Option<WellKnownEntry> {
+    let name = text_member(raw, "name")
+    let description = text_member(raw, "description")
+    if !is_well_known_name(name) || description == "" { return .None }
+    let .Some(listed) = list_member(raw, "files") else { return .None }
+    let files: Vec<str> = []
+    for item in listed {
+        let path = item.as_str() ?? return .None
+        if !is_safe_legacy_path(path) { return .None }
+        files.push(path)
+    }
+    if !(files.any({ path => is_root_skill_md(path) })) { return .None }
+    .Some(WellKnownEntry {
+        name: name.to_owned(),
+        description: description.to_owned(),
+        location: .Files { files, base_url: place.base_url.clone(), well_known_path: place.well_known_path.clone() },
+        index_entry: raw.clone(),
+    })
+}
+
+/// The entry `raw` of the version 0.2.0 index at `index_url`, or `None` when it is not valid. The
+/// artifact must use HTTPS, or HTTP when the index did too.
+priv fn artifact_entry(raw: std.json.Value, index_url: str) -> Option<WellKnownEntry> {
+    let name = text_member(raw, "name")
+    let description = text_member(raw, "description")
+    let digest = text_member(raw, "digest")
+    let reference = text_member(raw, "url")
+    if !is_well_known_name(name) || description == "" || is_long_description(description) { return .None }
+    if reference == "" || !is_sha256_digest(digest) { return .None }
+    let format: ArtifactFormat = match text_member(raw, "type") {
+        "skill-md" => .SkillMd,
+        "archive" => .Archive,
+        _ => return .None,
+    }
+    let url = std.url.resolve(index_url, reference) ?? return .None
+    if url.scheme != "https" && !(url.scheme == "http" && index_url.starts_with("http:")) { return .None }
+    .Some(WellKnownEntry {
+        name: name.to_owned(),
+        description: description.to_owned(),
+        location: .Artifact { url: url.href(), digest: digest.to_owned(), format },
+        index_entry: raw.clone(),
+    })
+}
+
+/// Lowercase letters, digits and single hyphens between them, at most 64.
+priv fn is_well_known_name(name: str) -> bool {
+    let bytes: [u8] = name
+    name.len() <= 64 && is_domain_label(name) && !name.contains("--") && !(bytes.any({ b => std.text.is_ascii_upper(b) }))
+}
+
+/// Refuses absolute paths, Windows roots, NUL and `..`.
+priv fn is_safe_legacy_path(path: str) -> bool {
+    path != "" && !path.starts_with("/") && !path.starts_with("\\") && !path.contains("\0") && !path.contains("..")
+}
+
+priv fn is_root_skill_md(path: str) -> bool { path.ascii_lower_str() == "skill.md" }
+
+priv fn is_sha256_digest(digest: str) -> bool {
+    let hash = digest.strip_prefix("sha256:") ?? return false
+    hash.len() == 64 && std.enc.is_lower_hex(hash)
+}
+
+/// Whether `description` is longer than 1024 UTF-16 code units, which is what upstream counts.
+priv fn is_long_description(description: str) -> bool {
+    utf16_prefix_len(description, 1024) < description.len()
+}
+
+/// The URL that names the skill in a lock file.
+pub fn well_known_entry_source_url(entry: WellKnownEntry) -> str {
+    match entry.location {
+        .Files { base_url, well_known_path, .. } => "${legacy_directory_url(entry.name, base_url, well_known_path)}/SKILL.md",
+        .Artifact { url, .. } => url.clone(),
+    }
+}
+
+priv fn legacy_directory_url(name: str, base_url: str, well_known_path: str) -> str {
+    "${without_final_slash(base_url)}/$well_known_path/$name"
+}
+
+priv fn index_rate_limited(url: str) -> bskills.core.Diag {
+    bskills.core.Diag {
+        code: "SKILLS_WELLKNOWN_INDEX_RATE_LIMITED",
+        why: "Well-known skills index at $url was rate limited (HTTP 429).",
+        fix: "Wait for the rate limit to reset, then retry.",
+    }
+}
+
+priv fn index_too_large(url: str, max_bytes: u64) -> bskills.core.Diag {
+    bskills.core.Diag {
+        code: "SKILLS_WELLKNOWN_INDEX_TOO_LARGE",
+        why: "Well-known skills index at $url is larger than the ${format_byte_limit(max_bytes)} limit.",
+        fix: "Set wellKnown.maxIndexSize to a larger value (for example `bskills config set wellKnown.maxIndexSize 8MiB`).",
+    }
+}
+
+priv fn format_byte_limit(bytes: u64) -> str {
+    if bytes % 1_073_741_824 == 0 { return "${bytes / 1_073_741_824} GiB" }
+    if bytes % 1_048_576 == 0 { return "${bytes / 1_048_576} MiB" }
+    if bytes % 1024 == 0 { return "${bytes / 1024} KiB" }
+    "$bytes bytes"
+}

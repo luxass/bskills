@@ -1,0 +1,245 @@
+/// Clones repositories into temp folders. Submodules are in `submodules.blood`, and reading a clone
+/// is in `objects.blood`.
+namespace bskills.sources
+
+priv const MAX_SPARSE_SUBPATH_LENGTH: u64 = 4096
+priv const GH_STATUS_TIMEOUT_MS: u64 = 5000
+
+/// The clones of this process.
+pub struct GitClones {
+    /// The folders whose links may point anywhere in the clone.
+    pub roots: CloneRoots,
+    /// The policy from the user's config, for clones that name none.
+    pub submodules: bskills.config.SubmodulesPolicy = .SameHost,
+    priv contexts: Map<str, CloneContext>,
+}
+
+/// How a clone was made, so that its submodules are fetched the same way.
+priv struct CloneContext {
+    priv repo_url: str = "",
+    priv submodules: Option<bskills.config.SubmodulesPolicy> = .None,
+    priv env: Vec<(str, str)> = [],
+}
+
+pub fn GitClones.new() -> GitClones { GitClones { roots: CloneRoots.new(), contexts: Map.new() } }
+
+@derive(Eq, Show)
+pub struct CloneOptions {
+    /// A branch, a tag or a full commit SHA.
+    pub git_ref: Option<str> = .None,
+    /// The only folder that is needed. The clone may hold more.
+    pub subpath: Option<str> = .None,
+    pub submodules: Option<bskills.config.SubmodulesPolicy> = .None,
+}
+
+/// Clones `url` into a new temp folder and returns that folder. Remove it with [[cleanup_temp_dir]].
+/// Submodules are left out; see [[fetch_submodules]].
+pub fn clone_repo(mut clones: GitClones, url: str, options: CloneOptions = CloneOptions {}) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { bskills.core.Diag } {
+    if starts_with_ignore_case(url, "ext::") {
+        fail bskills.core.diag("SKILLS_UNSUPPORTED_GIT_TRANSPORT", "Unsupported Git transport: ext")
+    }
+    check_git_arg(url, "URL", url)?
+    if options.git_ref is .Some(git_ref) { check_git_arg(git_ref, "ref", url)? }
+
+    let dir = make_clone_dir() catch { GitFailure { message, .. } => fail clone_failed(url, message) }
+    errdefer remove_temp_dir(dir)
+    let job = CloneJob { url: url.clone(), git_ref: options.git_ref.clone(), dir: dir.clone(), env: [] }
+    try { job.run(options.subpath)? } catch {
+        GitFailure { message, .. } => fail clone_failed(url, message),
+        refusal => fail refusal,
+    }
+    clones.contexts.insert(clone_key(dir), CloneContext { repo_url: job.url, submodules: options.submodules, env: job.env })
+    clones.roots.mark(dir)
+    dir
+}
+
+/// Removes a clone. It refuses a folder outside the temp folder.
+pub fn cleanup_temp_dir(mut clones: GitClones, dir: str) needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag, std.sys.IoError } {
+    let path = absolute_path(dir, .None)?
+    let temp = absolute_path(std.sys.temp_dir(), .None)?
+    if path != temp && !std.path.is_under_in(std.path.host_flavor(), path, temp) {
+        fail bskills.core.diag("SKILLS_CLEANUP_OUTSIDE_TEMP_DIR", "Attempted to clean up directory outside of temp directory")
+    }
+    let _ = clones.contexts.remove(path)
+    clones.roots.unmark(path)
+    if std.sys.Fs.exists(path)? { std.sys.Fs.remove_tree(path)? }
+}
+
+/// The key of a clone in [[GitClones]].
+priv fn clone_key(dir: str) -> str needs { std.sys.Fs } { absolute_path(dir, .None) ?? dir.clone() }
+
+/// Whether `git_ref` is a full 40-character commit SHA.
+pub fn is_commit_sha(git_ref: str) -> bool {
+    git_ref.len() == 40 && git_ref.skip_bytes(0, { b => std.text.is_ascii_hexdigit(b) }) == 40
+}
+
+/// Refuses a URL or ref that git could read as an option, or that holds control characters.
+priv fn check_git_arg(value: str, label: str, url: str) fails { bskills.core.Diag } {
+    if value == "" || value.starts_with("-") || has_control_byte(value) {
+        fail clone_failed(url, "Refusing unsafe git $label")
+    }
+}
+
+/// Makes a new folder that only this user can open.
+priv fn make_clone_dir() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { GitFailure } {
+    let random = std.sys.Random.bytes(8) catch {
+        std.os.Errno { .. } => fail GitFailure { message: "no random name for the temp folder" },
+    }
+    let dir = std.path.join_in(std.path.host_flavor(), std.sys.temp_dir(), "skills-${std.enc.hex_str(random)}")
+    new_private_dir(dir)?
+    dir
+}
+
+priv fn new_private_dir(dir: str) needs { std.sys.Fs } fails { GitFailure } {
+    std.sys.Fs.create_dir_mode(dir, 0o700) catch {
+        std.sys.IoError { kind, .. } => fail GitFailure { message: "could not create the temp folder $dir: $kind" },
+    }
+}
+
+/// One repository to clone. When a login fails, `url` and `env` move on to the next way in, so
+/// afterwards they say how to fetch more from it.
+priv struct CloneJob {
+    priv url: str,
+    priv git_ref: Option<str>,
+    /// The folder to fill.
+    priv dir: str,
+    /// Variables for git that carry the login.
+    priv env: Vec<(str, str)>,
+}
+
+/// Clones with the caller's token, then with the user's own git login, the GitHub CLI and SSH.
+priv fn CloneJob.run(mut job: CloneJob, subpath: Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { bskills.core.Diag, GitFailure } {
+    let auth = resolve_token_auth(job.url)
+    job.env = token_env(auth)
+    if normalize_sparse_subpath(subpath) is .Some(folder) && job.try_sparse(folder)? { return }
+
+    let .Err(failure) = (try job.clone_or_fetch_sha(TOP_LEVEL_GIT_PROTOCOLS)) else { return }
+    let message = redact_git_output(failure.message, job.url, auth)
+    if failure.timed_out || message.contains("timed out") { fail clone_timed_out() }
+    if !is_auth_failure(message) { fail clone_failed(job.url, message) }
+
+    job.env = []
+    if auth is .Some(_) {
+        // A stale token must not break a public clone, nor one that the user's own login can make.
+        job.reset_dir()?
+        if (try job.clone_or_fetch_sha(TOP_LEVEL_GIT_PROTOCOLS)) is .Ok(_) { return }
+    }
+    let remote = parse_github_repo_url(job.url)
+    let refusal = auth_failed(job.url, remote, message)
+    if remote is .Some(repo) && is_github_https_clone_url(job.url) {
+        job.reset_dir()?
+        if (try job.try_gh(repo)) is .Ok(true) { return }
+        job.reset_dir()?
+        job.url = repo.ssh_url()
+        job.env = [("GIT_SSH_COMMAND", std.sys.Env.var("GIT_SSH_COMMAND") ?? "ssh -o BatchMode=yes")]
+        if (try job.clone_or_fetch_sha(NETWORK_GIT_PROTOCOLS)) is .Ok(_) { return }
+    }
+    fail refusal
+}
+
+/// Empties the folder of the clone after a failed attempt.
+priv fn CloneJob.reset_dir(job: CloneJob) needs { std.sys.Fs } fails { GitFailure } {
+    remove_temp_dir(job.dir)
+    new_private_dir(job.dir)?
+}
+
+/// The arguments of a `git clone` of only the newest commit, with `flags`.
+priv fn CloneJob.clone_args(job: CloneJob, flags: Vec<str>) -> Vec<str> {
+    let args: Vec<str> = ["clone", "--depth", "1"]
+    args.append_cloned(flags)
+    args.append_move(branch_args(job.git_ref))
+    args.append_move(["--", job.url.clone(), job.dir.clone()])
+    args
+}
+
+priv fn branch_args(git_ref: Option<str>) -> Vec<str> { if git_ref is .Some(name) { ["--branch", name.clone()] } else { [] } }
+
+/// A shallow clone that falls back to fetching the ref as a commit. `protocols` limits the shallow
+/// clone.
+priv fn CloneJob.clone_or_fetch_sha(job: CloneJob, protocols: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { GitFailure } {
+    let .Err(failure) = (try run_git(git_client(protocols, job.env), "", job.clone_args([]))) else { return }
+    let .Some(sha) = job.git_ref else { fail failure }
+    if !is_commit_sha(sha) || !is_missing_ref_error(failure.message) { fail failure }
+    job.reset_dir()?
+    job.fetch_commit(sha)?
+}
+
+/// Fetches one commit. `git clone --branch` cannot name a commit.
+priv fn CloneJob.fetch_commit(job: CloneJob, sha: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { GitFailure } {
+    let git = git_client(TOP_LEVEL_GIT_PROTOCOLS, job.env)
+    run_git(git, job.dir, ["init"])?
+    run_git(git, job.dir, ["remote", "add", "--", "origin", job.url.clone()])?
+    run_git(git, job.dir, ["fetch", "--depth", "1", "origin", sha.clone()])?
+    let _ = run_git(git, job.dir, ["checkout", "FETCH_HEAD"])?
+}
+
+/// `subpath` for `git sparse-checkout`, or `None` when it needs a full clone.
+pub fn normalize_sparse_subpath(subpath: Option<str>) -> Option<str> {
+    let .Some(raw) = subpath else { return .None }
+    if raw.len() > MAX_SPARSE_SUBPATH_LENGTH { return .None }
+    let folder = raw.trim_matches("/")
+    if folder.starts_with("-") || folder.contains("\\") || has_control_byte(folder) { return .None }
+    if folder.split("/").any({ part => part == "" || part == "." || part == ".." }) { return .None }
+    .Some(folder)
+}
+
+/// Clones only `subpath`. It returns `false` and leaves the folder empty when a full clone is needed.
+priv fn CloneJob.try_sparse(job: CloneJob, subpath: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { GitFailure } {
+    let is_remote = ["https://", "http://", "ssh://", "git@"].any({ prefix => starts_with_ignore_case(job.url, prefix) })
+    if !is_remote { return false }
+    if (try job.sparse_clone(subpath)) is .Ok(_) { return true }
+    job.reset_dir()?
+    false
+}
+
+priv fn CloneJob.sparse_clone(job: CloneJob, subpath: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { GitFailure } {
+    let git = git_client(TOP_LEVEL_GIT_PROTOCOLS, job.env)
+    run_git(git, "", job.clone_args(["--filter=blob:none", "--sparse", "--no-checkout"]))?
+    let reader = GitClient { env: env_with(git.env.clone(), [("GIT_OPTIONAL_LOCKS", "0")]), config: [] }
+    // A link could point outside the sparse folders, so it needs every file.
+    if sparse_subpath_has_symlink(reader, job.dir, subpath)? {
+        run_git(git, job.dir, ["sparse-checkout", "disable"])?
+    } else {
+        run_git(git, job.dir, ["sparse-checkout", "set", "--cone", "--", subpath.clone()])?
+    }
+    let _ = run_git(git, job.dir, ["checkout"])?
+}
+
+/// Whether `subpath` or a folder above it is a link in the cloned commit.
+priv fn sparse_subpath_has_symlink(git: GitClient, dir: str, subpath: str) -> bool needs { std.sys.Env, std.sys.Process } fails { GitFailure } {
+    let ancestors = path_prefixes(subpath.split("/"))
+    let _ = ancestors.pop() ?? ""
+    if !ancestors.is_empty() {
+        // Without `-r`, large folders beside the subpath are not walked.
+        let args: Vec<str> = ["--literal-pathspecs", "ls-tree", "-z", "HEAD", "--"]
+        args.append_cloned(ancestors)
+        let above = parse_tree_entries(run_git(git, dir, args)?)
+        if above.any({ entry => entry.kind is .Symlink && ancestors.contains(entry.path) }) { return true }
+    }
+    let below = run_git(git, dir, ["--literal-pathspecs", "ls-tree", "-r", "-z", "HEAD", "--", subpath.clone()])?
+    parse_tree_entries(below).any({ entry => entry.kind is .Symlink })
+}
+
+/// Clones with the GitHub CLI and its login. It returns `false` when the CLI is not logged in.
+priv fn CloneJob.try_gh(job: CloneJob, remote: GitHubRemote) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { GitFailure } {
+    let env = env_with(git_env_for_other_repo(), [("GIT_TERMINAL_PROMPT", "0")])
+    let status = run_program("gh", ["auth", "status", "-h", remote.host.clone()], env, GH_STATUS_TIMEOUT_MS) ?? return false
+    let target = if gh_uses_ssh("${status.stdout}${status.stderr}") { remote.ssh_url() } else { remote.slug() }
+    let args: Vec<str> = ["repo", "clone", target, job.dir.clone(), "--", "--depth=1"]
+    args.append_move(branch_args(job.git_ref))
+    // `gh` starts git itself, so the config that disarms the repository goes through the environment.
+    let parameters = env.get("GIT_CONFIG_PARAMETERS") ?? ""
+    for entry in no_repo_executables() {
+        if parameters != "" { parameters.push(" ") }
+        parameters.push("'$entry'")
+    }
+    let clone_env = env_with(env, [("GIT_ALLOW_PROTOCOL", NETWORK_GIT_PROTOCOLS), ("GIT_CONFIG_PARAMETERS", parameters)])
+    run_program("gh", args, clone_env, clone_timeout_ms())?
+    true
+}
+
+/// Whether `gh auth status` says that git operations use SSH.
+priv fn gh_uses_ssh(status: str) -> bool {
+    let answers = status.lower().split("git operations protocol:")
+    answers[1..].any({ answer => answer != "" && is_git_space(answer.byte(0)) && answer.trim_start().starts_with("ssh") })
+}

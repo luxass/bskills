@@ -1,0 +1,235 @@
+/// Draws the searchable list as lines of text.
+namespace bskills.ui
+
+/// The items with one entry for each value.
+priv fn distinct_items(items: Vec<SearchItem>) -> Vec<SearchItem> {
+    let seen: Vec<str> = []
+    let kept: Vec<SearchItem> = []
+    for item in items {
+        if seen.contains(item.value) { continue }
+        seen.push(item.value.clone())
+        kept.push(item.clone())
+    }
+    kept
+}
+
+/// `●` when all of `total` are selected, `◐` for some and `○` for none.
+priv fn radio(palette: Palette, selected: u64, total: u64) -> str {
+    if selected == 0 { palette.dim("○") } else if selected == total { palette.green("◉") } else { palette.yellow("◐") }
+}
+
+priv fn count_selected(prompt: SearchPrompt, indexes: Vec<u64>) -> u64 {
+    [i for i in indexes if prompt.selected.contains(prompt.options.items[i].value)].len()
+}
+
+/// The labels of the chosen items, in list order.
+priv fn selected_labels(prompt: SearchPrompt) -> Vec<str> {
+    [item.label.clone() for item in distinct_items(prompt.options.items) if prompt.selected.contains(item.value)]
+}
+
+/// The locked section when it has items.
+priv fn visible_locked_section(prompt: SearchPrompt) -> Option<LockedSection> {
+    if prompt.options.locked is .Some(locked) && locked.items.len() > 0 { .Some(locked.clone()) } else { .None }
+}
+
+/// The answer in one line, for the finished prompt.
+priv fn search_summary(prompt: SearchPrompt) -> str {
+    let extra = selected_labels(prompt)
+    let .Some(locked) = visible_locked_section(prompt) else { return format_list(extra) }
+    let label = if locked.hidden_count > 0 {
+        "${without_last_parentheses(locked.title)} (${locked.items.len() + locked.hidden_count})"
+    } else { format_list([item.label.clone() for item in locked.items], 3) }
+    if extra.len() > 0 { "${label} + ${format_list(extra)}" } else { label }
+}
+
+/// `Universal (.agents/skills)` as `Universal`.
+priv fn without_last_parentheses(title: str) -> str {
+    let text = title.trim()
+    if !text.ends_with(")") { return title.clone() }
+    let at = text.len() - 1
+    while at > 0 {
+        at -= 1
+        if text.byte(at) == ')' { break }
+        if text.byte(at) == '(' { return bskills.utils.trim_js_end(text[..at]) }
+    }
+    title.clone()
+}
+
+/// The lines of the prompt in its present state.
+priv fn search_frame(prompt: SearchPrompt, palette: Palette, size: ScreenSize) -> Vec<str> {
+    match prompt.status {
+        .Submitted => [finished_line(palette, true, prompt.options.message, search_summary(prompt))],
+        .Cancelled => [finished_line(palette, false, prompt.options.message, "cancelled")],
+        .Active => active_search_frame(prompt, palette, size),
+    }
+}
+
+/// The open prompt. When the terminal is too short, the list shrinks first, then the detail text
+/// goes, then the summary.
+priv fn active_search_frame(prompt: SearchPrompt, palette: Palette, size: ScreenSize) -> Vec<str> {
+    // One row stays free, so that the terminal does not scroll.
+    let max_rows = if size.rows is .Some(rows) { std.num.max(rows, 2) - 1 } else { std.u64.MAX }
+    let show_detail = prompt.options.show_detail
+    let show_summary = prompt.options.show_selected_summary
+    let lines: Vec<str> = []
+    for (detail, summary) in [(show_detail, show_summary), (false, show_summary), (false, false)] {
+        lines = fitted_search_frame(prompt, palette, size.columns, max_rows, detail, summary)
+        if rows_for_lines(lines, size.columns) <= max_rows { break }
+    }
+    lines
+}
+
+/// The frame with as many items as fit in `max_rows`, but at least one.
+priv fn fitted_search_frame(prompt: SearchPrompt, palette: Palette, columns: u64, max_rows: u64, show_detail: bool, show_summary: bool) -> Vec<str> {
+    let head = search_head_lines(prompt, palette)
+    let foot = search_foot_lines(prompt, palette, columns, show_detail, show_summary)
+    let visible = std.num.max(prompt.options.max_visible, 1)
+    loop {
+        let lines = head.clone()
+        lines.append_move(search_item_lines(prompt, palette, visible))
+        lines.append_cloned(foot)
+        if visible == 1 || rows_for_lines(lines, columns) <= max_rows { return lines }
+        visible -= 1
+    }
+}
+
+priv fn search_head_lines(prompt: SearchPrompt, palette: Palette) -> Vec<str> {
+    let lines: Vec<str> = ["  ${palette.cyan("?")} ${palette.bold(prompt.options.message)}"]
+    if visible_locked_section(prompt) is .Some(locked) {
+        let labels: Vec<str> = [item.label.clone() for item in locked.items]
+        labels.truncate(2)
+        let hidden = locked.items.len() + locked.hidden_count - labels.len()
+        let list = if hidden > 0 { "${std.text.join(labels, ", ")} +${hidden} more" } else { std.text.join(labels, ", ") }
+        lines.push("    ${palette.green("◉")} ${palette.dim(locked.title)} ${palette.dim("· ${list}")}")
+    }
+    if prompt.options.searchable {
+        let input = if prompt.query == "" { "${palette.inverse("T")}${palette.dim("ype to filter…")}" } else { "${prompt.query}${palette.inverse(" ")}" }
+        lines.push("    ${palette.dim("Search:")} ${input}")
+    }
+    if has_select_all(prompt) {
+        let total = distinct_items(prompt.options.items).len()
+        let chosen = selected_labels(prompt).len()
+        let at_cursor = prompt.cursor == 0
+        lines.push("  ${cursor_mark(palette, at_cursor)} ${radio(palette, chosen, total)} ${row_label(palette, palette.bold("Select All"), at_cursor)} ${palette.dim("(${chosen}/${total})")}")
+    }
+    lines
+}
+
+priv fn cursor_mark(palette: Palette, at_cursor: bool) -> str { if at_cursor { palette.cyan("›") } else { " " } }
+
+priv fn row_label(palette: Palette, label: str, at_cursor: bool) -> str { if at_cursor { palette.underline(label) } else { label.clone() } }
+
+/// What the row at the cursor is about.
+priv fn search_detail(prompt: SearchPrompt) -> str {
+    let .Some(entry) = entry_at_cursor(prompt) else { return "" }
+    match entry {
+        .All => "Select or clear all ${distinct_items(prompt.options.items).len()} skills.",
+        .Group { name, items, .. } => "Select all ${items.len()} skills in ${name}.",
+        .Item { index } => prompt.options.items[index].detail.clone(),
+    }
+}
+
+priv fn search_foot_lines(prompt: SearchPrompt, palette: Palette, columns: u64, show_detail: bool, show_summary: bool) -> Vec<str> {
+    let lines: Vec<str> = []
+    if show_detail {
+        lines.push("")
+        for line in detail_lines(search_detail(prompt), if columns > 6 { columns - 5 } else { 1 }, prompt.options.detail_lines) {
+            lines.push("    ${palette.dim(line)}")
+        }
+    }
+    if show_summary {
+        let labels = selected_labels(prompt)
+        if visible_locked_section(prompt) is .Some(locked) {
+            let total = locked.items.len() + locked.hidden_count
+            lines.push("")
+            lines.push("    ${palette.dim(if labels.len() > 0 { "${total} universal + ${labels.len()} selected" } else { "${total} universal" })}")
+        } else if labels.len() > 0 {
+            lines.push("")
+            lines.push("    ${palette.green("Selected:")} ${format_list(labels, 3)}")
+        }
+    }
+    if prompt.problem != "" {
+        lines.push("  ${palette.yellow("!")} ${palette.yellow(prompt.problem)}")
+    } else {
+        let hint = if !prompt.options.searchable {
+            "↑↓ move · ←→ collapse/expand · space toggle · enter confirm"
+        } else if can_collapse(prompt) {
+            "↑↓ move · ←→ collapse/expand · space toggle · ctrl+a all · enter confirm"
+        } else { "↑↓ move · space toggle · ctrl+a all · enter confirm" }
+        lines.push("    ${palette.dim(hint)}")
+    }
+    lines
+}
+
+/// The part of the list around the cursor, at most `limit` rows, and what is hidden.
+priv fn search_item_lines(prompt: SearchPrompt, palette: Palette, limit: u64) -> Vec<str> {
+    let shown = matching_items(prompt)
+    if shown.len() == 0 { return ["    ${palette.dim(no_match_text(prompt))}"] }
+    let entries = search_entries(prompt)
+    let offset: u64 = if has_select_all(prompt) { 1 } else { 0 }
+    let start: u64 = 0
+    if entries.len() > limit && prompt.cursor > offset + limit / 2 {
+        start = std.num.min(prompt.cursor - offset - limit / 2, entries.len() - limit)
+    }
+    let end = std.num.min(start + limit, entries.len())
+    let label_width = hint_column(prompt, entries, start, end)
+    let lines: Vec<str> = []
+    for i in start..end {
+        let at_cursor = i + offset == prompt.cursor
+        let mark = cursor_mark(palette, at_cursor)
+        match entries[i] {
+            // It stands above the list, in the head.
+            .All => {},
+            .Group { name, items, collapsed } => {
+                let label = row_label(palette, palette.bold(name), at_cursor)
+                lines.push("  ${mark} ${palette.dim(if collapsed { "▸" } else { "▾" })} ${radio(palette, count_selected(prompt, items), items.len())} ${label}")
+            },
+            .Item { index } => {
+                let item = prompt.options.items[index]
+                let hint = if item.hint == "" { "" } else {
+                    let width = text_width(item.label)
+                    let gap = if label_width > width { label_width - width + 2 } else { 2 }
+                    "${" ".repeat(gap)}${palette.dim(item.hint)}"
+                }
+                let label = row_label(palette, item.label, at_cursor)
+                lines.push("  ${mark} ${tree_mark(prompt, palette, shown, index)}${radio(palette, count_selected(prompt, [index]), 1)} ${label}${hint}")
+            },
+        }
+    }
+    let hidden: Vec<str> = []
+    if start > 0 { hidden.push("↑ ${start} more") }
+    if end < entries.len() { hidden.push("↓ ${entries.len() - end} more") }
+    if hidden.len() > 0 { lines.push("    ${palette.dim(std.text.join(hidden, "  "))}") }
+    lines
+}
+
+/// Where hints start: after the widest label among the visible rows, at most 32 cells.
+priv fn hint_column(prompt: SearchPrompt, entries: Vec<SearchEntry>, start: u64, end: u64) -> u64 {
+    let widest: u64 = 0
+    for i in start..end {
+        if entries[i] is .Item { index } {
+            widest = std.num.max(widest, text_width(prompt.options.items[index].label))
+        }
+    }
+    std.num.min(widest, 32)
+}
+
+/// The branch in front of an item that belongs to a group.
+priv fn tree_mark(prompt: SearchPrompt, palette: Palette, shown: Vec<u64>, index: u64) -> str {
+    let group = prompt.options.items[index].group.clone()
+    if !prompt.options.select_groups || group == "" { return "" }
+    let last = index
+    for i in shown {
+        if prompt.options.items[i].group == group { last = i }
+    }
+    "${palette.dim(if last == index { "└─" } else { "├─" })} "
+}
+
+/// Says so when a search finds only choices that are locked in.
+priv fn no_match_text(prompt: SearchPrompt) -> str {
+    if prompt.query != "" && prompt.options.locked is .Some(locked) {
+        let found = filter_search_items(locked.items, prompt.query)
+        if found.len() > 0 { return "Already included: ${std.text.join([locked.items[i].label.clone() for i in found], ", ")}" }
+    }
+    "No matches found"
+}

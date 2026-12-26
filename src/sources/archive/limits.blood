@@ -1,0 +1,65 @@
+/// What every kind of archive has in common: limits, safe paths and refusals. A source controls its
+/// archives, so nothing in them is trusted.
+namespace bskills.sources
+
+/// How much an archive may hold.
+@derive(Eq, Show, Copy)
+pub struct ArchiveLimits {
+    pub max_extracted_bytes: u64,
+    pub max_entries: u64,
+}
+
+/// One regular file of an archive. The path is relative, uses `/`, and has no `..` part.
+@derive(Eq, Show)
+pub struct ArchiveFile {
+    pub path: str,
+    pub contents: Vec<u8>,
+    pub executable: bool = false,
+}
+
+priv fn invalid_archive(reason: str) -> bskills.core.Diag {
+    bskills.core.diag("SKILLS_ARCHIVE_INVALID", reason)
+}
+
+/// The archive names a path outside its own root.
+priv fn unsafe_archive_path(path: str) -> bskills.core.Diag {
+    bskills.core.diag("SKILLS_ARCHIVE_UNSAFE_PATH", "Archive contains unsafe path: ${bskills.skills.sanitize_metadata(path)}")
+}
+
+priv fn archive_link_entry() -> bskills.core.Diag {
+    bskills.core.diag("SKILLS_ARCHIVE_LINK_ENTRY", "Archive links are not supported")
+}
+
+/// `override_env` is the variable that raises the limit.
+priv fn too_many_archive_files(count: u64, max: u64, override_env: Option<str>) -> bskills.core.Diag {
+    bskills.core.diag("SKILLS_ARCHIVE_TOO_MANY_FILES", "Archive contains too many files ($count). Maximum is $max.${override_hint(override_env)}")
+}
+
+/// `override_env` is the variable that raises the limit.
+priv fn archive_too_large(max_bytes: u64, override_env: Option<str>) -> bskills.core.Diag {
+    bskills.core.diag("SKILLS_ARCHIVE_TOO_LARGE", "Archive extracts to more than $max_bytes bytes.${override_hint(override_env)}")
+}
+
+priv fn override_hint(variable: Option<str>) -> str { if variable is .Some(name) { " Set $name to override." } else { "" } }
+
+/// Whether `d` refuses an archive on purpose, rather than saying that the bytes are no archive.
+pub fn is_rejected_archive(d: bskills.core.Diag) -> bool {
+    match d.code {
+        "SKILLS_ARCHIVE_UNSAFE_PATH" | "SKILLS_ARCHIVE_ENCRYPTED_ENTRY" | "SKILLS_ARCHIVE_LINK_ENTRY"
+            | "SKILLS_ARCHIVE_TOO_MANY_FILES" | "SKILLS_ARCHIVE_TOO_LARGE" => true,
+        _ => false,
+    }
+}
+
+/// `raw` with `/` separators and without empty and `.` parts, or `None` when it could leave the
+/// archive's root. A directory keeps its final `/`.
+priv fn normalize_archive_path(raw: str) -> Option<str> {
+    let path = raw.replace("\\", "/")
+    if path == "" || path.contains("\0") || path.starts_with("/") || has_drive_prefix(path) { return .None }
+    let parts = path_segments(path)
+    if parts.contains("..") { return .None }
+    parts.retain { part => part != "." }
+    let normalized = std.text.join(parts, "/")
+    if !path.ends_with("/") { return non_empty(normalized) }
+    .Some(if normalized == "" { "" } else { "$normalized/" })
+}

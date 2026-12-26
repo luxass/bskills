@@ -1,0 +1,91 @@
+/// The `[..]` of a glob.
+namespace bskills.utils
+
+/// The members of a `[..]`.
+@derive(Eq)
+priv struct GlobClass {
+    negated: bool,
+    ranges: Vec<CharRange>,
+    /// Whether `[:graph:]` is in it.
+    graph: bool,
+}
+
+/// A `[..]` as a node, and the offset after it.
+priv struct ParsedGlobClass {
+    node: GlobNode,
+    end: u64,
+}
+
+/// The ASCII members of the class `[:name:]`, without the negated `graph`. `print` holds the control
+/// characters, because Node has it so.
+priv fn glob_class_ranges(name: str) -> Option<Vec<CharRange>> {
+    match name {
+        "ascii" => .Some([one(0, 0x7f)]),
+        "word" => .Some([LOWER, UPPER, DIGIT, one('_', '_')]),
+        "print" => .Some([one(0, 0x1f), one(0x7f, 0x7f)]),
+        "punct" => .Some([one('!', '#'), one('%', '*'), one(',', '/'), one(':', ';'), one('?', '@'), one('[', ']'), one('_', '_'), one('{', '{'), one('}', '}')]),
+        "space" => .Some([one(' ', ' '), one(9, 13)]),
+        "graph" => .Some([]),
+        _ => posix_class(name),
+    }
+}
+
+/// Reads the `[..]` at `start`. `.None` when it does not close: the bracket is then text.
+priv fn parse_glob_class(p: [u32], start: u64) -> Option<ParsedGlobClass> {
+    let i = start + 1
+    let negated = char_at(p, i) == '!' || char_at(p, i) == '^'
+    if negated { i += 1 }
+    let first = i
+    let ranges: Vec<CharRange> = []
+    let graph = false
+    // Whether the class is one plain character, which Node treats as that character.
+    let is_plain = !negated
+    let low: Option<u32> = .None
+    while i < p.len() && (p[i] != ']' || i == first) {
+        let c = p[i]
+        if c == '[' && char_at(p, i + 1) == ':' {
+            let close = i + 2
+            let name = ""
+            while close < p.len() && p[close] >= 'a' && p[close] <= 'z' {
+                std.text.push_scalar(mut name, p[close])
+                close += 1
+            }
+            if char_at(p, close) == ':' && char_at(p, close + 1) == ']' && glob_class_ranges(name) is .Some(named) {
+                if low is .Some(_) { return .Some(ParsedGlobClass { node: .Never, end: p.len() }) }
+                if name == "graph" { graph = true }
+                for range in named { ranges.push(range) }
+                is_plain = false
+                i = close + 2
+                continue
+            }
+        }
+        if low is .Some(from) {
+            if c >= from { ranges.push(one(from, c)) }
+            if c != from { is_plain = false }
+            low = .None
+            i += 1
+        } else if char_at(p, i + 1) == '-' && char_at(p, i + 2) == ']' {
+            ranges.push(one(c, c))
+            ranges.push(one('-', '-'))
+            i += 2
+        } else if char_at(p, i + 1) == '-' {
+            low = .Some(c)
+            i += 2
+        } else {
+            ranges.push(one(c, c))
+            i += 1
+        }
+    }
+    if i >= p.len() { return .None }
+    if ranges.len() == 0 && !graph { return .Some(ParsedGlobClass { node: .Never, end: p.len() }) }
+    if is_plain && ranges.len() == 1 { return .Some(ParsedGlobClass { node: .Char { value: ranges[0].low }, end: i + 1 }) }
+    .Some(ParsedGlobClass { node: .Class { class: GlobClass { negated, ranges, graph } }, end: i + 1 })
+}
+
+priv fn glob_class_holds(class: GlobClass, c: u32) -> bool {
+    let in_ranges = class.ranges.any({ r => r.low <= c && c <= r.high })
+    if !class.graph { return in_ranges != class.negated }
+    let is_graph = c > 0x20 && c != 0x7f
+    if class.ranges.len() == 0 { return is_graph != class.negated }
+    if class.negated { !in_ranges || !is_graph } else { in_ranges || is_graph }
+}

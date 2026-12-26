@@ -14,8 +14,3 @@ pub struct Diag {
 pub fn diag(code: str, why: str) -> Diag {
     Diag { code: code.clone(), why: why.clone() }
 }
-
-/// The text to print for `d`: the message, then the fix on its own line.
-pub fn Diag.format(d: Diag) -> str {
-    if d.fix == "" { d.why.clone() } else { "${d.why}\n${d.fix}" }
-}

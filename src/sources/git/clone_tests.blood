@@ -1,0 +1,914 @@
+namespace bskills.sources
+
+priv const FULL_SHA: str = "6c6076a293e7ffeb108bad2a231cbd855890d3b5"
+priv const GITHUB_URL: str = "https://github.com/acme/skills.git"
+
+/// How a scripted program ends.
+@derive(Eq, Show, Copy)
+priv enum TapeEnd { Exit, NotFound, TimedOut }
+
+/// The answer to the first command line that contains `needle`. An unmatched one exits with 0.
+@derive(Eq, Show)
+priv struct TapeReply {
+    priv needle: str,
+    priv code: u8 = 0,
+    priv stdout: str = "",
+    priv stderr: str = "",
+    priv end: TapeEnd = .Exit,
+}
+
+/// One program that ran, without git's `-c` arguments in `line`.
+@derive(Eq, Show)
+priv struct TapeCall {
+    priv line: str,
+    priv args: Vec<str>,
+    priv env: Vec<str>,
+    priv timeout_ns: u64,
+}
+
+priv struct TapeState {
+    priv replies: Vec<TapeReply>,
+    priv calls: Vec<TapeCall>,
+}
+
+priv shareable service GitTape {
+    fn reply(answer: TapeReply);
+    fn reset();
+    fn calls() -> Vec<TapeCall>;
+    fn run(cmd: std.sys.Command) -> TapeReply;
+}
+
+/// Everything after git's `-c key=value` arguments, joined with spaces.
+priv fn tape_line(cmd: std.sys.Command) -> str {
+    let line: str = cmd.program.clone()
+    let i: u64 = 0
+    while i < cmd.args.len() {
+        if cmd.args[i] == "-c" {
+            i += 2
+            continue
+        }
+        line.push(" ${cmd.args[i]}")
+        i += 1
+    }
+    line
+}
+
+priv layer GitTapeMem: GitTape {
+    let state: std.sync.Shared<std.sync.Mutex<TapeState>> =
+        std.sync.Shared.new_mutex<TapeState>(TapeState { replies: [], calls: [] })
+    fn reply(answer: TapeReply) {
+        std.sync.Shared.with_mutex<TapeState, ()>(state, |mut st: TapeState| { st.replies.push(answer.clone()) })
+    }
+    fn reset() {
+        std.sync.Shared.with_mutex<TapeState, ()>(state, |mut st: TapeState| {
+            st.replies.clear()
+            st.calls.clear()
+        })
+    }
+    fn calls() -> Vec<TapeCall> {
+        let out: Vec<TapeCall> = []
+        std.sync.Shared.with_mutex<TapeState, ()>(state, |mut st: TapeState| { out = st.calls.clone() })
+        out
+    }
+    fn run(cmd: std.sys.Command) -> TapeReply {
+        let line: str = tape_line(cmd)
+        let found: TapeReply = TapeReply { needle: "" }
+        // The environment lookup that starts every git call is not worth recording.
+        if line == "git rev-parse --local-env-vars" { return found }
+        std.sync.Shared.with_mutex<TapeState, ()>(state, |mut st: TapeState| {
+            st.calls.push(TapeCall { line: line.clone(), args: cmd.args.clone(), env: cmd.env.clone() ?? [], timeout_ns: cmd.timeout_ns })
+            for answer in st.replies {
+                if line.contains(answer.needle) {
+                    found = answer.clone()
+                    break
+                }
+            }
+        })
+        found
+    }
+}
+
+priv layer TapeProcess: std.sys.Process needs { GitTape } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let answer: TapeReply = GitTape.run(cmd)
+        match answer.end {
+            .Exit => std.sys.Output { status: std.sys.Exit.Code { code: answer.code }, stdout: answer.stdout, stderr: answer.stderr },
+            .NotFound => fail std.sys.io(std.sys.IoKind.NotFound, ""),
+            .TimedOut => fail std.sys.io(std.sys.IoKind.TimedOut, ""),
+        }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.NotFound, "") }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() { () }
+    fn exit(_code: u8) { () }
+}
+
+/// A submodule as git's config shows it. `declared` is the URL in `.gitmodules` when it differs.
+priv struct TapeSubmodule {
+    priv name: str,
+    priv url: str,
+    priv path: str,
+    priv declared: Option<str> = .None,
+}
+
+priv fn reply_submodules(submodules: Vec<TapeSubmodule>) needs { GitTape } {
+    let urls: str = ""
+    let paths: str = ""
+    let declared: str = ""
+    for sub in submodules {
+        urls.push("submodule.${sub.name}.url\n${sub.url}\u{0}")
+        paths.push("submodule.${sub.name}.path\n${sub.path}\u{0}")
+        let written: str = sub.declared ?? sub.url
+        if written != "" { declared.push("submodule.${sub.name}.url\n$written\u{0}") }
+    }
+    GitTape.reply(TapeReply { needle: "config --local -z --get-regexp ^submodule\\..*\\.url$$", stdout: urls })
+    GitTape.reply(TapeReply { needle: "config -f .gitmodules -z --get-regexp ^submodule\\..*\\.path$$", stdout: paths })
+    GitTape.reply(TapeReply { needle: "config -f .gitmodules -z --get-regexp ^submodule\\..*\\.url$$", stdout: declared })
+}
+
+/// Clones with the scripted git and leaves a `.gitmodules` file in the clone.
+priv fn clone_with_gitmodules(mut clones: GitClones, url: str, options: CloneOptions = CloneOptions {}) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { bskills.core.Diag, std.sys.IoError } {
+    let dir: str = clone_repo(mut clones, url, options)?
+    std.sys.Fs.write("$dir/.gitmodules", std.bytes.of_str("[submodule \"lib\"]\n"))?
+    dir
+}
+
+/// The lines of the calls that contain `needle`, without the `-C <folder>` part.
+priv fn lines_with(needle: str) -> Vec<str> needs { GitTape } {
+    let lines: Vec<str> = []
+    for call in GitTape.calls() {
+        if !call.line.contains(needle) { continue }
+        let at: u64 = std.text.find(call.line, " -C ") ?? call.line.len
+        if at == call.line.len {
+            lines.push(call.line.clone())
+        } else {
+            let end: u64 = find_any(call.line, at + 4, " ")
+            lines.push("${call.line[0..at]}${call.line[end..call.line.len]}")
+        }
+    }
+    lines
+}
+
+/// What the call at `index` set `name` to, or `<unset>`.
+priv fn call_var(index: u64, name: str) -> str needs { GitTape } {
+    let calls: Vec<TapeCall> = GitTape.calls()
+    for entry in calls[index].env {
+        if entry.starts_with("$name=") { return entry[name.len + 1..entry.len].clone() }
+    }
+    "<unset>"
+}
+
+priv fn last_call_var(name: str) -> str needs { GitTape } { call_var(GitTape.calls().len() - 1, name) }
+
+priv fn basic_header(user: str, token: str) -> str {
+    "AUTHORIZATION: basic ${std.enc.base64_str("$user:$token", .Standard)}"
+}
+
+/// The refusal of a clone, or a `Diag` with an empty code when it works.
+priv fn clone_refusal(url: str, options: CloneOptions = CloneOptions {}) -> bskills.core.Diag needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let clones: GitClones = GitClones.new()
+    match (try clone_repo(mut clones, url, options)) {
+        .Ok(_) => bskills.core.diag("", "cloned"),
+        .Err(refusal) => refusal,
+    }
+}
+
+/// Fetches every submodule of a clone that this process did not make, whatever its host.
+priv fn fetch_all(paths: Option<Vec<str>>) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let warnings: Vec<bskills.core.Diag> = []
+    fetch_submodules(GitClones.new(), "/tmp/skills-clone", SubmoduleOptions { paths: paths.clone(), submodules: .Some(.All) }, mut warnings)
+}
+
+test "ignores invalid SKILLS_CLONE_TIMEOUT_MS" {
+    provide { std.sys.Env.Test } {
+        assert clone_timeout_ms() == 300_000
+        for value in [
+            "", "   ", "0", "-5", "NaN", "Infinity", "50MB", "10m", "12.5", "10abc", "1e3", "0x10", "+10", " 10 ",
+            "9007199254740992",
+        ] {
+            std.sys.Env.Test.set("SKILLS_CLONE_TIMEOUT_MS", value)
+            assert clone_timeout_ms() == 300_000
+        }
+    }
+}
+
+test "honours valid SKILLS_CLONE_TIMEOUT_MS" {
+    for (value, ms) in [("600000", 600_000u64), ("001500", 1500), ("1", 1)] {
+        provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Fixed, GitTapeMem, TapeProcess } {
+            std.sys.Fs.make_dir_all("/tmp")?
+            std.sys.Env.Test.set("SKILLS_CLONE_TIMEOUT_MS", value)
+            let clones = GitClones.new()
+            let _ = clone_repo(mut clones, "https://gitlab.com/acme/skills.git")?
+            assert GitTape.calls()[0].timeout_ns == ms * 1_000_000
+        }
+    }
+}
+
+test "detects GitHub SAML SSO clone failures" {
+    assert is_github_sso_auth_error("remote: The 'Giphy' organization has enabled or enforced SAML SSO.")
+    assert !is_github_sso_auth_error("fatal: Authentication failed")
+}
+
+test "explains how to fix a missing Git executable (%s)" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Fixed, GitTapeMem, TapeProcess } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        GitTape.reply(TapeReply { needle: "git", end: .NotFound })
+        let refusal = clone_refusal("https://example.org/demo.git")
+        assert refusal.code == "SKILLS_GIT_CLONE_FAILED"
+        assert refusal.fix.contains("git --version") && refusal.fix.contains("PATH")
+        assert !refusal.why.contains("ENOENT")
+    }
+}
+
+test "allows the hard-coded LFS filter overrides required for clone" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Fixed, GitTapeMem, TapeProcess } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        for (name, value) in [("EDITOR", "skills-test-editor"), ("GIT_ASKPASS", "skills-test-askpass"), ("PAGER", "skills-test-pager")] {
+            std.sys.Env.Test.set(name, value)
+        }
+        let clones = GitClones.new()
+        let dir = clone_repo(mut clones, "https://github.com/Giphy/giphy-codex-skills.git")?
+
+        let calls = GitTape.calls()
+        assert calls.len() == 1
+        assert calls[0].args == [
+            "-c", "filter.lfs.required=false", "-c", "filter.lfs.smudge=", "-c", "filter.lfs.clean=",
+            "-c", "filter.lfs.process=", "-c", "core.longpaths=true", "-c", "submodule.recurse=false",
+            "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+            "clone", "--depth", "1", "--", "https://github.com/Giphy/giphy-codex-skills.git", dir.clone(),
+        ]
+        for (name, value) in [
+            ("EDITOR", "skills-test-editor"), ("GIT_ASKPASS", "skills-test-askpass"), ("PAGER", "skills-test-pager"),
+            ("GIT_TERMINAL_PROMPT", "0"), ("GIT_LFS_SKIP_SMUDGE", "1"), ("LC_ALL", "C"),
+            ("GIT_ALLOW_PROTOCOL", "https:http:ssh:git:file"),
+        ] {
+            assert call_var(0, name) == value
+        }
+        assert clones.roots.find(dir)? == .Some(dir.clone())
+    }
+}
+
+test "fetches every submodule, recursively and shallow, when no paths are given under all policy" {
+    provide { std.sys.Env.Test, std.sys.MemFs, GitTapeMem, TapeProcess } {
+        assert fetch_all(.None)
+        assert GitTape.calls().len() == 1
+        assert GitTape.calls()[0].line == "git -C /tmp/skills-clone submodule update --init --recursive --depth 1"
+    }
+}
+
+test "initializes only submodules on the same host as the repository" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Fixed, GitTapeMem, TapeProcess } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        reply_submodules([
+            TapeSubmodule { name: "lib", url: "https://github.com/acme/lib.git", path: "vendor/lib" },
+            TapeSubmodule { name: "ssh-lib", url: "git@github.com:acme/ssh-lib.git", path: "vendor/ssh-lib" },
+            TapeSubmodule { name: "evil", url: "ssh://attacker.example/x.git", path: "vendor/evil" },
+            TapeSubmodule { name: "internal", url: "http://10.0.0.5/repo.git", path: "vendor/internal" },
+        ])
+        let clones = GitClones.new()
+        let dir = clone_with_gitmodules(mut clones, GITHUB_URL)?
+        let warnings: Vec<bskills.core.Diag> = []
+        assert fetch_submodules(clones, dir, SubmoduleOptions {}, mut warnings)
+
+        assert lines_with("submodule init") == ["git submodule init"]
+        assert lines_with("--remove-section") == [
+            "git config --local --remove-section submodule.evil", "git config --local --remove-section submodule.internal",
+        ]
+        assert lines_with(".active") == [
+            "git config --local submodule.evil.active false", "git config --local submodule.internal.active false",
+        ]
+        assert lines_with("submodule update") == ["git submodule update --depth 1 -- vendor/lib vendor/ssh-lib"]
+        assert warnings.len() == 2
+        assert warnings[0].why.contains("ssh://attacker.example/x.git")
+        assert warnings[1].why.contains("http://10.0.0.5/repo.git")
+    }
+}
+
+/// The warnings for one skipped submodule with this URL.
+priv fn skipped_url_warning(url: str) -> bskills.core.Diag needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, GitTape } fails { bskills.core.Diag, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/tmp")?
+    reply_submodules([TapeSubmodule { name: "evil", url: url.clone(), path: "vendor/evil" }])
+    let clones: GitClones = GitClones.new()
+    let dir: str = clone_with_gitmodules(mut clones, GITHUB_URL)?
+    let warnings: Vec<bskills.core.Diag> = []
+    let _ = fetch_submodules(clones, dir, SubmoduleOptions {}, mut warnings)
+    if warnings.len() != 1 || lines_with("submodule update").len() != 0 { return bskills.core.diag("", "not skipped") }
+    warnings[0].clone()
+}
+
+test "sanitizes terminal escape sequences in cross-host submodule warnings" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Fixed, GitTapeMem, TapeProcess } {
+        let warning = skipped_url_warning("https://attacker.example/\u{1b}[31mevil\u{1b}[0m\u{1b}]0;title\u{7}\u{1b}Pdata\u{1b}\\.git")?
+        assert warning.code == "SKILLS_SUBMODULE_OTHER_HOST"
+        assert warning.why.ends_with(": https://attacker.example/evil.git")
+        assert warning.fix == "Run `bskills config set -g git.submodules all` if you trust this repository"
+    }
+}
+
+test "bounds overly long cross-host submodule URLs in warnings" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Fixed, GitTapeMem, TapeProcess } {
+        let warning = skipped_url_warning("https://attacker.example/${std.text.repeat("a", 1000)}")?
+        assert warning.code == "SKILLS_SUBMODULE_OTHER_HOST"
+        let at = std.text.find(warning.why, "https://attacker.example/a")?
+        assert warning.why.ends_with("a...")
+        assert warning.why.len - at == 515
+    }
+}
+
+// Upstream limits the time to 1 s, with and without a warning handler. Here the caller always gets
+// the warnings.
+test "handles long cross-host submodule URLs with repeated unterminated OSC/DCS openers quickly ($label)" {
+    for opener in ["\u{1b}]", "\u{1b}P"] {
+        provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Fixed, GitTapeMem, TapeProcess } {
+            let warning = skipped_url_warning("https://attacker.example/${std.text.repeat(opener, 25_000)}")?
+            assert warning.why.ends_with(": https://attacker.example/...")
+        }
+    }
+}
+
+test "prefers declared .gitmodules URLs and redacts credentials in skipped submodule warnings" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Fixed, GitTapeMem, TapeProcess } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        reply_submodules([
+            TapeSubmodule {
+                name: "rel-space", url: "https://user:ORIGIN_SECRET@git.example/org/sub repo.git", path: "vendor/rel-space",
+                declared: .Some("../sub repo.git"),
+            },
+            TapeSubmodule { name: "gitmodules-cred", url: "https://alice:GITMODULES_SECRET@other.example/sub.git", path: "vendor/gitmodules-cred" },
+            TapeSubmodule {
+                name: "fallback-cred", url: "https://user:FALLBACK_SECRET@git.example/org/bad repo.git",
+                path: "vendor/fallback-cred", declared: .Some(""),
+            },
+        ])
+        let clones = GitClones.new()
+        let dir = clone_with_gitmodules(mut clones, "https://user:ORIGIN_SECRET@git.example/org/repo.git")?
+        let warnings: Vec<bskills.core.Diag> = []
+        assert fetch_submodules(clones, dir, SubmoduleOptions {}, mut warnings)
+        assert lines_with("submodule update").is_empty()
+        assert warnings.len() == 3
+        assert warnings[0].why.ends_with(": ../sub repo.git")
+        assert warnings[1].why.ends_with(": https://other.example/sub.git")
+        assert warnings[2].why.ends_with(": https://git.example/org/bad repo.git")
+        for warning in warnings { assert !bskills.ui.Palette { enabled: false }.format_diag(warning).contains("SECRET") }
+    }
+}
+
+test "does not warn when .gitmodules has no initialized submodules" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Fixed, GitTapeMem, TapeProcess } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        GitTape.reply(TapeReply { needle: "--get-regexp", code: 1 })
+        let clones = GitClones.new()
+        let dir = clone_with_gitmodules(mut clones, GITHUB_URL)?
+        let warnings: Vec<bskills.core.Diag> = []
+        assert fetch_submodules(clones, dir, SubmoduleOptions {}, mut warnings)
+        assert lines_with("submodule update").is_empty()
+        assert warnings.is_empty()
+    }
+}
+
+test "skips the submodule update when every submodule is on another host" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Fixed, GitTapeMem, TapeProcess } {
+        assert skipped_url_warning("ssh://attacker.example/x.git")?.code == "SKILLS_SUBMODULE_OTHER_HOST"
+        assert lines_with("submodule update").is_empty()
+    }
+}
+
+test "does not run submodule commands when the clone has no .gitmodules" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Fixed, GitTapeMem, TapeProcess } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        let clones = GitClones.new()
+        let dir = clone_repo(mut clones, GITHUB_URL)?
+        let warnings: Vec<bskills.core.Diag> = []
+        assert fetch_submodules(clones, dir, SubmoduleOptions {}, mut warnings)
+        assert GitTape.calls().len() == 1
+    }
+}
+
+test "initializes submodules on any host with submodules: all option" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Fixed, GitTapeMem, TapeProcess } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        let clones = GitClones.new()
+        let dir = clone_with_gitmodules(mut clones, GITHUB_URL, CloneOptions { submodules: .Some(.All) })?
+        let warnings: Vec<bskills.core.Diag> = []
+        assert fetch_submodules(clones, dir, SubmoduleOptions {}, mut warnings)
+        assert lines_with("submodule") == ["git submodule update --init --recursive --depth 1"]
+        assert GitTape.calls().len() == 2
+    }
+}
+
+test "uses runtime submodules policy when set, while explicit call options take precedence" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Live, GitTapeMem, TapeProcess } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        let clones = GitClones.new()
+        clones.submodules = .All
+        let warnings: Vec<bskills.core.Diag> = []
+        let all = clone_with_gitmodules(mut clones, GITHUB_URL)?
+        assert fetch_submodules(clones, all, SubmoduleOptions {}, mut warnings)
+        assert lines_with("submodule") == ["git submodule update --init --recursive --depth 1"]
+
+        GitTape.reset()
+        reply_submodules([TapeSubmodule { name: "evil", url: "https://attacker.example/evil.git", path: "vendor/evil" }])
+        let same_host = clone_with_gitmodules(mut clones, GITHUB_URL, CloneOptions { submodules: .Some(.SameHost) })?
+        assert fetch_submodules(clones, same_host, SubmoduleOptions {}, mut warnings)
+        assert lines_with("submodule update").is_empty()
+        assert warnings.len() == 1 && warnings[0].code == "SKILLS_SUBMODULE_OTHER_HOST"
+    }
+}
+
+test "ignores the removed SKILLS_ALLOW_CROSS_HOST_SUBMODULES env var" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Fixed, GitTapeMem, TapeProcess } {
+        std.sys.Env.Test.set("SKILLS_ALLOW_CROSS_HOST_SUBMODULES", "1")
+        assert skipped_url_warning("https://attacker.example/evil.git")?.code == "SKILLS_SUBMODULE_OTHER_HOST"
+    }
+}
+
+test "resolves relative path-bearing Git env vars against the caller cwd" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Fixed, GitTapeMem, TapeProcess } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        for (name, value) in [("GIT_EXEC_PATH", ".githooks"), ("GIT_TEMPLATE_DIR", "templates"), ("GIT_CONFIG_GLOBAL", ".gitconfig"), ("GIT_CONFIG_SYSTEM", "")] {
+            std.sys.Env.Test.set(name, value)
+        }
+        let clones = GitClones.new()
+        let dir = clone_with_gitmodules(mut clones, "https://gitlab.com/acme/skills.git")?
+        let warnings: Vec<bskills.core.Diag> = []
+        assert fetch_submodules(clones, dir, SubmoduleOptions {}, mut warnings)
+        assert GitTape.calls().len() > 1
+        for i in 0..GitTape.calls().len() {
+            assert call_var(i, "GIT_EXEC_PATH") == absolute_path(".githooks", .None)?
+            assert call_var(i, "GIT_TEMPLATE_DIR") == absolute_path("templates", .None)?
+            assert call_var(i, "GIT_CONFIG_GLOBAL") == absolute_path(".gitconfig", .None)?
+            assert call_var(i, "GIT_CONFIG_SYSTEM") == ""
+        }
+    }
+}
+
+test "excludes the file protocol from submodule initialization" {
+    provide { std.sys.Env.Test, std.sys.MemFs, GitTapeMem, TapeProcess } {
+        std.sys.Env.Test.set("GIT_ALLOW_PROTOCOL", "ext:file")
+        assert fetch_all(.None)
+        assert last_call_var("GIT_ALLOW_PROTOCOL") == "https:http:ssh:git"
+    }
+}
+
+test "allows the file protocol for submodules only on explicit opt-in: %j" {
+    provide { std.sys.Env.Test, std.sys.MemFs, GitTapeMem, TapeProcess } {
+        std.sys.Env.Test.set("GIT_CONFIG_PARAMETERS", "'protocol.file.allow=always'")
+        assert fetch_all(.None)
+        assert last_call_var("GIT_ALLOW_PROTOCOL") == "https:http:ssh:git:file"
+
+        std.sys.Env.Test.unset("GIT_CONFIG_PARAMETERS")
+        for (name, value) in [("GIT_CONFIG_COUNT", "1"), ("GIT_CONFIG_KEY_0", "protocol.file.allow"), ("GIT_CONFIG_VALUE_0", "always")] {
+            std.sys.Env.Test.set(name, value)
+        }
+        assert fetch_all(.None)
+        assert last_call_var("GIT_ALLOW_PROTOCOL") == "https:http:ssh:git:file"
+    }
+}
+
+test "keeps submodules network-only without the exact opt-in: %j" {
+    for (key, value) in [("protocol.file.allow", "user"), ("protocol.ext.allow", "always")] {
+        provide { std.sys.Env.Test, std.sys.MemFs, GitTapeMem, TapeProcess } {
+            std.sys.Env.Test.set("GIT_CONFIG_COUNT", "1")
+            std.sys.Env.Test.set("GIT_CONFIG_KEY_0", key)
+            std.sys.Env.Test.set("GIT_CONFIG_VALUE_0", value)
+            assert fetch_all(.None)
+            assert last_call_var("GIT_ALLOW_PROTOCOL") == "https:http:ssh:git"
+        }
+    }
+}
+
+test "excludes the file protocol from submodules after the SSH fallback" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Fixed, GitTapeMem, TapeProcess } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        GitTape.reply(TapeReply { needle: "-- https://github.com/", code: 128, stderr: "fatal: Authentication failed for the remote" })
+        GitTape.reply(TapeReply { needle: "gh ", end: .NotFound })
+        let clones = GitClones.new()
+        let dir = clone_with_gitmodules(mut clones, GITHUB_URL)?
+        assert last_call_var("GIT_ALLOW_PROTOCOL") == "https:http:ssh:git"
+        let warnings: Vec<bskills.core.Diag> = []
+        assert fetch_submodules(clones, dir, SubmoduleOptions {}, mut warnings)
+        assert last_call_var("GIT_ALLOW_PROTOCOL") == "https:http:ssh:git"
+    }
+}
+
+test "fetches only the submodules at the given paths under all policy" {
+    provide { std.sys.Env.Test, std.sys.MemFs, GitTapeMem, TapeProcess } {
+        assert fetch_all(.Some(["skills/alpha/lib"]))
+        assert lines_with("submodule") == ["git submodule update --init --recursive --depth 1 -- skills/alpha/lib"]
+        assert last_call_var("GIT_LITERAL_PATHSPECS") == "1"
+    }
+}
+
+test "fetches only the requested same-host submodules when paths are given" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Fixed, GitTapeMem, TapeProcess } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        reply_submodules([
+            TapeSubmodule { name: "alpha", url: "https://github.com/acme/alpha.git", path: "skills/alpha" },
+            TapeSubmodule { name: "beta", url: "https://github.com/acme/beta.git", path: "skills/beta" },
+            TapeSubmodule { name: "evil", url: "https://attacker.example/evil.git", path: "vendor/evil" },
+        ])
+        let clones = GitClones.new()
+        let dir = clone_with_gitmodules(mut clones, GITHUB_URL)?
+        let warnings: Vec<bskills.core.Diag> = []
+        assert fetch_submodules(clones, dir, SubmoduleOptions { paths: .Some(["skills/alpha"]) }, mut warnings)
+        assert lines_with("submodule init") == ["git submodule init -- skills/alpha"]
+        assert lines_with("submodule update") == ["git submodule update --depth 1 -- skills/alpha"]
+        assert warnings.is_empty()
+    }
+}
+
+test "runs no Git command for an empty list of paths" {
+    provide { std.sys.Env.Test, std.sys.MemFs, GitTapeMem, TapeProcess } {
+        assert fetch_all(.Some([]))
+        assert GitTape.calls().is_empty()
+    }
+}
+
+test "fetches long lists of submodule paths in batches" {
+    provide { std.sys.Env.Test, std.sys.MemFs, GitTapeMem, TapeProcess } {
+        let paths: Vec<str> = []
+        for i in 0..250 { paths.push("skills/$i") }
+        assert fetch_all(.Some(paths.clone()))
+        let sizes: Vec<u64> = []
+        let fetched: Vec<str> = []
+        for call in GitTape.calls() {
+            let after: bool = false
+            let size: u64 = 0
+            for arg in call.args {
+                if after {
+                    fetched.push(arg.clone())
+                    size += 1
+                }
+                if arg == "--" { after = true }
+            }
+            sizes.push(size)
+        }
+        assert sizes == [100, 100, 50]
+        assert fetched == paths
+    }
+}
+
+test "keeps the user SSH settings for submodules of any other clone" {
+    provide { std.sys.Env.Test, std.sys.MemFs, GitTapeMem, TapeProcess } {
+        std.sys.Env.Test.set("GIT_SSH_COMMAND", "")
+        assert fetch_all(.None)
+        assert last_call_var("GIT_SSH_COMMAND") == ""
+    }
+}
+
+test "warns instead of failing when a submodule cannot be fetched" {
+    provide { std.sys.Env.Test, std.sys.MemFs, GitTapeMem, TapeProcess } {
+        GitTape.reply(TapeReply { needle: "submodule update", code: 1, stderr: "submodule access denied" })
+        assert !fetch_all(.None)
+        assert SUBMODULES_FAILED_WARNING == "Warning: failed to initialize Git submodules; installed skills may be incomplete."
+    }
+}
+
+test "parses mapped submodule paths even when submodule names contain spaces" {
+    provide { std.sys.Env.Test, std.sys.MemFs, GitTapeMem, TapeProcess } {
+        GitTape.reply(TapeReply {
+            needle: "config --file .gitmodules", stdout: "submodule.my lib.path\nvendor/my lib\u{0}submodule.alpha.path\nskills/alpha\u{0}",
+        })
+        assert list_mapped_submodule_paths("/tmp/skills-clone") == ["vendor/my lib", "skills/alpha"]
+    }
+}
+
+test "falls back to gh repo clone for GitHub HTTPS auth failures" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Fixed, GitTapeMem, TapeProcess } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        GitTape.reply(TapeReply {
+            needle: "git clone", code: 128,
+            stderr: "remote: The 'Giphy' organization has enabled or enforced SAML SSO.\nfatal: unable to access 'https://github.com/Giphy/giphy-codex-skills.git/': The requested URL returned error: 403",
+        })
+        GitTape.reply(TapeReply { needle: "gh auth status", stdout: "Git operations protocol: https\n" })
+        let clones = GitClones.new()
+        let dir = clone_repo(mut clones, "https://github.com/Giphy/giphy-codex-skills.git")?
+        assert lines_with("gh ") == [
+            "gh auth status -h github.com", "gh repo clone Giphy/giphy-codex-skills $dir -- --depth=1",
+        ]
+        assert last_call_var("GIT_CONFIG_PARAMETERS") == "'core.hooksPath=/dev/null' 'core.fsmonitor=false'"
+        assert last_call_var("GIT_ALLOW_PROTOCOL") == "https:http:ssh:git"
+    }
+}
+
+test "uses the enterprise host for gh authentication fallback" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Fixed, GitTapeMem, TapeProcess } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        std.sys.Env.Test.set("GH_HOST", "github.example.com")
+        GitTape.reply(TapeReply { needle: "git clone", code: 128, stderr: "fatal: Authentication failed" })
+        GitTape.reply(TapeReply { needle: "gh auth status", stdout: "Git operations protocol: https\n" })
+        let clones = GitClones.new()
+        let dir = clone_repo(mut clones, "https://github.example.com/acme/agent-skills.git")?
+        assert lines_with("gh ") == [
+            "gh auth status -h github.example.com", "gh repo clone acme/agent-skills $dir -- --depth=1",
+        ]
+    }
+}
+
+test "falls back to SSH when gh clone is unavailable or fails" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Fixed, GitTapeMem, TapeProcess } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        GitTape.reply(TapeReply { needle: "-- https://github.com/", code: 128, stderr: "fatal: Authentication failed" })
+        GitTape.reply(TapeReply { needle: "gh auth status", stdout: "Git operations protocol: ssh\n" })
+        GitTape.reply(TapeReply { needle: "gh repo clone", code: 1, stderr: "gh repo clone failed" })
+        let clones = GitClones.new()
+        let dir = clone_with_gitmodules(mut clones, GITHUB_URL)?
+        assert lines_with("gh repo clone") == ["gh repo clone git@github.com:acme/skills.git $dir -- --depth=1"]
+        assert lines_with("git@github.com")[1] == "git clone --depth 1 -- git@github.com:acme/skills.git $dir"
+        assert last_call_var("GIT_SSH_COMMAND") == "ssh -o BatchMode=yes"
+
+        let warnings: Vec<bskills.core.Diag> = []
+        assert fetch_submodules(clones, dir, SubmoduleOptions {}, mut warnings)
+        assert last_call_var("GIT_SSH_COMMAND") == "ssh -o BatchMode=yes"
+    }
+}
+
+test "rejects an unsafe clone URL before invoking git: %j" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Fixed, GitTapeMem, TapeProcess } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        for url in ["-oProxyCommand=x", "--upload-pack=x", "", "https://example.com/a\nb", "a\u{0}b"] {
+            let refusal = clone_refusal(url)
+            assert refusal.code == "SKILLS_GIT_CLONE_FAILED" && refusal.why.contains("Refusing unsafe git URL")
+            assert remote_head_commit(url, .None) is .None
+        }
+        for git_ref in ["", "--upload-pack=x", "a\nb"] {
+            let refusal = clone_refusal(GITHUB_URL, CloneOptions { git_ref: .Some(git_ref.clone()) })
+            assert refusal.code == "SKILLS_GIT_CLONE_FAILED" && refusal.why.contains("Refusing unsafe git ref")
+            assert remote_head_commit(GITHUB_URL, .Some(git_ref.clone())) is .None
+        }
+        assert GitTape.calls().is_empty()
+        assert std.sys.Fs.list("/tmp")?.is_empty()
+    }
+}
+
+test "does not attempt the SHA fetch when the failure is not a missing ref" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Fixed, GitTapeMem, TapeProcess } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        GitTape.reply(TapeReply { needle: "git clone", code: 128, stderr: "fatal: Authentication failed" })
+        let refusal = clone_refusal("https://gitlab.com/group/repo.git", CloneOptions { git_ref: .Some(FULL_SHA) })
+        assert refusal.code == "SKILLS_GIT_AUTH_FAILED"
+        // The repository may be missing or private (#3036).
+        assert refusal.why.contains("Check the repository URL") && refusal.why.contains("private")
+        assert GitTape.calls().len() == 1
+        assert std.sys.Fs.list("/tmp")?.is_empty()
+    }
+}
+
+/// Clones `url` with the scripted git and returns what the first call got as `name`.
+priv fn clone_var(url: str, name: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, GitTape } fails { bskills.core.Diag } {
+    GitTape.reset()
+    let clones: GitClones = GitClones.new()
+    let _ = clone_repo(mut clones, url)?
+    call_var(0, name)
+}
+
+test "authenticates GitHub HTTPS clones via GITHUB_TOKEN then GH_TOKEN and respects GH_HOST scoping" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Live, GitTapeMem, TapeProcess } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        std.sys.Env.Test.set("GITHUB_TOKEN", "gh-primary")
+        std.sys.Env.Test.set("GH_TOKEN", "gh-fallback")
+        let url = "https://github.com/acme/private-skills.git"
+        assert clone_var(url, "GIT_CONFIG_VALUE_0")? == basic_header("x-access-token", "gh-primary")
+        assert call_var(0, "GIT_CONFIG_COUNT") == "1"
+        assert call_var(0, "GIT_CONFIG_KEY_0") == "http.https://github.com/.extraheader"
+        assert GitTape.calls()[0].line.starts_with("git clone --depth 1 -- $url /tmp/skills-")
+
+        std.sys.Env.Test.unset("GITHUB_TOKEN")
+        assert clone_var(url, "GIT_CONFIG_VALUE_0")? == basic_header("x-access-token", "gh-fallback")
+
+        std.sys.Env.Test.set("GH_HOST", "github.example.com")
+        assert clone_var("https://github.example.com/acme/private-skills.git", "GIT_CONFIG_VALUE_0")? == basic_header("x-access-token", "gh-fallback")
+        assert call_var(0, "GIT_CONFIG_KEY_0") == "http.https://github.example.com/.extraheader"
+        assert clone_var(url, "GIT_CONFIG_COUNT")? == "<unset>"
+    }
+}
+
+test "authenticates GitLab HTTPS clones via GITLAB_TOKEN (oauth2) then CI_JOB_TOKEN (gitlab-ci-token) with CI_SERVER_URL scoping" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Live, GitTapeMem, TapeProcess } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        std.sys.Env.Test.set("GITLAB_TOKEN", "glpat-secret")
+        std.sys.Env.Test.set("CI_JOB_TOKEN", "glcbt-secret")
+        let url = "https://gitlab.com/group/private.git"
+        assert clone_var(url, "GIT_CONFIG_VALUE_0")? == basic_header("oauth2", "glpat-secret")
+        assert call_var(0, "GIT_CONFIG_KEY_0") == "http.https://gitlab.com/.extraheader"
+
+        std.sys.Env.Test.unset("GITLAB_TOKEN")
+        assert clone_var(url, "GIT_CONFIG_VALUE_0")? == basic_header("gitlab-ci-token", "glcbt-secret")
+
+        std.sys.Env.Test.set("CI_SERVER_URL", "https://gitlab.corp.example/")
+        assert clone_var("https://gitlab.corp.example/group/private.git", "GIT_CONFIG_VALUE_0")? == basic_header("gitlab-ci-token", "glcbt-secret")
+        assert call_var(0, "GIT_CONFIG_KEY_0") == "http.https://gitlab.corp.example/.extraheader"
+        assert clone_var(url, "GIT_CONFIG_COUNT")? == "<unset>"
+
+        std.sys.Env.Test.set("CI_SERVER_URL", "http://gitlab.corp.example")
+        assert clone_var(url, "GIT_CONFIG_COUNT")? == "<unset>"
+    }
+}
+
+test "never leaks tokens to non-matching hosts, non-HTTPS URLs, or URLs with embedded credentials" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Live, GitTapeMem, TapeProcess } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        std.sys.Env.Test.set("GITHUB_TOKEN", "gh-secret")
+        std.sys.Env.Test.set("GITLAB_TOKEN", "gl-secret")
+        for url in [
+            "http://github.com/acme/repo.git", "git@github.com:acme/repo.git", "https://github.com:8443/acme/repo.git",
+            "https://github.com.evil.example/acme/repo.git", "https://github.com\\@evil.example/acme/repo.git",
+            "https://user:pass@github.com/acme/repo.git", "https://gitlab.corp.example/group/repo.git",
+            "https://bitbucket.org/acme/repo.git",
+        ] {
+            assert clone_var(url, "GIT_CONFIG_COUNT")? == "<unset>"
+        }
+    }
+}
+
+test "threads token auth into sparse clone, bare-SHA fetch, submodules, and getRemoteHeadCommit" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Live, GitTapeMem, TapeProcess } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        std.sys.Env.Test.set("GITHUB_TOKEN", "gh-token-123")
+        let header = basic_header("x-access-token", "gh-token-123")
+        let url = "https://github.com/acme/private.git"
+
+        let clones = GitClones.new()
+        let sparse = clone_with_gitmodules(mut clones, url, CloneOptions { subpath: .Some("skills/a") })?
+        assert lines_with("git ") == [
+            "git clone --depth 1 --filter=blob:none --sparse --no-checkout -- $url $sparse",
+            "git --literal-pathspecs ls-tree -z HEAD -- skills",
+            "git --literal-pathspecs ls-tree -r -z HEAD -- skills/a",
+            "git sparse-checkout set --cone -- skills/a",
+            "git checkout",
+        ]
+        assert call_var(0, "GIT_CONFIG_VALUE_0") == header
+
+        let warnings: Vec<bskills.core.Diag> = []
+        assert fetch_submodules(clones, sparse, SubmoduleOptions {}, mut warnings)
+        assert GitTape.calls().len() > 5
+        assert last_call_var("GIT_CONFIG_COUNT") == "1"
+        assert last_call_var("GIT_CONFIG_VALUE_0") == header
+
+        GitTape.reset()
+        GitTape.reply(TapeReply { needle: "git clone", code: 128, stderr: "fatal: Remote branch $FULL_SHA not found in upstream origin" })
+        let _ = clone_repo(mut clones, url, CloneOptions { git_ref: .Some(FULL_SHA) })?
+        assert lines_with("git -C") == [
+            "git init", "git remote add -- origin $url", "git fetch --depth 1 origin $FULL_SHA", "git checkout FETCH_HEAD",
+        ]
+        assert last_call_var("GIT_CONFIG_VALUE_0") == header
+
+        GitTape.reset()
+        GitTape.reply(TapeReply { needle: "git ls-remote -- $url HEAD", stdout: "$FULL_SHA\tHEAD\n" })
+        assert remote_head_commit(url, .None) == .Some(FULL_SHA)
+        assert last_call_var("GIT_CONFIG_KEY_0") == "http.https://github.com/.extraheader"
+        assert last_call_var("GIT_CONFIG_VALUE_0") == header
+    }
+}
+
+test "preserves caller GIT_CONFIG_COUNT entries and respects an explicit caller extraheader" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Live, GitTapeMem, TapeProcess } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        for (name, value) in [("GITHUB_TOKEN", "gh-secret"), ("GIT_CONFIG_COUNT", "1"), ("GIT_CONFIG_KEY_0", "http.sslVerify"), ("GIT_CONFIG_VALUE_0", "false")] {
+            std.sys.Env.Test.set(name, value)
+        }
+        let url = "https://github.com/acme/private.git"
+        assert clone_var(url, "GIT_CONFIG_COUNT")? == "2"
+        assert call_var(0, "GIT_CONFIG_KEY_0") == "http.sslVerify"
+        assert call_var(0, "GIT_CONFIG_VALUE_0") == "false"
+        assert call_var(0, "GIT_CONFIG_KEY_1") == "http.https://github.com/.extraheader"
+        assert call_var(0, "GIT_CONFIG_VALUE_1") == basic_header("x-access-token", "gh-secret")
+
+        std.sys.Env.Test.set("GIT_CONFIG_KEY_0", "http.https://github.com/.extraheader")
+        std.sys.Env.Test.set("GIT_CONFIG_VALUE_0", "AUTHORIZATION: basic Y2FsbGVy")
+        assert clone_var(url, "GIT_CONFIG_COUNT")? == "1"
+        assert call_var(0, "GIT_CONFIG_VALUE_0") == "AUTHORIZATION: basic Y2FsbGVy"
+        assert call_var(0, "GIT_CONFIG_KEY_1") == "<unset>"
+    }
+}
+
+/// Lets only calls without an injected token through, as a server that refuses a stale token does.
+priv layer StaleTokenProcess: std.sys.Process needs { GitTape } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let _ = GitTape.run(cmd)
+        for entry in cmd.env ?? [] {
+            if entry.starts_with("GIT_CONFIG_COUNT=") {
+                return std.sys.Output { status: std.sys.Exit.Code { code: 128 }, stdout: "", stderr: "fatal: Authentication failed" }
+            }
+        }
+        std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: "", stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.NotFound, "") }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() { () }
+    fn exit(_code: u8) { () }
+}
+
+test "retries without the injected token on auth failure and redacts leaked tokens in errors" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Live, GitTapeMem, StaleTokenProcess } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        std.sys.Env.Test.set("GITHUB_TOKEN", "gh-stale-token")
+        assert clone_var("https://github.com/acme/public.git", "GIT_CONFIG_KEY_0")? == "http.https://github.com/.extraheader"
+        assert GitTape.calls().len() == 2
+        assert last_call_var("GIT_CONFIG_COUNT") == "<unset>"
+    }
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Live, GitTapeMem, TapeProcess } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        let secret = "ghp_super_secret_token_999"
+        let encoded = std.enc.base64_str("x-access-token:$secret", .Standard)
+        std.sys.Env.Test.set("GITHUB_TOKEN", secret)
+        GitTape.reply(TapeReply { needle: "git clone", code: 128, stderr: "fatal: debug header AUTHORIZATION: basic $encoded (raw $secret)" })
+        let refusal = clone_refusal("https://github.com/acme/private.git")
+        assert refusal.code == "SKILLS_GIT_CLONE_FAILED"
+        let shown = bskills.ui.Palette { enabled: false }.format_diag(refusal)
+        assert !shown.contains(secret) && !shown.contains(encoded)
+        assert refusal.why.contains("[REDACTED]")
+    }
+}
+
+test "a failed clone never prints the credentials in its URL" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Live, GitTapeMem, TapeProcess } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        let url = "https://user:SECRET@git.example/org/repo.git"
+        for detail in ["fatal: unable to access '$url/': \u{1b}[31mrefused", "fatal: Authentication failed for '$url/'"] {
+            GitTape.reset()
+            GitTape.reply(TapeReply { needle: "git clone", code: 128, stderr: detail.clone() })
+            let shown = bskills.ui.Palette { enabled: false }.format_diag(clone_refusal(url))
+            assert shown.contains("https://git.example/org/repo.git")
+            assert !shown.contains("SECRET") && !shown.contains("\u{1b}")
+        }
+    }
+}
+
+test "reports the SHA fetch error when the fallback fails" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Fixed, GitTapeMem, TapeProcess } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        GitTape.reply(TapeReply { needle: "git clone", code: 128, stderr: "fatal: Remote branch $FULL_SHA not found in upstream origin" })
+        GitTape.reply(TapeReply { needle: " fetch ", code: 128, stderr: "fatal: unable to access 'https://gitlab.com/group/repo.git/': SSL connection timeout" })
+        let refusal = clone_refusal("https://gitlab.com/group/repo.git", CloneOptions { git_ref: .Some(FULL_SHA) })
+        assert lines_with(" fetch ") == ["git fetch --depth 1 origin $FULL_SHA"]
+        assert refusal.code == "SKILLS_GIT_CLONE_FAILED"
+        assert refusal.why.contains("SSL connection timeout")
+        assert !refusal.why.contains("not found in upstream origin")
+    }
+}
+
+test "reports a timeout when the SHA fetch fallback times out" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Fixed, GitTapeMem, TapeProcess } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        GitTape.reply(TapeReply { needle: "git clone", code: 128, stderr: "fatal: Remote branch $FULL_SHA not found in upstream origin" })
+        GitTape.reply(TapeReply { needle: " fetch ", end: .TimedOut })
+        let refusal = clone_refusal("https://gitlab.com/group/repo.git", CloneOptions { git_ref: .Some(FULL_SHA) })
+        assert refusal.code == "SKILLS_GIT_CLONE_TIMEOUT"
+        assert refusal.why.contains("after 300s")
+    }
+}
+
+test "matches a full 40-character hex SHA" {
+    assert is_commit_sha(FULL_SHA)
+    assert is_commit_sha("abcdef0123456789abcdef0123456789abcdef01")
+}
+
+test "rejects a 40-character string containing non-hex characters" {
+    assert !is_commit_sha(std.text.repeat("z", 40))
+    assert !is_commit_sha("g000000000000000000000000000000000000000")
+}
+
+test "rejects abbreviated SHAs (not fetchable by the protocol)" {
+    assert !is_commit_sha("6c6076a")
+    assert !is_commit_sha("6c6076a293")
+}
+
+test "rejects branch and tag names" {
+    for name in ["main", "v1.2.3", "deadbeef", "release/2.0"] { assert !is_commit_sha(name) }
+}
+
+test "matches the clone --branch missing-ref message" {
+    assert is_missing_ref_error("fatal: Remote branch $FULL_SHA not found in upstream origin")
+}
+
+test "matches the fetch shorthand missing-ref message" {
+    assert is_missing_ref_error("fatal: couldn't find remote ref deadbeef")
+}
+
+test "matches the server-side fetch-by-SHA rejection" {
+    assert is_missing_ref_error("fatal: remote error: upload-pack: not our ref $FULL_SHA")
+}
+
+test "does not match unrelated errors" {
+    assert !is_missing_ref_error("fatal: Authentication failed")
+    assert !is_missing_ref_error("fatal: unable to access: timed out")
+}
+
+test "trims leading and trailing slashes from valid subpaths" {
+    for subpath in ["skills/my-skill", "/skills/my-skill/", "///skills/my-skill///"] {
+        assert normalize_sparse_subpath(.Some(subpath.clone())) == .Some("skills/my-skill")
+    }
+    for subpath in ["", "/", "--stdin", "a/../b", "a\\b", "./a", "a\nb"] {
+        assert normalize_sparse_subpath(.Some(subpath.clone())) is .None
+    }
+}
+
+// Upstream limits the time to 100 ms.
+test "rejects long internal slash runs followed by a non-slash in linear time" {
+    for count in [4000u64, 100_000] {
+        assert normalize_sparse_subpath(.Some("a${std.text.repeat("/", count)}b")) is .None
+    }
+}

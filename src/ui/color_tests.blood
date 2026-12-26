@@ -53,7 +53,7 @@ test "an inner style that ends does not end the outer one" {
 test "escape code hygiene: keeps raw ANSI literals out of the rest of src/" {
     // color.blood is the palette, keys.blood names what a terminal sends, and sanitize.blood
     // removes escapes.
-    let allowed: Vec<str> = ["src/ui/color.blood", "src/ui/keys.blood", "src/skills/sanitize.blood"]
+    let allowed: Vec<str> = ["src/ui/color.blood", "src/ui/prompts/keys.blood", "src/skills/sanitize.blood"]
     provide { std.sys.Host } {
         let offenders: Vec<str> = []
         let folders: Vec<str> = ["src"]

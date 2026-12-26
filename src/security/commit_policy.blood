@@ -38,7 +38,7 @@ pub fn check_commit_policy(
         fail bskills.core.diag("SKILLS_COMMIT_METADATA_UNAVAILABLE", "Could not read the checked-out Git commit and its date.")
     }
     let sha = checked_out.sha.clone()
-    let commit: str = sha[0..(if sha.len() < 12 { sha.len() } else { 12 })].clone()
+    let commit = sha[..std.num.min(sha.len(), 12)].clone()
     let since = checked_out.time_ms
     if bskills.config.requires_verified_commit(policy) {
         let hint = if policy.verified_only is .None { " git.minimumAge enables git.verifiedOnly by default." } else { "" }

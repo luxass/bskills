@@ -1,6 +1,0 @@
-namespace bskills.core
-
-test "a diagnostic prints its fix on a second line only when it has one" {
-    assert diag("SKILLS_X", "Broken").format() == "Broken"
-    assert Diag { code: "SKILLS_X", why: "Broken", fix: "Mend it" }.format() == "Broken\nMend it"
-}

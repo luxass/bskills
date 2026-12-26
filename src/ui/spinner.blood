@@ -1,0 +1,80 @@
+/// The line that moves while a command works.
+namespace bskills.ui
+
+/// A line that shows what the command is doing. It shows only on a terminal, and its mark moves
+/// during [[Spinner.while_busy]]. It prints nothing with `--quiet` or `--json`.
+pub struct Spinner {
+    priv silent: bool,
+    priv palette: Palette,
+    priv running: bool = false,
+    priv drawn: bool = false,
+    priv text: str = "",
+}
+
+pub fn Console.spinner(console: Console) -> Spinner {
+    Spinner { silent: console.quiet || console.json, palette: console.palette }
+}
+
+pub fn Spinner.start(mut spinner: Spinner, message: str) needs { std.sys.Stdio } {
+    if spinner.silent { return }
+    spinner.running = true
+    spinner.message(message)
+}
+
+/// Changes the text of a spinner that runs.
+pub fn Spinner.message(mut spinner: Spinner, message: str) needs { std.sys.Stdio } {
+    let clear = clear_line()
+    if !spinner.running || clear == "" { return }
+    let end = message.len()
+    while end > 0 && message.byte(end - 1) == '.' { end -= 1 }
+    spinner.text = message[..end].clone()
+    write_progress(.Out, "${clear}  ${spinner.palette.cyan(BUSY_MARKS[0])} ${spinner.text}")
+    spinner.drawn = true
+}
+
+/// Moves the mark of a running spinner until `work` ends. `work` must not print.
+@inline
+pub fn Spinner.while_busy<R>(spinner: Spinner, work: || -> R from {} fails E) -> R from {}
+    needs { std.sys.Stdio, std.tasks.Tasks } {
+    let is_drawn = spinner.drawn
+    let palette = spinner.palette
+    let text = spinner.text.clone()
+    scope {
+        let drawing = fork { if is_drawn { draw_busy_line(palette, text) } }
+        defer { std.tasks.Task.cancel(move drawing) }
+        work()?
+    }
+}
+
+/// Ends the spinner and leaves `message` in its place.
+pub fn Spinner.stop(mut spinner: Spinner, message: str) needs { std.sys.Stdio } {
+    if !spinner.running { return }
+    spinner.clear()
+    write_progress(.Out, "  ${spinner.palette.green("✓")} ${message}\n")
+}
+
+/// Ends the spinner and leaves `message` as an error in its place.
+pub fn Spinner.fail_with(mut spinner: Spinner, message: str) needs { std.sys.Stdio } {
+    if !spinner.running { return }
+    spinner.clear()
+    write_progress(.Out, "  ${spinner.palette.red("✗")} ${message}\n")
+}
+
+/// Ends the spinner and leaves nothing in its place.
+pub fn Spinner.clear(mut spinner: Spinner) needs { std.sys.Stdio } {
+    if spinner.drawn { write_progress(.Out, clear_line()) }
+    spinner.running = false
+    spinner.drawn = false
+}
+
+priv const BUSY_MARKS: [str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+
+/// Draws the line again and again until its task is cancelled. The spinner erases it.
+priv fn draw_busy_line(palette: Palette, text: str) needs { std.sys.Stdio, std.tasks.Tasks } {
+    let turn: u64 = 0
+    while !std.tasks.scope_cancelled() {
+        try { std.sys.Stdio.write_out("${clear_line()}  ${palette.cyan(BUSY_MARKS[turn % BUSY_MARKS.len()])} ${text}")? } catch { std.sys.IoError { .. } => return }
+        turn += 1
+        std.tasks.sleep(std.time.millis(80)) catch { std.tasks.Cancelled { .. } => return }
+    }
+}

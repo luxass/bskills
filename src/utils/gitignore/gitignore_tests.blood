@@ -1,0 +1,289 @@
+namespace bskills.utils
+
+priv fn block(entries: [str]) -> str {
+    let out = "${GITIGNORE_START_MARKER}\n"
+    for entry in entries { out.push("${entry}\n") }
+    out.push("${GITIGNORE_END_MARKER}\n")
+    out
+}
+
+priv fn write_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn synced(rel_path: str) -> SyncedSkillPath { SyncedSkillPath { rel_path: rel_path.clone(), is_dir: false } }
+
+priv fn known_dirs() -> Vec<str> { [".agents/skills", ".claude/skills", ".windsurf/skills"] }
+
+priv fn is_ignored_by_user(mut checker: UserGitignoreChecker, rel_path: str, is_dir: bool) -> bool needs { std.sys.Fs } {
+    user_rule_verdict(mut checker, rel_path, is_dir) is .Ignored
+}
+
+/// Runs `git` in `dir` without the user's configuration.
+priv fn git(dir: str, args: [str]) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    cmd.cwd = dir.clone()
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.excludesFile=/dev/null")
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.Process.run_status(cmd)?
+}
+
+test "creates a sorted, deduplicated block for a new file" {
+    let entries = ["/.claude/skills/z", "/.agents/skills/a", "/.claude/skills/z"]
+    assert update_managed_block(.None, entries) == .Some(block(["/.agents/skills/a", "/.claude/skills/z"]))
+}
+
+test "removes the block cleanly when entries become empty" {
+    let managed = block(["/.agents/skills/a"])
+    assert update_managed_block(.Some("node_modules\n\n${managed}"), []) == .Some("node_modules\n")
+    assert update_managed_block(.Some("node_modules\n\n${managed}\n.env\n"), []) == .Some("node_modules\n\n.env\n")
+    assert update_managed_block(.Some("${managed}\n.env\n"), []) == .Some(".env\n")
+    assert update_managed_block(.Some(managed), []) == .Some("")
+}
+
+test "keeps the text around the block and its line endings" {
+    let managed = block(["/a"]).replace("\n", "\r\n")
+    assert update_managed_block(.Some("x\r\n${managed}y"), ["/b"]) == .Some("x\r\n${block(["/b"]).replace("\n", "\r\n")}y\r\n")
+    assert update_managed_block(.Some("x\n\n\n"), ["/a"]) == .Some("x\n\n${block(["/a"])}")
+    assert update_managed_block(.Some("\n\n"), ["/a"]) == .Some(block(["/a"]))
+    assert update_managed_block(.Some("x"), []) == .Some("x")
+    assert update_managed_block(.Some("${GITIGNORE_START_MARKER}\n/a\n"), ["/b"]) == .None
+}
+
+test "user patterns cover installed paths" {
+    provide { std.sys.MemFs } {
+        for (content, rel_path, is_dir, expected) in [
+            (".agents/", ".agents/skills/foo", false, true),
+            (".agents", ".agents/skills/foo", false, true),
+            ("/.agents/", ".agents/skills/foo", false, true),
+            ("/.agents", ".agents/skills/foo", false, true),
+            (".agents/skills/", ".agents/skills/foo", false, true),
+            (".agents/skills", ".agents/skills/foo", false, true),
+            ("/.agents/skills/", ".agents/skills/foo", false, true),
+            ("/.agents/skills", ".agents/skills/foo", false, true),
+            (".agents/skills/*", ".agents/skills/foo", false, true),
+            (".agents/skills/**", ".agents/skills/foo", false, true),
+            ("**/.agents/skills/", ".agents/skills/foo", false, true),
+            ("**/skills/", ".agents/skills/foo", false, true),
+            ("skills/", ".agents/skills/foo", false, true),
+            ("/skills/", ".agents/skills/foo", false, false),
+            ("/skills/", "skills/foo", false, true),
+            (".agents/skills/*\n!.agents/skills/custom", ".agents/skills/foo", false, true),
+            // An exception for foo in an ignored folder still counts as covered.
+            (".agents/skills/*\n!.agents/skills/foo", ".agents/skills/foo", false, true),
+            // Nothing comes back under an ignored parent folder.
+            (".agents/\n!.agents/skills/", ".agents/skills/foo", false, true),
+            (".agents/*\n!.agents/skills/", ".agents/skills/foo", false, false),
+            ("*\n!.agents/\n!.agents/skills/\n!.agents/skills/**", ".agents/skills/foo", false, false),
+            ("*\n!.agents/\n!.agents/skills/", ".agents/skills/foo", false, true),
+            ("/.agents/skills/foo", ".agents/skills/foo", false, true),
+            (".agents/skills/foo", ".agents/skills/foo", false, true),
+            // A slash at the end matches folders, not symlinks.
+            ("/.agents/skills/foo/", ".agents/skills/foo", false, false),
+            ("/.agents/skills/foo/", ".agents/skills/foo", true, true),
+            (".agents/skills/*/", ".agents/skills/foo", false, false),
+            (".agents/skills/*/", ".agents/skills/foo", true, true),
+            ("# .agents/skills/\nnode_modules\ndist\n", ".agents/skills/foo", false, false),
+            (".agents/skills/???", ".agents/skills/foo", false, true),
+            (".agents/skills/[a-z]*", ".agents/skills/foo", false, true),
+            (".agents/skills/[!f]*", ".agents/skills/foo", false, false),
+        ] {
+            let checker = UserGitignoreChecker.new("/project", .Some("/project"), .Some(content.clone()))
+            let answer = "${content} on ${rel_path} dir=${is_dir}: ${checker.is_covered_by_user_rules(rel_path, is_dir)}"
+            assert answer == "${content} on ${rel_path} dir=${is_dir}: ${expected}"
+        }
+    }
+}
+
+test "detects nested .gitignore files inside target folders" {
+    provide { std.sys.MemFs } {
+        write_text("/project/.agents/skills/.gitignore", "*\n")?
+        let checker = UserGitignoreChecker.new("/project", .Some("/project"), .Some("node_modules\n"))
+        assert checker.is_covered_by_user_rules(".agents/skills/foo", false)
+        assert !checker.is_covered_by_user_rules(".claude/skills/foo", false)
+    }
+}
+
+test "matches real git status behavior for symlinks and directories" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let temp = std.r#test.TempDir.with_prefix("bskills-gitignore")?
+        defer { std.r#test.TempDir.close_quiet(move temp) }
+        let dir = std.r#test.TempDir.path(temp)
+        assert git(dir, ["init", "-q"])?.status is .Code(0)
+        write_text("${dir}/node_modules/pkg/skills/sym-skill/SKILL.md", "hi")?
+        std.sys.Fs.make_dir_all("${dir}/.agents/skills")?
+        std.sys.Fs.symlink("../../node_modules/pkg/skills/sym-skill", "${dir}/.agents/skills/sym-skill")?
+        write_text("${dir}/.claude/skills/copy-skill/SKILL.md", "hi")?
+        for (rule, rel_path, is_dir) in [
+            (".agents/", ".agents/skills/sym-skill", false),
+            (".agents/skills/", ".agents/skills/sym-skill", false),
+            ("/.agents/skills/sym-skill", ".agents/skills/sym-skill", false),
+            (".agents/skills/*", ".agents/skills/sym-skill", false),
+            ("/.agents/skills/sym-skill/", ".agents/skills/sym-skill", false),
+            (".agents/skills/*/", ".agents/skills/sym-skill", false),
+            ("/.claude/skills/copy-skill/", ".claude/skills/copy-skill", true),
+            ("/.claude/skills/copy-skill", ".claude/skills/copy-skill", true),
+            (".claude/skills/*", ".claude/skills/copy-skill", true),
+            (".claude/skills/*/", ".claude/skills/copy-skill", true),
+            (".agents/*\n!.agents/skills/", ".agents/skills/sym-skill", false),
+            ("*\n!.agents/\n!.agents/skills/\n!.agents/skills/**", ".agents/skills/sym-skill", false),
+        ] {
+            let content = "node_modules/\n${rule}\n"
+            write_text("${dir}/.gitignore", content)?
+            let status = git(dir, ["status", "--porcelain", "-uall"])?
+            assert status.status is .Code(0)
+            let checker = UserGitignoreChecker.new(dir, .Some(dir.clone()), .Some(content))
+            assert "${rule}: ${is_ignored_by_user(mut checker, rel_path, is_dir)}" == "${rule}: ${!status.stdout.contains(rel_path)}"
+        }
+    }
+}
+
+test "reads bracket expressions the way git does" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let temp = std.r#test.TempDir.with_prefix("bskills-gitignore")?
+        defer { std.r#test.TempDir.close_quiet(move temp) }
+        let dir = std.r#test.TempDir.path(temp)
+        assert git(dir, ["init", "-q"])?.status is .Code(0)
+        for (rule, name, ignored) in [
+            // A `]` right after the opening bracket, or after its negation, is a member.
+            ("[]s]kip", "]kip", true),
+            ("[!]]kip", "skip", true),
+            ("[!]]kip", "]kip", false),
+            // An unknown class name makes the whole pattern match nothing.
+            ("[[:alpha:]]kip", "skip", true),
+            ("[![:upper:][:digit:]]kip", "skip", true),
+            ("[[:digit:]_]kip", "skip", false),
+            ("[[:nope:]s]kip", "skip", false),
+            // A backslash makes the next character literal.
+            ("[\\d]kip", "dkip", true),
+            ("[\\d]kip", "1kip", false),
+            ("[\\w]kip", "skip", false),
+            // A range that runs backwards matches only its first character.
+            ("[s-a]kip", "skip", true),
+            ("[s-a]kip", "bkip", false),
+            // An unclosed bracket makes the whole pattern match nothing.
+            ("[[:alpha:]", "[a", false),
+            ("foo[bar", "foo[bar", false),
+        ] {
+            write_text("${dir}/.gitignore", "${rule}\n")?
+            let answer = git(dir, ["-c", "core.ignorecase=false", "check-ignore", "-q", "--no-index", name.clone()])?
+            assert "git ${rule} ${name}: ${answer.status is .Code(0)}" == "git ${rule} ${name}: ${ignored}"
+            let checker = UserGitignoreChecker.new(dir, .Some(dir.clone()), .Some("${rule}\n"))
+            assert "${rule} ${name}: ${is_ignored_by_user(mut checker, name, false)}" == "${rule} ${name}: ${ignored}"
+        }
+    }
+    // Repeated `[:` must not rescan the pattern each time; that would take minutes at this size.
+    assert compile_gitignore_rule("[[:".repeat(200000)) is .None
+    assert compile_gitignore_rule("[[:a:]".repeat(100000)) is .None
+    assert compile_gitignore_rule("${"[[:".repeat(200000)}x]") is .Some(_)
+}
+
+test "preserves entries added outside sync (e.g. skills add --gitignore)" {
+    provide { std.sys.MemFs } {
+        let old = ["/.agents/skills/added-skill", "/.claude/skills/added-skill", "/.agents/skills/pruned-skill"]
+        write_text("/project/.gitignore", "node_modules\n\n${block(old)}")?
+        let result = update_sync_gitignore("/project", .Auto, SyncedSkills {
+            synced_paths: [synced(".agents/skills/synced-skill")],
+            active_names: ["synced-skill"],
+            preserved_names: ["added-skill"],
+            pruned_paths: [".agents/skills/pruned-skill"],
+            known_skills_dirs: known_dirs(),
+        })?
+        assert result == GitignoreUpdate {
+            status: .Updated,
+            added: ["/.agents/skills/synced-skill"],
+            removed: ["/.agents/skills/pruned-skill"],
+        }
+        let new = ["/.agents/skills/added-skill", "/.agents/skills/synced-skill", "/.claude/skills/added-skill"]
+        assert std.sys.Fs.read_text("/project/.gitignore")? == "node_modules\n\n${block(new)}"
+    }
+}
+
+test "preserves unlocked non-sync paths (e.g. Eve subagents) even when a synced skill has the same name" {
+    provide { std.sys.MemFs } {
+        write_text("/project/agent/subagents/priv/skills/secret/SKILL.md", "private")?
+        write_text("/project/.windsurf/skills/secret/SKILL.md", "private")?
+        let old = ["/.windsurf/skills/secret", "/agent/subagents/priv/skills/secret"]
+        write_text("/project/.gitignore", "node_modules\n\n${block(old)}")?
+        let active = update_sync_gitignore("/project", .Auto, SyncedSkills {
+            synced_paths: [synced(".agents/skills/secret")],
+            active_names: ["secret"],
+            known_skills_dirs: known_dirs(),
+        })?
+        assert active.removed.len() == 0
+        let new = ["/.agents/skills/secret", "/.windsurf/skills/secret", "/agent/subagents/priv/skills/secret"]
+        assert std.sys.Fs.read_text("/project/.gitignore")? == "node_modules\n\n${block(new)}"
+
+        // A dry run schedules only the exact path that sync owns.
+        std.sys.Fs.make_dir_all("/project/.agents/skills/secret")?
+        let dry = update_sync_gitignore("/project", .Auto, SyncedSkills {
+            synced_paths: [],
+            active_names: [],
+            pruned_paths: [".agents/skills/secret"],
+            known_skills_dirs: known_dirs(),
+            dry_run: true,
+        })?
+        assert dry.removed == ["/.agents/skills/secret"]
+        assert std.sys.Fs.read_text("/project/.gitignore")? == "node_modules\n\n${block(new)}"
+    }
+}
+
+test "refuses to read or write through symlinked or non-regular .gitignore files" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let temp = std.r#test.TempDir.with_prefix("bskills-gitignore")?
+        defer { std.r#test.TempDir.close_quiet(move temp) }
+        let dir = std.r#test.TempDir.path(temp)
+        let project = "${dir}/project"
+        let file = "${project}/.gitignore"
+        let external = "${dir}/external/gitconfig"
+        std.sys.Fs.make_dir_all(project)?
+        write_text(external, "[user]\n\tname = keep\n")?
+        let skills = SyncedSkills {
+            synced_paths: [synced(".agents/skills/synced-skill")],
+            active_names: ["synced-skill"],
+            known_skills_dirs: known_dirs(),
+        }
+        std.sys.Fs.symlink(external, file)?
+        assert update_sync_gitignore(project, .Always, skills)? == GitignoreUpdate { status: .Unsafe }
+        assert std.sys.Fs.read_text(external)? == "[user]\n\tname = keep\n"
+        assert std.sys.Fs.lstat(file)?.kind is .Symlink
+
+        // A dangling symlink is not replaced, and its target is not created.
+        std.sys.Fs.remove(file)?
+        let dangling = "${dir}/external/created-via-dangling"
+        std.sys.Fs.symlink(dangling, file)?
+        assert add_paths_to_gitignore(project, [synced(".agents/skills/added-skill")])? == GitignoreUpdate { status: .Unsafe }
+        assert !std.sys.Fs.exists(dangling)?
+        assert std.sys.Fs.lstat(file)?.kind is .Symlink
+        assert !write_regular_file(file, "x")?
+        assert !std.sys.Fs.exists(dangling)?
+
+        std.sys.Fs.remove(file)?
+        std.sys.Fs.make_dir_all(file)?
+        assert update_sync_gitignore(project, .Always, skills)? == GitignoreUpdate { status: .Unsafe }
+
+        // The checker does not follow a symlinked .gitignore in a subfolder either.
+        write_text("${dir}/external/rules", "*\n")?
+        std.sys.Fs.make_dir_all("${project}/.agents/skills")?
+        std.sys.Fs.symlink("${dir}/external/rules", "${project}/.agents/skills/.gitignore")?
+        let checker = UserGitignoreChecker.new(project, .Some(project.clone()), .None)
+        assert !checker.is_covered_by_user_rules(".agents/skills/foo", false)
+    }
+}
+
+test "auto mode leaves a folder without git and .gitignore alone, and a frozen sync" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/project")?
+        let skills = SyncedSkills { synced_paths: [synced(".agents/skills/a")], active_names: ["a"], known_skills_dirs: known_dirs() }
+        assert update_sync_gitignore("/project", .Auto, skills)?.status == .Skipped
+        assert update_sync_gitignore("/project", .Never, skills)?.status == .Skipped
+        std.sys.Fs.make_dir_all("/project/.git")?
+        let frozen = SyncedSkills { frozen: true, ..skills.clone() }
+        assert update_sync_gitignore("/project", .Auto, frozen)?.status == .Skipped
+        assert update_sync_gitignore("/project", .Auto, skills)?.status == .Created
+        assert std.sys.Fs.read_text("/project/.gitignore")? == block(["/.agents/skills/a"])
+        assert update_sync_gitignore("/project", .Auto, skills)?.status == .Unchanged
+    }
+}

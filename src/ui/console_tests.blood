@@ -28,9 +28,10 @@ test "clack nostics rendering: routes warnings into the Clack rail on stderr" {
     let d = bskills.core.Diag { code: "SKILLS_AUDIT_FLAGGED", why: "Security audits on skills.sh flag agent-browser: Snyk: medium risk", fix: "Review the findings before an agent uses it: https://skills.sh/a" }
     provide { std.sys.Stdio.Capture } {
         let console = plain_console()
-        console.rail_warnings = true
+        console.marks_warnings = true
         console.warn(d)
-        console.warn_detail("Snyk · 2 issues")
+        console.quiet = true
+        console.diagnostic_detail("Snyk · 2 issues")
         assert std.sys.Stdio.Capture.stdout_text()? == ""
         let lines: Vec<str> = [line.clone() for line in std.sys.Stdio.Capture.stderr_text()?.split("\n") if line != ""]
         assert lines == [
@@ -56,6 +57,12 @@ test "clack nostics rendering: indents multiline diagnostics under └ in errorO
     }
 }
 
+test "a diagnostic prints its fix on a second line only when it has one" {
+    let plain = Palette { enabled: false }
+    assert plain.format_diag(bskills.core.diag("SKILLS_X", "Broken")) == "[SKILLS_X] Broken"
+    assert plain.format_diag(bskills.core.Diag { code: "", why: "Broken", fix: "Mend it" }) == "Broken\n╰▶ fix: Mend it"
+}
+
 test "a diagnostic looks like upstream's in colour" {
     let d = bskills.core.Diag { code: "SKILLS_X", why: "Bad", fix: "Mend" }
     assert Palette { enabled: true }.format_diag(d) == "\x1b[1m\x1b[31m[SKILLS_X]\x1b[39m\x1b[22m Bad\n\x1b[2m╰▶\x1b[22m \x1b[2mfix:\x1b[22m Mend"
@@ -65,7 +72,7 @@ test "quiet output keeps results, warnings and errors" {
     provide { std.sys.Stdio.Capture, FixedTty(80, 24) } {
         let console = plain_console()
         console.quiet = true
-        console.intro("a")
+        console.outro("a")
         console.log_info("b")
         console.log_step("c")
         console.note("d", "e")
@@ -87,7 +94,7 @@ test "JSON output keeps everything else off standard output" {
     provide { std.sys.Stdio.Capture, FixedTty(80, 24) } {
         let console = plain_console()
         console.json = true
-        console.intro("a")
+        console.outro("a")
         console.log_success("b")
         let spinner = console.spinner()
         spinner.start("c")
