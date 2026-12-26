@@ -171,7 +171,7 @@ priv fn Context.choose_sync_agents(mut ctx: Context, options: SyncOptions) -> Ve
     let universal = bskills.agents.get_universal_agents()
     if options.agents.len() == 0 {
         if bskills.agents.agent_id_of_running_agent(ctx.running_agent ?? "") is .Some(running) {
-            let targets = ctx.allowed_agents(union_of([running], universal))
+            let targets = allowed_agents(ctx.config, union_of([running], universal))
             if targets.len() == 0 { fail no_target_agents() }
             return targets
         }
@@ -179,23 +179,23 @@ priv fn Context.choose_sync_agents(mut ctx: Context, options: SyncOptions) -> Ve
     let requested = options.agents.clone()
     if requested.len() == 0 { if ctx.config.agents is .Some(rules) { requested = rules.default.clone() ?? [] } }
     if requested.contains("*") {
-        let all = ctx.allowed_agents(bskills.agents.get_agent_ids())
+        let all = allowed_agents(ctx.config, bskills.agents.get_agent_ids())
         ctx.console.log_info("Installing to all ${all.len()} agents")
         return all
     }
     if requested.len() > 0 {
-        ctx.validate_requested_agents(requested)?
+        validate_requested_agents(ctx.config, requested)?
         return requested
     }
 
-    let installed = ctx.allowed_agents(ctx.detect_agents_with_spinner())
+    let installed = allowed_agents(ctx.config, detect_agents_with_spinner(ctx.console, ctx.host))
     if installed.len() == 0 && options.yes {
         ctx.console.log_info("Installing to universal agents")
-        return ctx.allowed_agents(universal)
+        return allowed_agents(ctx.config, universal)
     }
-    if installed.len() == 1 || options.yes { return union_of(installed, ctx.allowed_agents(universal)) }
-    let selectable: Vec<str> = [id.clone() for id in ctx.allowed_agents(bskills.agents.get_non_universal_agents()) if installed.len() == 0 || installed.contains(id)]
-    let answer = ctx.prompt_with_universal_locked(AgentPrompt {
+    if installed.len() == 1 || options.yes { return union_of(installed, allowed_agents(ctx.config, universal)) }
+    let selectable: Vec<str> = [id.clone() for id in allowed_agents(ctx.config, bskills.agents.get_non_universal_agents()) if installed.len() == 0 || installed.contains(id)]
+    let answer = prompt_with_universal_locked(mut ctx.console, ctx.host, AgentPrompt {
         selectable, visible_universal: bskills.agents.get_visible_universal_agents(),
         fallback: [id.clone() for id in installed if !universal.contains(id)], universal: universal.clone(),
     })
@@ -203,7 +203,7 @@ priv fn Context.choose_sync_agents(mut ctx: Context, options: SyncOptions) -> Ve
         ctx.console.cancel("Sync cancelled")
         fail InstallCancelled { status: 0 }
     }
-    ctx.allowed_agents(selected)
+    allowed_agents(ctx.config, selected)
 }
 
 /// Settles which package provides each skill. The one closest to the project wins; two at the same

@@ -1,0 +1,57 @@
+/// Decides which agents an installation targets, or which question must be asked to know. Asking is
+/// in `prompts.blood`.
+namespace bskills.commands
+
+/// What decides the agents of an install.
+@derive(Eq, Show)
+pub struct AgentRequest {
+    /// The values of `--agent`; `*` means all.
+    pub agents: Vec<str> = [],
+    pub yes: bool = false,
+    pub global: Option<bool> = .None,
+    /// Offer the only agent of the project, such as Eve, with this question first. Empty when
+    /// the command does not do that.
+    pub exclusive_prompt: str = "",
+    /// Whether that question may be asked.
+    pub may_ask_exclusive: bool = false,
+}
+
+/// How the agents of an install get known.
+@derive(Eq, Show)
+pub enum AgentChoice {
+    /// No question is needed.
+    Settled(TargetAgentSelection),
+    /// The project has an agent of its own, `agent`. With `asks`, the user says whether to use it.
+    Exclusive { agent: str, asks: bool },
+    /// No agent is detected, so the user picks among `offered`.
+    AskAmong { offered: Vec<str> },
+    /// Several agents are detected, so the user picks the scope and the agents.
+    AskScopeAndAgents,
+}
+
+/// Whether the request names its agents, so that none has to be detected.
+pub fn AgentRequest.names_agents(request: AgentRequest) -> bool { request.agents.len() > 0 }
+
+/// Decides from the request, the config and the detected agents `installed`, which the config
+/// allows. Nothing is asked or printed.
+pub fn AgentRequest.plan(request: AgentRequest, config: bskills.config.SkillsConfig, installed: Vec<str>) -> AgentChoice {
+    let global = request.global
+    let all_allowed = allowed_agents(config, bskills.agents.get_agent_ids())
+    if request.agents.contains("*") { return .Settled(TargetAgentSelection { agents: all_allowed, global, automatic: .Some(.All) }) }
+    if request.names_agents() { return .Settled(TargetAgentSelection { agents: request.agents.clone(), global }) }
+
+    let offers_exclusive = request.exclusive_prompt != ""
+    if offers_exclusive && global != .Some(true) && (request.yes || request.may_ask_exclusive) {
+        if installed.find_index({ id => is_project_exclusive(id) }) is .Some(at) { return .Exclusive { agent: installed[at].clone(), asks: !request.yes } }
+    }
+    if installed.len() == 0 {
+        if request.yes { return .Settled(TargetAgentSelection { agents: all_allowed, global, automatic: .Some(.All) }) }
+        return .AskAmong { offered: [id.clone() for id in all_allowed if !(offers_exclusive && is_project_exclusive(id)) && (global != .Some(true) || supports_global(id))] }
+    }
+    if installed.len() == 1 || request.yes {
+        return .Settled(TargetAgentSelection { agents: allowed_agents(config, ensure_universal_agents(installed)), global, automatic: .Some(.Detected) })
+    }
+    .AskScopeAndAgents
+}
+
+priv fn is_project_exclusive(id: str) -> bool { agent_has(id, { spec => spec.project_exclusive }) }

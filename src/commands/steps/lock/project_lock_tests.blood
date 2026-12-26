@@ -1,0 +1,61 @@
+namespace bskills.commands
+
+priv fn installed_skill(name: str, path: str) -> InstalledSource {
+    InstalledSource { source: SourceSkill { skill: bskills.core.Skill { name: name.clone(), description: "", path: path.clone() } }, hash: "hash-of-${name}" }
+}
+
+priv fn download_origin(url: str) -> SourceOrigin {
+    SourceOrigin { parsed: bskills.core.ParsedSource { kind: .Download, url: url.clone() }, root_dir: .Some("/dl"), downloads: .Some([DownloadRoot { url: url.clone(), root_dir: "/dl" }]) }
+}
+
+test "plans the lock entry of a download with its URL and the path inside it" {
+    let warnings: Vec<bskills.core.Diag> = []
+    let entries = project_lock_entries(download_origin("https://example.com/pack.zip"), [installed_skill("a", "/dl/skills/a")], LockNotes { }, mut warnings)
+    assert warnings.len() == 0
+    assert entries.len() == 1
+    assert entries[0].name == "a"
+    assert entries[0].entry.source_type == .Download
+    assert entries[0].entry.source_url == .Some("https://example.com/pack.zip")
+    assert entries[0].entry.skill_path == .Some("skills/a/SKILL.md")
+    assert entries[0].entry.computed_hash == "hash-of-a"
+}
+
+test "plans no lock entry for a download URL with a query, and one warning that hides the query" {
+    let warnings: Vec<bskills.core.Diag> = []
+    let installed: Vec<InstalledSource> = [installed_skill("a", "/dl/a"), installed_skill("b", "/dl/b")]
+    let entries = project_lock_entries(download_origin("https://example.com/pack.zip?token=secret"), installed, LockNotes { }, mut warnings)
+    assert entries.len() == 0
+    assert warnings.len() == 1
+    assert warnings[0].code == "SKILLS_DOWNLOAD_NOT_LOCKED"
+    assert warnings[0].why.contains("a, b")
+    assert warnings[0].why.contains("https://example.com/pack.zip")
+    assert !warnings[0].why.contains("token")
+}
+
+test "adds what the command knows to each lock entry: the package, the copy mode, the first name and the subagents" {
+    let origin = SourceOrigin { parsed: bskills.core.ParsedSource { kind: .Github, url: "https://github.com/acme/skills.git" }, commit: .Some("c0ffee") }
+    let renamed = installed_skill("b", "/x/b")
+    renamed.source = renamed.source.renamed("mine")
+    renamed.subagents = ["", "research"]
+    let via: Map<str, str> = Map.new()
+    via.insert("a", "some-package")
+    let warnings: Vec<bskills.core.Diag> = []
+    let entries = project_lock_entries(origin, [installed_skill("a", "/x/a"), renamed], LockNotes { via, copied: true }, mut warnings)
+    assert [item.name.clone() for item in entries] == ["a", "mine"]
+    assert entries[0].entry.source == "acme/skills"
+    assert entries[0].entry.commit == .Some("c0ffee")
+    assert entries[0].entry.via == .Some("some-package")
+    assert entries[0].entry.copied && entries[1].entry.copied
+    assert entries[0].entry.skill_name is .None && entries[0].entry.subagents is .None
+    assert entries[1].entry.via is .None
+    assert entries[1].entry.skill_name == .Some("b")
+    assert entries[1].entry.subagents == .Some(["", "research"])
+}
+
+test "records sourceUrl for GitLab sources installed into project locks" {
+    let url = "https://gitlab.com/acme/skills.git"
+    let item = InstalledSource { source: SourceSkill { skill: bskills.core.Skill { name: "a", description: "", path: "/x/a" } }, hash: "h" }
+    let entry = project_lock_entry(SourceOrigin { parsed: bskills.core.ParsedSource { kind: .Gitlab, url: url.clone() } }, item)
+    assert entry.source_url == .Some(url.clone())
+    assert entry.source_type == .Gitlab
+}

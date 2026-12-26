@@ -1,0 +1,28 @@
+namespace bskills.commands
+
+/// The example of `AGENTS.md`, section "Commands". Change both together.
+priv fn install_all(mut ctx: Context, source: str, agents: Vec<str>) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    let request = SourceRequest { parsed: bskills.sources.parse_source(source)? }
+    let fetched = fetch_source(ctx.console, ctx.github, ctx.policy, mut ctx.checkouts, request)?
+    defer ctx.checkouts.release(move fetched)
+    let skills = fetched.select_skills([])?
+    let results = install_to_targets(ctx.console, ctx.host, ctx.checkouts.roots, skills, project_placement(agents, .Symlink, []))?
+    let installed = collect_installed(ctx.checkouts.roots, skills, results)?
+    let failures = record_project_lock(ctx.console, ctx.host.cwd, fetched.origin, installed, LockNotes { })
+    report_lock_write_failures(ctx.console, failures, "skills-lock.json")
+}
+
+test "the steps run one after the other as AGENTS.md shows them" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        add_test_skill("/src/skills", "demo")?
+        std.sys.Fs.make_dir_all("/work")?
+        let ctx = new_context([], "/work", "1.0.0")?
+        assert install_all(mut ctx, "/src", ["codex", "claude-code"])? == 0
+        assert std.sys.Fs.read_link("/work/.claude/skills/demo")? == "../../.agents/skills/demo"
+        assert bskills.lock.read_local_lock("/work")?.skill_names() == ["demo"]
+        // A source without skills fails at the selection; the `defer` still gives the source back.
+        std.sys.Fs.make_dir_all("/empty")?
+        let nothing: Option<u8> = try install_all(mut ctx, "/empty", ["codex"])
+        assert nothing is .None
+    }
+}

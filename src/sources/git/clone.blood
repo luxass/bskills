@@ -55,14 +55,26 @@ pub fn clone_repo(mut clones: GitClones, url: str, options: CloneOptions = Clone
 
 /// Removes a clone. It refuses a folder outside the temp folder.
 pub fn cleanup_temp_dir(mut clones: GitClones, dir: str) needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag, std.sys.IoError } {
+    let _ = clones.contexts.remove(temp_path(dir)?)
+    clones.roots.remove_dir(dir)?
+}
+
+/// Stops trusting the temporary folder `dir` and removes it. It refuses a folder outside the temp
+/// folder. For a caller that keeps no [[GitClones]].
+pub fn CloneRoots.remove_dir(mut roots: CloneRoots, dir: str) needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag, std.sys.IoError } {
+    let path = temp_path(dir)?
+    roots.unmark(path)
+    if std.sys.Fs.exists(path)? { std.sys.Fs.remove_tree(path)? }
+}
+
+/// The absolute path of `dir`, which must be the temp folder or inside it.
+priv fn temp_path(dir: str) -> str needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag, std.sys.IoError } {
     let path = absolute_path(dir, .None)?
     let temp = absolute_path(std.sys.temp_dir(), .None)?
     if path != temp && !std.path.is_under_in(std.path.host_flavor(), path, temp) {
         fail bskills.core.diag("SKILLS_CLEANUP_OUTSIDE_TEMP_DIR", "Attempted to clean up directory outside of temp directory")
     }
-    let _ = clones.contexts.remove(path)
-    clones.roots.unmark(path)
-    if std.sys.Fs.exists(path)? { std.sys.Fs.remove_tree(path)? }
+    path
 }
 
 /// The key of a clone in [[GitClones]].

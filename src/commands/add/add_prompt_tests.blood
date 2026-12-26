@@ -22,7 +22,7 @@ test "should use default agents if all history agents are invalid" {
         write_lock_members("\"lastSelectedAgents\":[\"invalid-agent\"]")?
         type_keys("\r")
         let ctx = new_context([], "/project", "1.0.0")?
-        assert ctx.prompt_for_agents("Select agents", ["opencode", "cursor", "claude-code", "grok"]) == .Some(["claude-code", "opencode", "grok"])
+        assert prompt_for_agents(mut ctx.console, "Select agents", ["opencode", "cursor", "claude-code", "grok"]) == .Some(["claude-code", "opencode", "grok"])
     }
 }
 
@@ -30,7 +30,7 @@ test "offers Antigravity as a selectable agent in global mode" {
     provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
         type_keys("antigravity \r")
         let ctx = new_context([], "/project", "1.0.0")?
-        let chosen = ctx.select_agents_interactive(true, []) ?? fail std.NotFound {}
+        let chosen = select_agents_interactive(mut ctx.console, ctx.host, ctx.config, true, []) ?? fail std.NotFound {}
         assert chosen.contains("antigravity")
         assert chosen.contains("codex")
         let shown = std.sys.Stdio.Capture.stdout_text()?
@@ -46,7 +46,7 @@ test "keeps prior history over detected agents even when history has only univer
         write_lock_members("\"lastSelectedAgents\":[\"cursor\"]")?
         type_keys("\r")
         let ctx = new_context([], "/project", "1.0.0")?
-        let chosen = ctx.select_agents_interactive(true, ["claude-code"]) ?? fail std.NotFound {}
+        let chosen = select_agents_interactive(mut ctx.console, ctx.host, ctx.config, true, ["claude-code"]) ?? fail std.NotFound {}
         assert !chosen.contains("claude-code")
     }
 }
@@ -55,7 +55,7 @@ test "sorts detected non-universal agents to the top of the selectable list" {
     provide { std.sys.MemFs, std.sys.Env.Fixed(add_env([])?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
         type_keys("\r")
         let ctx = new_context([], "/project", "1.0.0")?
-        let chosen = ctx.select_agents_interactive(false, ["continue", "trae"]) ?? fail std.NotFound {}
+        let chosen = select_agents_interactive(mut ctx.console, ctx.host, ctx.config, false, ["continue", "trae"]) ?? fail std.NotFound {}
         assert chosen.contains("continue")
         assert chosen.contains("trae")
         let shown = std.sys.Stdio.Capture.stdout_text()?
@@ -70,11 +70,11 @@ test "preselects the remembered scope and persists the newly chosen scope" {
         write_lock_members("\"lastSelectedScope\":\"global\"")?
         type_keys("\r")
         let ctx = new_context([], "/project", "1.0.0")?
-        assert ctx.prompt_for_install_scope()?
+        assert prompt_for_install_scope(mut ctx.console)?
         assert std.sys.Stdio.Capture.stdout_text()?.contains("Installation scope")
         assert bskills.lock.last_selected_scope()? == .Some("global")
         type_keys("\x1b[A\r")
-        assert !ctx.prompt_for_install_scope()?
+        assert !prompt_for_install_scope(mut ctx.console)?
         assert bskills.lock.last_selected_scope()? == .Some("project")
     }
 }
@@ -84,11 +84,11 @@ test "omits initialValue when nothing is remembered and skips saving on cancel" 
         // Without a remembered scope the first choice, Project, is active.
         type_keys("\r")
         let ctx = new_context([], "/project", "1.0.0")?
-        assert !ctx.prompt_for_install_scope()?
+        assert !prompt_for_install_scope(mut ctx.console)?
         type_keys("${DOWN}\r")
-        assert ctx.prompt_for_install_scope()?
+        assert prompt_for_install_scope(mut ctx.console)?
         type_keys("\x03")
-        assert (try ctx.prompt_for_install_scope()) is .Err(_)
+        assert (try prompt_for_install_scope(mut ctx.console)) is .Err(_)
         assert bskills.lock.last_selected_scope()? == .Some("global")
     }
 }

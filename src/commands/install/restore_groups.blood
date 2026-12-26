@@ -76,19 +76,17 @@ pub fn Context.restore_request(ctx: Context, group: RestoreGroup) -> SourceReque
         include_internal: .Some(true),
         full_depth: is_download && paths.len() == 0,
         skill_paths: paths,
-        git: ctx.policy.git,
-        max_index_bytes: ctx.policy.max_index_bytes,
     }
 }
 
 /// Finds the locked skills in what the source holds now: at the locked path, else by a name that
 /// only one skill has. Each gets its name in the lock, so that a source cannot replace another
 /// installed skill by changing a name.
-pub fn RestoreGroup.select(group: RestoreGroup, resolved: ResolvedSkills) -> LockedSelection {
+pub fn RestoreGroup.select(group: RestoreGroup, fetched: FetchedSource) -> LockedSelection {
     let discovered: Vec<DiscoveredLocation> = []
     let sources: Vec<SourceSkill> = []
-    for source in resolved.skills {
-        let path = resolved.source_path(source) ?? ""
+    for source in fetched.skills {
+        let path = fetched.origin.source_path(source) ?? ""
         if path == "" { continue }
         discovered.push(DiscoveredLocation { name: source.skill.name.clone(), skill_path: normalize_skill_path(path) })
         sources.push(source.clone())
@@ -107,11 +105,11 @@ pub fn RestoreGroup.select(group: RestoreGroup, resolved: ResolvedSkills) -> Loc
         if normalize_skill_path(locked) != location.skill_path { found.moved.push(location.clone()) }
     }
     // Local, well-known and older entries have no path.
-    let plain = plain_skills(resolved.skills)
+    let plain = plain_skills(fetched.skills)
     for item in group.entries {
         if (item.entry.skill_path ?? "") != "" { continue }
         let wanted = locked_source_name(item)
-        let matches = with_content(resolved.skills, bskills.skills.filter_skills(plain, [wanted]))
+        let matches = with_content(fetched.skills, bskills.skills.filter_skills(plain, [wanted]))
         if matches.len() == 0 { found.missing.push(item.name.clone()) }
         else if matches.len() > 1 { found.ambiguous.push(item.name.clone()) }
         else { found.selected.push(matches[0].renamed(item.name)) }

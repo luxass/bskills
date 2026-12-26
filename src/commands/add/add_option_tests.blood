@@ -94,11 +94,11 @@ test "skips a missing project agent directory for well-known copy installs and h
         let ctx = new_context([], "/project", "1.0.0")?
         let found = bskills.sources.fetch_all_well_known_skills("https://registry.example.com", bskills.sources.WellKnownOptions { include_internal: false, max_index_bytes: 1_000_000 })?
         let skills = [well_known_source_skill(skill) for skill in found]
-        let results = ctx.install_to_targets(skills, InstallPlacement { targets: build_install_targets(["trae", "amp"], [.None]), mode: .Copy })?
+        let results = install_to_targets(ctx.console, ctx.host, ctx.checkouts.roots, skills, InstallPlacement { targets: build_install_targets(["trae", "amp"], [.None]), mode: .Copy })?
         assert results[0].result.is_skipped()
         assert !results[1].result.is_skipped()
         assert !std.sys.Fs.exists("/project/.trae")?
-        let installed = ctx.collect_installed(skills, results)?
+        let installed = collect_installed(ctx.checkouts.roots, skills, results)?
         assert installed.len() == 1
         assert installed[0].hash.len == 64
     }
@@ -110,15 +110,15 @@ test "preserves lowercase skill.md paths and tracks renamed lock hashes (#1220)"
         write_file("/root-repo/skill.md", skill_text("logs-support"))?
         write_file("/repo/logs-support/skill.md", skill_text("logs-support"))?
         let ctx = new_context([], "/project", "1.0.0")?
-        let at_root = ctx.fetch_source(SourceRequest { parsed: local_source("/root-repo") }).select_skills([])?
-        let resolved = ResolvedSkills { skills: at_root, temp_dir: .Some("/root-repo") }
-        assert resolved.repo_path(resolved.skills[0]) == .Some("skill.md")
+        let at_root = fetch_skills(mut ctx, SourceRequest { parsed: local_source("/root-repo") })?
+        let origin = SourceOrigin { parsed: local_source("/root-repo"), temp_dir: .Some("/root-repo") }
+        assert origin.repo_path(at_root[0]) == .Some("skill.md")
 
-        let found = ctx.fetch_source(SourceRequest { parsed: local_source("/repo") }).select_skills([])?
+        let found = fetch_skills(mut ctx, SourceRequest { parsed: local_source("/repo") })?
         let renamed: Vec<SourceSkill> = [found[0].renamed("renamed-logs")]
-        let results = ctx.install_to_targets(renamed, InstallPlacement { targets: build_install_targets(["claude-code"], [.None]), mode: .Copy })?
+        let results = install_to_targets(ctx.console, ctx.host, ctx.checkouts.roots, renamed, InstallPlacement { targets: build_install_targets(["claude-code"], [.None]), mode: .Copy })?
         assert results[0].result.succeeded()
-        let hash = ctx.source_skill_hash(renamed[0])?
+        let hash = source_skill_hash(ctx.checkouts.roots, renamed[0])?
         assert bskills.lock.locked_skill_state(hash, results[0].result.canonical_path ?? results[0].result.path) == .Tracked
     }
 }

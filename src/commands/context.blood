@@ -1,19 +1,22 @@
-/// What every command gets, and the services it may use.
+/// The values of one run, as the dispatch hands them to a command.
 ///
 /// A command is a declaration, `<name>_command() -> CommandSpec`, and a function,
 /// `run_<name>(mut ctx: Context, args: Vec<str>) -> u8`, in a file named after the upstream file.
 /// `cli/command.blood` lists both.
+///
+/// A `Context` only carries the values. The shared code in `steps/` never takes one: each function
+/// takes the fields that it uses, so that its signature says what it reads and what it changes.
 namespace bskills.commands
 
-/// The services a command may use. It is the same for all, so that a command that starts to need
-/// one more does not change the dispatch.
+/// Every service that a command may use, for `run_<name>` and the dispatch: the row is the same for
+/// all, so that a command that starts to need one more does not change the dispatch. A function
+/// below that names the services it uses, or a smaller bundle such as [[FetchServices]].
 pub bundle CommandServices = {
     std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Tty,
     std.sys.Random, http.Client, std.tasks.Tasks,
 }
 
-/// The state of one run. Commands change `console` (`quiet`, `json`, `marks_warnings`) and pass
-/// parts on; they do not make their own.
+/// The state of one run. Pass its fields on, by borrow, or by `mut` where the callee changes one.
 pub struct Context {
     pub console: bskills.ui.Console,
     pub host: bskills.agents.Host,
@@ -22,15 +25,13 @@ pub struct Context {
     /// What the config and the flags decide for telemetry, audits, git and well-known sites.
     /// Also set by `Context.load_config`.
     pub policy: bskills.config.RuntimePolicy = bskills.config.RuntimePolicy { },
-    /// The folders this run cloned.
-    pub clones: bskills.sources.CloneRoots,
-    /// How many fetched sources still use a temporary folder that they share.
-    pub temp_dir_uses: Map<str, u64>,
+    /// The temporary folders of the sources that this run fetched and still uses.
+    pub checkouts: Checkouts,
     /// The AI agent that runs this process, or `.None` for a person.
     pub running_agent: Option<str> = .None,
     /// The version of this program.
     pub version: str,
-    /// Record events with `ctx.telemetry.track(event)`. The dispatch sends them when the command
+    /// Record events with `telemetry.track(event)`. The dispatch sends them when the command
     /// returns or fails, so a command must never end the process itself.
     pub telemetry: bskills.utils.Telemetry,
     /// The GitHub API, with what this run learned about it.
@@ -44,8 +45,7 @@ pub fn new_context(args: Vec<str>, cwd: str, version: str) -> Context
     Context {
         console: bskills.ui.new_console(args),
         host: bskills.agents.Host.from_env(cwd)?,
-        clones: bskills.sources.CloneRoots.new(),
-        temp_dir_uses: Map.new(),
+        checkouts: Checkouts.new(),
         telemetry: bskills.utils.Telemetry.new(version, bskills.utils.is_ci(), running_agent, .None),
         github: bskills.sources.GitHubApi.new(bskills.lock.github_token()),
         running_agent,

@@ -174,7 +174,7 @@ pub fn Context.handle_new_skills(mut ctx: Context, mut run: UpdateRun, mut state
         if refusal is .Some(reason) { ctx.warn_skill_skipped(skill.name, reason); continue }
         let skill_path = relative_skill_path(clone.dir, skill) ?? entry_file(skill)
         let source = SourceSkill { skill: skill.clone() }
-        let hash: Option<str> = if run.global && clone.first.source.source_type is .Github { bskills.sources.git_tree_hash(clone.dir, skill_path) } else { try ctx.source_skill_hash(source) }
+        let hash: Option<str> = if run.global && clone.first.source.source_type is .Github { bskills.sources.git_tree_hash(clone.dir, skill_path) } else { try source_skill_hash(ctx.checkouts.roots, source) }
         let .Some(folder_hash) = hash else { ctx.warn_skill_skipped(skill.name, "the source content cannot be verified"); continue }
         ctx.install_new_skill(mut run, clone, source, placement, skill_path, folder_hash)
     }
@@ -215,7 +215,7 @@ pub fn Context.install_new_skill(mut ctx: Context, mut run: UpdateRun, clone: Co
     let failure: Option<str> = .None
     try {
         ctx.check_lock_writable(run.global)?
-        let outcome = target_outcome(ctx.install_to_targets([source.clone()], placement)?)
+        let outcome = target_outcome(install_to_targets(ctx.console, ctx.host, ctx.checkouts.roots, [source.clone()], placement)?)
         for line in outcome.failed { ctx.warn_skill_skipped(name, bskills.skills.sanitize_metadata(line)) }
         if !outcome.ok {
             let lines = std.text.join(outcome.failed, "; ")

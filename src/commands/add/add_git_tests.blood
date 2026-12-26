@@ -77,15 +77,18 @@ test "deduplicates commit policy checks across shared clones and reuses the chec
         publish_pinned(root, 120)?
         make_repo(root, "acme/both.git", [("skills/alpha/SKILL.md", skill_text("alpha")), ("skills/beta/SKILL.md", skill_text("beta"))])?
         let ctx = new_context([], "$root/project", "1.0.0")?
-        let git = bskills.config.GitConfig { minimum_age: .Some(60), verified_only: .Some(false) }
-        let fetched = ctx.fetch_sources([SourceRequest { git: git, ..git_request("acme/both.git", ["alpha"]) }, SourceRequest { git, ..git_request("acme/both.git", ["beta"]) }])
-        let .Some(first) = fetched[0].resolved else { fail std.NotFound {} }
-        let .Some(second) = fetched[1].resolved else { fail std.NotFound {} }
-        assert first.commit is .Some(_)
-        assert first.commit == second.commit
-        assert first.temp_dir == second.temp_dir
+        let policy = bskills.config.RuntimePolicy { git: bskills.config.GitConfig { minimum_age: .Some(60), verified_only: .Some(false) } }
+        let fetched = fetch_sources(ctx.console, ctx.github, policy, mut ctx.checkouts, [git_request("acme/both.git", ["alpha"]), git_request("acme/both.git", ["beta"])])
+        let origins: Vec<(Option<str>, Option<str>)> = []
+        for source in move fetched {
+            let .Ok(held) = move source else { continue }
+            origins.push((held.origin.commit.clone(), held.origin.temp_dir.clone()))
+            ctx.checkouts.release(move held)
+        }
+        assert origins.len() == 2
+        assert origins[0].0 is .Some(_)
+        assert origins[0] == origins[1]
         assert std.text.split(std.sys.Stdio.Capture.stderr_text()?, "SKILLS_UNVERIFIED_COMMIT_AGE").len() == 2
-        for source in fetched { ctx.release_source(source) }
         assert std.sys.Fs.list("$root/tmp")?.len() == 0
     }
 }

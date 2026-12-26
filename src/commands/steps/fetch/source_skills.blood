@@ -1,0 +1,71 @@
+/// A skill of a fetched source, with where its files come from, and the rename of `--rename`.
+namespace bskills.commands
+
+/// Where the files of a skill come from.
+@derive(Eq)
+pub enum SkillContent {
+    /// The folder `skill.path`.
+    Folder,
+    /// A snapshot that was downloaded instead of a clone.
+    Blob { repo_path: str, files: Vec<bskills.agents.SkillFile>, snapshot_hash: str },
+    WellKnown { fetched: bskills.sources.WellKnownSkill },
+}
+
+/// A skill of a source, with its files.
+@derive(Eq)
+pub struct SourceSkill {
+    pub skill: bskills.core.Skill,
+    pub content: SkillContent = .Folder,
+}
+
+/// A file error as a failure of the command. Upstream gives it no code.
+pub fn io_diag(kind: std.sys.IoKind, path: str) -> bskills.core.Diag { bskills.core.diag("", bskills.skills.io_error_text(kind, path)) }
+
+/// The name that the source gives the skill, also after `--rename`.
+pub fn source_skill_name(skill: bskills.core.Skill) -> str {
+    if skill.renamed_from is .Some(name) { name.clone() } else { bskills.skills.skill_display_name(skill) }
+}
+
+/// `source` under the name `name`. Its first name stays in `renamed_from`.
+pub fn SourceSkill.renamed(source: SourceSkill, name: str) -> SourceSkill {
+    if name == source.skill.name { return source.clone() }
+    let original = source.skill.renamed_from.clone() ?? source.skill.name.clone()
+    let renamed_from: Option<str> = if name == original { .None } else { .Some(original) }
+    let content = match source.content {
+        .WellKnown { fetched } => SkillContent.WellKnown { fetched: bskills.sources.WellKnownSkill { install_name: name.clone(), ..fetched.clone() } },
+        _ => source.content.clone(),
+    }
+    SourceSkill { skill: bskills.core.Skill { name: name.clone(), renamed_from, ..source.skill.clone() }, content }
+}
+
+/// Fails when `name` is no safe folder name.
+pub fn validate_rename(name: str, option: str = "--rename") fails { bskills.core.Diag } {
+    let safe = bskills.skills.sanitize_name(name)
+    if name != "" && safe == name { return }
+    fail bskills.core.diag("SKILLS_INVALID_OPTION_VALUE", "${option} must be a skill name of lowercase letters, digits, \".\", \"_\" and \"-\" (e.g. ${safe})")
+}
+
+/// Renames the one skill in `skills`, or fails when there are more.
+pub fn apply_rename(skills: Vec<SourceSkill>, name: Option<str>) -> Vec<SourceSkill> fails { bskills.core.Diag } {
+    let .Some(wanted) = name else { return skills.clone() }
+    if skills.len() != 1 {
+        fail bskills.core.Diag {
+            code: "SKILLS_RENAME_MULTIPLE_SKILLS",
+            why: "--rename installs one skill under a new name, but ${skills.len()} skills were selected.",
+            fix: "Pick one skill with --skill <name> or <source>@<skill>.",
+        }
+    }
+    [skills[0].renamed(wanted)]
+}
+
+/// The plain skills, for functions that need no files.
+pub fn plain_skills(skills: Vec<SourceSkill>) -> Vec<bskills.core.Skill> { [source.skill.clone() for source in skills] }
+
+/// The entries of `skills` for `chosen`, which some filter took from `plain_skills(skills)` in order.
+pub fn with_content(skills: Vec<SourceSkill>, chosen: Vec<bskills.core.Skill>) -> Vec<SourceSkill> {
+    let picked: Vec<SourceSkill> = []
+    for source in skills {
+        if picked.len() < chosen.len() && source.skill == chosen[picked.len()] { picked.push(source.clone()) }
+    }
+    picked
+}

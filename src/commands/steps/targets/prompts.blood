@@ -1,0 +1,238 @@
+/// Asks for what the command line leaves open about the agents, the scope and the mode of an
+/// installation. The choosing part of upstream's `src/commands/add/targets.ts`.
+///
+/// A prompt reads the terminal, so these functions take the console by `mut`.
+namespace bskills.commands
+
+/// What a question uses that remembers its answer in the global lock for the next run.
+pub bundle PromptServices = { std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Env, std.sys.Clock }
+
+priv const AGENT_SELECT_MESSAGE: str = "Which agents do you want to install to?"
+
+/// Tells the user that the installation stops, and gives the failure for it.
+pub fn cancel_installation(console: bskills.ui.Console) -> InstallCancelled needs { std.sys.Stdio } {
+    console.cancel("Installation cancelled")
+    if std.sys.Stdio.is_tty(0) { return InstallCancelled { status: 0 } }
+    std.sys.Stdio.eprintln(console.palette.format_diag(prompt_requires_tty()))
+    InstallCancelled { status: 1 }
+}
+
+priv fn agent_items(agents: Vec<str>) -> Vec<bskills.ui.SearchItem> {
+    [bskills.ui.SearchItem { value: id.clone(), label: agent_display_name(id) } for id in agents]
+}
+
+/// The agents of the last prompt, or `.None` when there was none or the lock cannot be read.
+priv fn remembered_agents() -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Env } {
+    let remembered: Option<Option<Vec<str>>> = try bskills.lock.last_selected_agents()
+    remembered ?? .None
+}
+
+/// Asks for agents, starting from the last answer, and remembers the new one. `.None` when the
+/// user cancels.
+priv fn select_agents_with_history(
+    mut console: bskills.ui.Console, options: bskills.ui.SearchOptions, fallback: Vec<str>, use_empty_history: bool,
+) -> Option<Vec<str>> needs { PromptServices } {
+    let offered: Vec<str> = [item.value.clone() for item in options.items]
+    let initial: Vec<str> = [id.clone() for id in fallback if offered.contains(id)]
+    if remembered_agents() is .Some(last) {
+        let still_offered: Vec<str> = [id.clone() for id in last if offered.contains(id)]
+        if use_empty_history || still_offered.len() > 0 { initial = still_offered }
+    }
+    let answer = console.search_multiselect(bskills.ui.SearchOptions { initial_selected: initial, ..options.clone() })
+    if answer is .Some(selected) {
+        // The choice still counts when it cannot be remembered.
+        let saved: Option<Option<bskills.core.Diag>> = try bskills.lock.save_selected_agents(selected)
+        if saved is .Some(.Some(warning)) { console.warn(warning) }
+    }
+    answer
+}
+
+/// Asks for agents in a plain list.
+pub fn prompt_for_agents(mut console: bskills.ui.Console, message: str, agents: Vec<str>) -> Option<Vec<str>>
+    needs { PromptServices } {
+    let defaults: Vec<str> = [id.clone() for id in bskills.agents.DEFAULT_SELECTED_AGENTS]
+    select_agents_with_history(mut console, bskills.ui.SearchOptions { message: message.clone(), items: agent_items(agents), required: true }, defaults, false)
+}
+
+/// What [[prompt_with_universal_locked]] shows.
+@derive(Eq, Show)
+pub struct AgentPrompt {
+    pub selectable: Vec<str>,
+    pub global: bool = false,
+    pub universal: Vec<str>,
+    pub visible_universal: Vec<str>,
+    /// Selected at first when no earlier answer counts.
+    pub fallback: Vec<str> = [],
+    /// An earlier answer counts also when none of its agents is offered now.
+    pub use_empty_history: bool = false,
+}
+
+/// Asks for agents, with the universal ones shown as always selected.
+pub fn prompt_with_universal_locked(mut console: bskills.ui.Console, host: bskills.agents.Host, prompt: AgentPrompt) -> Option<Vec<str>>
+    needs { PromptServices } {
+    let items = agent_items(prompt.selectable)
+    for i in 0..items.len() {
+        let .Some(spec) = bskills.agents.get_agent(items[i].value) else { continue }
+        items[i].hint = if prompt.global { spec.global_dir(host) ?? "" } else { spec.skills_dir.clone() }
+    }
+    let locked = bskills.ui.LockedSection {
+        title: "Universal (.agents/skills)",
+        items: agent_items(prompt.visible_universal),
+        hidden_count: prompt.universal.len() - prompt.visible_universal.len(),
+    }
+    select_agents_with_history(mut console, bskills.ui.SearchOptions { message: AGENT_SELECT_MESSAGE, items, locked: .Some(locked) }, prompt.fallback, prompt.use_empty_history)
+}
+
+/// Asks for agents of the scope. Those that read the shared folder are always selected.
+pub fn select_agents_interactive(mut console: bskills.ui.Console, host: bskills.agents.Host, config: bskills.config.SkillsConfig, global: bool, installed: Vec<str>) -> Option<Vec<str>>
+    needs { PromptServices } {
+    let selectable: Vec<str> = []
+    let universal: Vec<str> = []
+    let detected_first = union_of([id.clone() for id in bskills.agents.get_agent_ids() if installed.contains(id)], bskills.agents.get_agent_ids())
+    for id in detected_first {
+        let .Some(spec) = bskills.agents.get_agent(id) else { continue }
+        if !config.allows_agent(id) || (global && !spec.supports_global_install()) { continue }
+        let shared = if global { spec.reads_canonical_globally() } else { spec.is_universal() }
+        if !shared && !spec.project_exclusive { selectable.push(id.clone()) }
+        if shared && spec.is_universal() { universal.push(id.clone()) }
+    }
+    let visible: Vec<str> = [id.clone() for id in bskills.agents.get_visible_universal_agents() if universal.contains(id)]
+    prompt_with_universal_locked(mut console, host, AgentPrompt { selectable, global, universal, visible_universal: visible, fallback: installed.clone(), use_empty_history: true })
+}
+
+pub fn prompt_for_install_scope(mut console: bskills.ui.Console) -> bool
+    needs { PromptServices } fails { InstallCancelled } {
+    let last: Option<Option<str>> = try bskills.lock.last_selected_scope()
+    let remembered: str = (last ?? .None) ?? ""
+    let scope = console.select("Installation scope", [
+        bskills.ui.Choice { value: "project", label: "Project", hint: "Current directory · committed with your project" },
+        bskills.ui.Choice { value: "global", label: "Global", hint: "Home directory · available across all projects" },
+    ], if remembered == "global" { "global" } else { "" }) ?? fail cancel_installation(console)
+    let saved: Option<Option<bskills.core.Diag>> = try bskills.lock.save_selected_scope(scope)
+    if saved is .Some(.Some(warning)) { console.warn(warning) }
+    scope == "global"
+}
+
+priv fn prompt_for_install_mode(mut console: bskills.ui.Console) -> bskills.agents.InstallMode needs { std.sys.Stdio, std.sys.Tty } fails { InstallCancelled } {
+    let mode = console.select("Installation method", [
+        bskills.ui.Choice { value: "symlink", label: "Symlink (Recommended)", hint: "Single source of truth in .agents/skills, easy updates" },
+        bskills.ui.Choice { value: "copy", label: "Copy to all agents", hint: "Independent copies in each agent directory" },
+    ]) ?? fail cancel_installation(console)
+    if mode == "copy" { .Copy } else { .Symlink }
+}
+
+/// Asks whether to go on.
+pub fn confirm_proceed(mut console: bskills.ui.Console, message: str = "Proceed with installation?", initial: bool = true)
+    needs { std.sys.Stdio, std.sys.Tty } fails { InstallCancelled } {
+    if console.confirm(message, initial) != .Some(true) { fail cancel_installation(console) }
+}
+
+/// Asks for the scope, unless given, and the agents.
+priv fn pick_scope_and_agents(mut console: bskills.ui.Console, host: bskills.agents.Host, config: bskills.config.SkillsConfig, scope: Option<bool>, installed: Vec<str>) -> TargetAgentSelection
+    needs { PromptServices } fails { InstallCancelled } {
+    let global = scope ?? prompt_for_install_scope(mut console)?
+    let agents = select_agents_interactive(mut console, host, config, global, installed) ?? fail cancel_installation(console)
+    TargetAgentSelection { agents, global: .Some(global), explicit: true }
+}
+
+/// The subagents to install to; `.None` is the root agent.
+priv fn select_subagent_targets(mut console: bskills.ui.Console, cwd: str, spec: bskills.agents.AgentSpec, named: Vec<str>, yes: bool, global: bool) -> Vec<Option<str>>
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { InstallCancelled } {
+    if named.len() > 0 {
+        let chosen: Vec<Option<str>> = []
+        for name in named {
+            let subagent: Option<str> = if name == "root" || name == "." { .None } else { .Some(name.clone()) }
+            if !chosen.contains(subagent) { chosen.push(subagent) }
+        }
+        return chosen
+    }
+    if global || yes { return [.None] }
+    let available = bskills.agents.get_eve_subagents(cwd)
+    if available.len() == 0 { return [.None] }
+    let choices: Vec<bskills.ui.Choice> = [bskills.ui.Choice { value: "", label: "Root agent", hint: spec.skills_dir.clone() }]
+    for name in available {
+        let safe = bskills.skills.strip_terminal_escapes(name)
+        choices.push(bskills.ui.Choice { value: name.clone(), label: safe.clone(), hint: "${bskills.agents.EVE_SUBAGENTS_DIR}/${safe}/skills" })
+    }
+    let answer = console.multiselect(bskills.agents.EVE_SUBAGENT_PROMPT, choices, [""], true) ?? fail cancel_installation(console)
+    [if name == "" { Option<str>.None } else { Option.Some(name.clone()) } for name in answer]
+}
+
+/// The install mode: `requested` by a flag, else `configured`, else a question when linking makes
+/// sense.
+pub fn resolve_install_mode(
+    mut console: bskills.ui.Console, host: bskills.agents.Host, chosen: FinalTargets, requested: Option<bskills.agents.InstallMode>, configured: Option<bskills.config.PlacementMode>, yes: bool,
+) -> ResolvedInstallMode needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Tty } fails { InstallCancelled } {
+    let named: Option<bskills.agents.InstallMode> = if requested is .Some(_) { requested } else { configured_install_mode(configured) }
+    let inferred = default_install_mode(chosen.targets, chosen.global, host)
+    let mode = named ?? inferred
+    if named is .None && !yes && mode == .Symlink { mode = prompt_for_install_mode(mut console)? }
+    ResolvedInstallMode { mode, lock_as_copied: mode == .Copy && (named == .Some(.Copy) || inferred == .Symlink) }
+}
+
+pub fn detect_agents_with_spinner(console: bskills.ui.Console, host: bskills.agents.Host) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let spinner = console.spinner()
+    spinner.start("Loading agents…")
+    let installed = bskills.agents.detect_installed_agents(host)
+    if installed.len() > 1 {
+        let names: Vec<str> = [agent_display_name(id) for id in installed]
+        spinner.stop("Detected ${installed.len()} agents: ${bskills.ui.format_list(names)}")
+    } else {
+        spinner.clear()
+    }
+    installed
+}
+
+/// Chooses the agents: named ones, else detected ones, else a question. [[AgentRequest.plan]] decides
+/// which; this asks.
+pub fn choose_target_agents(mut console: bskills.ui.Console, host: bskills.agents.Host, config: bskills.config.SkillsConfig, request: AgentRequest) -> TargetAgentSelection
+    needs { PromptServices } fails { InstallCancelled } {
+    let global = request.global
+    let installed: Vec<str> = if request.names_agents() { [] } else { allowed_agents(config, detect_agents_with_spinner(console, host)) }
+    match request.plan(config, installed) {
+        .Settled(selection) => selection,
+        .Exclusive { agent, asks } => {
+            let uses_it = !asks || (console.confirm(request.exclusive_prompt) ?? fail cancel_installation(console))
+            if !uses_it { return pick_scope_and_agents(mut console, host, config, global, installed)? }
+            console.log_info("Installing to: ${console.palette.cyan("eve agent")}")
+            TargetAgentSelection { agents: [agent], global, explicit: asks }
+        },
+        .AskAmong { offered } => {
+            console.log_info("Select agents to install skills to")
+            let agents = prompt_for_agents(mut console, AGENT_SELECT_MESSAGE, offered) ?? fail cancel_installation(console)
+            TargetAgentSelection { agents, global, explicit: true }
+        },
+        .AskScopeAndAgents => pick_scope_and_agents(mut console, host, config, global, installed)?,
+    }
+}
+
+/// Settles the scope and the subagents. `named` holds the agents that the user asked for by name.
+pub fn finalize_target_agents(mut console: bskills.ui.Console, host: bskills.agents.Host, chosen: TargetAgentSelection, subagents: Vec<str>, named: Vec<str>, yes: bool) -> FinalTargets
+    needs { PromptServices } fails { InstallCancelled } {
+    let agents = if subagents.len() > 0 { union_of(chosen.agents, bskills.agents.get_subagent_agents()) } else { chosen.agents.clone() }
+    let global = chosen.global ?? if !yes && agents.any({ id => supports_global(id) }) { prompt_for_install_scope(mut console)? } else { false }
+    if !chosen.explicit { agents = skip_agents_without_global_dir(console, agents, global, named) }
+
+    match chosen.automatic {
+        .Some(.All) => console.log_info("Installing to all ${agents.len()} agents"),
+        .Some(.Detected) => {
+            let names: Vec<str> = [console.palette.cyan(agent_display_name(id)) for id in own_folder_first(agents)]
+            console.log_info("Installing to: ${bskills.ui.format_list(names)}")
+        },
+        .None => {},
+    }
+    let subagent_targets: Vec<Option<str>> = [.None]
+    for id in agents {
+        let .Some(spec) = bskills.agents.get_agent(id) else { continue }
+        if spec.has_subagents { subagent_targets = select_subagent_targets(mut console, host.cwd, spec, subagents, yes, global)?; break }
+    }
+    FinalTargets { targets: build_install_targets(agents, subagent_targets), agents, global }
+}
+
+/// `agents` for display: those with a folder of their own, then the well-known universal ones.
+priv fn own_folder_first(agents: Vec<str>) -> Vec<str> {
+    let visible = bskills.agents.get_visible_universal_agents()
+    let own: Vec<str> = [id.clone() for id in agents if !agent_has(id, { spec => spec.is_universal() })]
+    let shown: Vec<str> = [id.clone() for id in agents if visible.contains(id)]
+    union_of(union_of(own, shown), agents)
+}

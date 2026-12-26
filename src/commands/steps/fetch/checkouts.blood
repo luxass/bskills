@@ -1,0 +1,47 @@
+/// The temporary folders that fetched sources use, and who still needs each.
+namespace bskills.commands
+
+/// The clones and downloads of one run that are still on disk.
+pub struct Checkouts {
+    /// The folders whose links may point anywhere inside them, because this run cloned them.
+    pub roots: bskills.sources.CloneRoots,
+    /// How many fetched sources still use each folder. Requests for one repository share a clone.
+    priv uses: Map<str, u64>,
+}
+
+pub fn Checkouts.new() -> Checkouts { Checkouts { roots: bskills.sources.CloneRoots.new(), uses: Map.new() } }
+
+/// Takes charge of what a fetch found. Give the result back with [[Checkouts.release]].
+pub fn Checkouts.hold(mut checkouts: Checkouts, move found: FoundSource) -> FetchedSource needs { std.sys.Fs } {
+    if found.origin.temp_dir is .Some(dir) { checkouts.hold_dir(dir) }
+    let FoundSource { origin, skills, blob_candidates, blob_fallback } = move found
+    FetchedSource { origin, skills, blob_candidates, blob_fallback }
+}
+
+/// Trusts the links of the temporary folder `dir`, and counts one more user of it.
+pub fn Checkouts.hold_dir(mut checkouts: Checkouts, dir: str) needs { std.sys.Fs } {
+    checkouts.roots.mark(dir)
+    checkouts.uses.insert(dir.clone(), (checkouts.uses.lookup(dir) ?? 0) + 1)
+}
+
+/// Ends the use of a fetched source, and removes its temporary folder once no other source uses it.
+pub fn Checkouts.release(mut checkouts: Checkouts, move fetched: FetchedSource) needs { std.sys.Env, std.sys.Fs } {
+    let FetchedSource { origin, .. } = move fetched
+    if origin.temp_dir is .Some(dir) { checkouts.release_dir(dir) }
+}
+
+/// Releases every source that was fetched, for a caller that wants none of them any more.
+pub fn Checkouts.release_all(mut checkouts: Checkouts, move fetched: Vec<Result<FetchedSource, bskills.core.Diag>>) needs { std.sys.Env, std.sys.Fs } {
+    for source in move fetched { if move source is .Ok(held) { checkouts.release(move held) } }
+}
+
+/// Counts one user less of `dir`, and removes the folder after the last. An error does not matter.
+pub fn Checkouts.release_dir(mut checkouts: Checkouts, dir: str) needs { std.sys.Env, std.sys.Fs } {
+    let uses = checkouts.uses.lookup(dir) ?? 1
+    if uses > 1 {
+        checkouts.uses.insert(dir.clone(), uses - 1)
+        return
+    }
+    let _ = checkouts.uses.remove(dir)
+    checkouts.roots.remove_dir(dir) ?? ()
+}

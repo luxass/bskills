@@ -1,0 +1,145 @@
+/// Installs selected skills to their targets. Part of upstream's `src/commands/add/pipeline.ts`.
+///
+/// Upstream passes a `select` function into the pipeline. Here a command fetches, selects with
+/// [[FetchedSource.select_skills]] and its own rules, and passes the skills to [[install_to_targets]],
+/// or to [[install_from_source]] when the project lock is to be written as well.
+namespace bskills.commands
+
+/// What installing one skill to one target gave.
+pub struct TargetInstallResult {
+    /// The skill's name.
+    pub skill: str,
+    pub target: InstallTarget,
+    pub plugin_name: Option<str> = .None,
+    pub result: bskills.agents.InstallResult,
+}
+
+/// The agent's name for the user.
+pub fn TargetInstallResult.agent_name(r: TargetInstallResult) -> str { r.target.display_name() }
+
+/// `<skill> → <agent>: <error>`.
+pub fn failure_line(r: TargetInstallResult) -> str { "${r.skill} → ${r.agent_name()}: ${r.result.error() ?? "Unknown error"}" }
+
+/// Installs each skill to each target of `placement`, and prints the warnings. `roots` are the
+/// clones whose links may be followed. The results are in the order of `skills` and, per skill, of
+/// the targets.
+pub fn install_to_targets(
+    console: bskills.ui.Console, host: bskills.agents.Host, roots: bskills.sources.CloneRoots, skills: Vec<SourceSkill>, placement: InstallPlacement,
+) -> Vec<TargetInstallResult> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let results: Vec<TargetInstallResult> = []
+    for source in skills {
+        let writes = placement.plan_writes(source.skill.name, host.cwd)
+        results.append_move(carry_out_writes(console, host, roots, source, placement, writes)?)
+    }
+    results
+}
+
+/// Makes the planned writes of one skill.
+priv fn carry_out_writes(
+    console: bskills.ui.Console, host: bskills.agents.Host, roots: bskills.sources.CloneRoots, source: SourceSkill, placement: InstallPlacement, writes: Vec<PlannedWrite>,
+) -> Vec<TargetInstallResult> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let results: Vec<TargetInstallResult> = []
+    // The owners of the shared copies that are already written.
+    let prepared: Vec<str> = []
+    let written_paths: Vec<str> = []
+    for write in writes {
+        let .Some(spec) = bskills.agents.get_agent(write.target.agent) else { continue }
+        let result = install_one(source, spec, host, bskills.agents.InstallOptions {
+            global: placement.global, mode: placement.mode, subagent: write.target.subagent.clone(), clones: roots.clone(),
+            create_missing_agent_root: write.creates_agent_root,
+            canonical_already_prepared: placement.mode != .Copy && prepared.contains(write.copy_owner),
+        })
+        for warning in result.warnings { console.warn(warning) }
+        if result.succeeded() && result.status != .SourceInPlace {
+            if result.canonical_path is .Some(path) {
+                add_name(mut prepared, write.copy_owner)
+                add_name(mut written_paths, path)
+            }
+            if result.path != "" { add_name(mut written_paths, result.path) }
+        }
+        results.push(TargetInstallResult {
+            skill: bskills.skills.skill_display_name(source.skill), target: write.target.clone(), plugin_name: try source.skill.plugin_names.get(0), result,
+        })
+    }
+    if source.skill.renamed_from is .Some(_) {
+        for path in written_paths { rename_installed(path, source.skill.name)? }
+    }
+    results
+}
+
+priv fn install_one(source: SourceSkill, spec: bskills.agents.AgentSpec, host: bskills.agents.Host, options: bskills.agents.InstallOptions) -> bskills.agents.InstallResult
+    needs { std.sys.Env, std.sys.Fs } {
+    match source.content {
+        .WellKnown { fetched } => bskills.agents.install_well_known_skill_for_agent(fetched.install_name, skill_files_of(fetched.files), spec, host, options),
+        .Blob { files, .. } => bskills.agents.install_blob_skill_for_agent(source.skill.name, files, spec, host, options),
+        .Folder => bskills.agents.install_skill_for_agent(source.skill, spec, host, options),
+    }
+}
+
+priv fn skill_files_of(files: Vec<bskills.sources.ArchiveFile>) -> Vec<bskills.agents.SkillFile> {
+    [bskills.agents.SkillFile { path: file.path.clone(), contents: file.contents.clone(), executable: file.executable } for file in files]
+}
+
+/// Writes the new name into the `SKILL.md` of an installed copy.
+priv fn rename_installed(path: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    bskills.agents.set_installed_skill_name(path, name) catch {
+        std.Malformed { .. } => fail std.sys.IoError { kind: .Invalid, path: path.clone() },
+        _ => ?,
+    }
+}
+
+/// A skill that was installed, with its `computedHash`.
+@derive(Eq)
+pub struct InstalledSource {
+    pub source: SourceSkill,
+    pub hash: str,
+    /// Eve's subagents for the lock, with `""` for the root agent. Empty when only the root has it.
+    pub subagents: Vec<str> = [],
+}
+
+/// The subagents that got the skill, for the lock. Empty when only the root agent did.
+pub fn locked_subagents(results: Vec<TargetInstallResult>, skill_name: str) -> Vec<str> {
+    let subagents: Vec<str> = []
+    for r in results {
+        if !r.result.succeeded() || r.skill != skill_name || !agent_has(r.target.agent, { spec => spec.has_subagents }) { continue }
+        add_name(mut subagents, r.target.subagent ?? "")
+    }
+    if subagents.any({ name => name != "" }) { subagents } else { [] }
+}
+
+/// The skills that were installed somewhere, with their hashes.
+pub fn collect_installed(roots: bskills.sources.CloneRoots, skills: Vec<SourceSkill>, results: Vec<TargetInstallResult>) -> Vec<InstalledSource>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let installed: Vec<InstalledSource> = []
+    for source in skills {
+        let name = bskills.skills.skill_display_name(source.skill)
+        // A target that got files tells where the skill is; one that was left out is the last resort.
+        let at = results.find_index({ r => r.result.succeeded() && r.skill == name && (!r.result.is_skipped() || r.result.canonical_path is .Some(_)) })
+        if at is .None { at = results.find_index({ r => r.result.succeeded() && r.skill == name }) }
+        let .Some(place) = at else { continue }
+        let result = results[place].result
+        let hash = if source.content is .WellKnown { .. } {
+            bskills.skills.compute_skill_folder_hash(result.canonical_path ?? result.path, roots)?
+        } else { source_skill_hash(roots, source)? }
+        installed.push(InstalledSource { source: source.clone(), hash, subagents: locked_subagents(results, name) })
+    }
+    installed
+}
+
+/// What [[install_fetched]] did.
+pub struct FetchedInstallOutcome {
+    pub installed: Vec<InstalledSource> = [],
+    /// One line per skill and agent.
+    pub failed: Vec<str> = [],
+    pub error: Option<bskills.core.Diag> = .None,
+}
+
+/// Installs selected skills without touching a lock file or the source's temporary folder.
+pub fn install_fetched(
+    console: bskills.ui.Console, host: bskills.agents.Host, roots: bskills.sources.CloneRoots, selected: Vec<SourceSkill>, placement: InstallPlacement,
+) -> FetchedInstallOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let results = install_to_targets(console, host, roots, selected, placement)?
+        FetchedInstallOutcome { installed: collect_installed(roots, selected, results)?, failed: [failure_line(r) for r in results if !r.result.succeeded()] }
+    } catch { std.sys.IoError { kind, path } => FetchedInstallOutcome { error: .Some(io_diag(kind, path)) } }
+}

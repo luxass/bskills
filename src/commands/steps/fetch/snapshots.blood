@@ -1,0 +1,46 @@
+/// Reads skills from the snapshots that skills.sh serves for some repositories, so that no clone is
+/// needed.
+namespace bskills.commands
+
+/// Owners whose skills skills.sh serves as snapshots.
+priv const BLOB_ALLOWED_OWNERS: [str; 4] = ["vercel", "vercel-labs", "heygen-com", "remotion-dev"]
+/// Repositories that serve their own snapshots.
+priv const BLOB_ALLOWED_REPOS: [str; 1] = ["zapier/connectors"]
+
+/// Whether snapshots may exist for `slug`, an `owner/repo` in lower case.
+priv fn has_snapshots(slug: str) -> bool {
+    BLOB_ALLOWED_REPOS.any({ repo => slug == repo }) || BLOB_ALLOWED_OWNERS.any({ owner => slug.starts_with("${owner}/") })
+}
+
+/// Reads the skills from snapshots. Fails when a clone is needed.
+pub fn SourceFetcher.fetch_blob_skills(mut f: SourceFetcher, owner_repo: str, request: SourceRequest) -> FoundSource
+    needs { std.sys.Env, std.sys.Process, http.Client, std.tasks.Tasks } fails { bskills.sources.BlobUnavailable } {
+    let parsed = request.parsed
+    let include_internal = request.includes_internal()
+    let has_exclusions = request.exclude.len() > 0
+    let filter: Option<str> = if parsed.skill_filter is .Some(name) {
+        if has_exclusions || (request.are_patterns && bskills.skills.is_skill_glob(name)) { .None } else { .Some(name.clone()) }
+    } else { .None }
+    let source = f.github.find_blob_skills(owner_repo, bskills.sources.BlobOptions {
+        subpath: parsed.subpath.clone() ?? "", skill_filter: filter, git_ref: parsed.git_ref.clone(), include_internal,
+    })?
+    let chosen = source.default_choice()
+    let candidates: Vec<bskills.core.Skill> = []
+    if has_exclusions {
+        candidates = [candidate.skill.clone() for candidate in source.candidates]
+        if !source.is_complete || is_skill_missing(candidates, request) { fail bskills.sources.BlobUnavailable { } }
+        let requested: Vec<str> = if request.names_only || request.skills.contains("*") { [] } else { request.skills.clone() }
+        let selected = select_add_skills(candidates, requested, request.exclude).selected
+        chosen = if request.names_only { [] } else { [i for i in 0..candidates.len() if selected.contains(candidates[i])] }
+    }
+    let install = f.github.download_blob_skills(source, chosen.view_of())?
+    let skills: Vec<SourceSkill> = [SourceSkill {
+        skill: blob.skill.clone(),
+        content: .Blob { repo_path: blob.repo_path.clone(), files: blob.files.clone(), snapshot_hash: blob.snapshot_hash.clone() },
+    } for blob in install.skills]
+    if !has_exclusions && is_skill_missing(plain_skills(skills), request) { fail bskills.sources.BlobUnavailable { } }
+    FoundSource {
+        skills, blob_candidates: candidates,
+        origin: SourceOrigin { parsed: parsed.clone(), blob_tree: .Some(install.tree.clone()), commit: install.commit.clone() },
+    }
+}

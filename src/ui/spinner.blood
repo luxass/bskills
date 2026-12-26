@@ -15,6 +15,9 @@ pub fn Console.spinner(console: Console) -> Spinner {
     Spinner { silent: console.quiet || console.json, palette: console.palette }
 }
 
+/// A spinner that shows nothing, for work in the background.
+pub fn Console.silent_spinner(console: Console) -> Spinner { Spinner { silent: true, palette: console.palette } }
+
 pub fn Spinner.start(mut spinner: Spinner, message: str) needs { std.sys.Stdio } {
     if spinner.silent { return }
     spinner.running = true

@@ -19,12 +19,13 @@ priv struct PinClone {
 }
 
 /// Clones the repository of `group`. A clone that fails gives nothing: this is only a repair.
-priv fn SourceFetcher.clone_for_pinning(mut f: SourceFetcher, group: PinGroup, git: bskills.config.GitConfig) -> PinClone needs { CommandServices } {
+priv fn SourceFetcher.clone_for_pinning(mut f: SourceFetcher, group: PinGroup) -> PinClone
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.Client } {
     let parsed = bskills.core.ParsedSource { kind: .Git, url: group.url.clone(), git_ref: group.git_ref.clone() }
-    let cloned: Option<str> = try f.clone_source(parsed, ResolveOptions { git: git })
+    let cloned: Option<str> = try f.clone_source(parsed)
     let .Some(dir) = cloned else { return PinClone { warnings: f.warnings.clone() } }
     let result = PinClone { dir: .Some(dir.clone()) }
-    match (try f.checked_commit(dir, group.url, git)) {
+    match (try f.checked_commit(dir, group.url)) {
         .Ok(commit) => {
             result.commit = commit
             if result.commit is .Some(_) {
@@ -38,11 +39,11 @@ priv fn SourceFetcher.clone_for_pinning(mut f: SourceFetcher, group: PinGroup, g
 }
 
 /// Runs in a task, which cannot use the environment of the process, so it gets a copy.
-priv fn clone_for_pinning_with_env(env: std.sys.EnvMap, f: SourceFetcher, group: PinGroup, git: bskills.config.GitConfig) -> PinClone
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Random, http.Client, std.tasks.Tasks } {
-    provide { std.sys.Env.Fixed(env.clone()), bskills.ui.FixedTty(80, 24) } {
+priv fn clone_for_pinning_with_env(env: std.sys.EnvMap, f: SourceFetcher, group: PinGroup) -> PinClone
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.Client } {
+    provide { std.sys.Env.Fixed(env.clone()) } {
         let fetcher = f.clone()
-        fetcher.clone_for_pinning(group, git)
+        fetcher.clone_for_pinning(group)
     }
 }
 
@@ -55,7 +56,10 @@ priv fn is_skill_file_inside(real_root: str, dir: str, name: str) -> bool needs 
 }
 
 /// The skill of the clone in `dir` that a later restore at `commit` would install for `item`.
-pub fn Context.find_restorable_skill(mut ctx: Context, dir: str, item: bskills.lock.NamedLocalEntry, commit: str) -> Option<SourceSkill> needs { CommandServices } {
+pub fn find_restorable_skill(
+    console: bskills.ui.Console, github: bskills.sources.GitHubApi, policy: bskills.config.RuntimePolicy, mut checkouts: Checkouts,
+    dir: str, item: bskills.lock.NamedLocalEntry, commit: str,
+) -> Option<SourceSkill> needs { FetchServices } {
     let locked_path = item.entry.skill_path ?? ""
     if locked_path == "" || !bskills.skills.is_subpath_safe(dir, locked_path) { return .None }
     let file = std.path.normalize(std.path.join(dir, locked_path))
@@ -71,9 +75,10 @@ pub fn Context.find_restorable_skill(mut ctx: Context, dir: str, item: bskills.l
     let name = locked_source_name(item)
     let subpath = source.locked_subpath()
     if subpath is .None { subpath = restore.subpath.clone() }
-    let fetched = ctx.fetch_source(SourceRequest {
-        parsed: bskills.core.ParsedSource { kind: .Local, url: dir.clone(), local_path: .Some(dir.clone()), subpath }, skills: [name.clone()],
-    })
+    // The clone is searched as a local folder, so that nothing is fetched again.
+    let folder = bskills.core.ParsedSource { kind: .Local, url: dir.clone(), local_path: .Some(dir.clone()), subpath }
+    let fetched = fetch_source(console, github, policy, mut checkouts, SourceRequest { parsed: folder, skills: [name.clone()] }) catch { bskills.core.Diag { .. } => return .None }
+    defer checkouts.release(move fetched)
     let selected: Vec<SourceSkill> = fetched.select_skills([name.clone()]) catch { bskills.core.Diag { .. } => return .None }
     if selected.len() != 1 || selected[0].skill.name != name { return .None }
     let found = std.path.normalize(std.path.join(selected[0].skill.path, entry_file(selected[0].skill)))
@@ -94,11 +99,12 @@ priv fn installed_copies(directories: Vec<bskills.agents.SkillDirectory>, name: 
 
 /// Records a commit for those of the skills `names` that have none, where every installed copy and
 /// the current commit of the tracked ref match the lock. Answers how many were recorded.
-pub fn Context.pin_project_skill_commits(mut ctx: Context, names: Vec<str>) -> u64
-    needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+pub fn pin_project_skill_commits(
+    console: bskills.ui.Console, host: bskills.agents.Host, github: bskills.sources.GitHubApi, policy: bskills.config.RuntimePolicy, mut checkouts: Checkouts,
+    names: Vec<str>,
+) -> u64 needs { FetchServices } fails { bskills.core.Diag, std.sys.IoError } {
     if names.len() == 0 { return 0 }
-    let cwd = ctx.host.cwd.clone()
-    let lock = bskills.lock.read_local_lock_for_pinning(cwd)?
+    let lock = bskills.lock.read_local_lock_for_pinning(host.cwd)?
     let groups: Vec<PinGroup> = []
     for name in names {
         let .Some(entry) = lock.local_entry(name) else { continue }
@@ -112,36 +118,35 @@ pub fn Context.pin_project_skill_commits(mut ctx: Context, names: Vec<str>) -> u
     }
     if groups.len() == 0 { return 0 }
 
-    let installed = bskills.agents.list_installed_skills(ctx.host, bskills.agents.detect_installed_agents(ctx.host), bskills.agents.ListOptions { global: .Some(false) })
-    let base = ctx.new_fetcher()
+    let installed = bskills.agents.list_installed_skills(host, bskills.agents.detect_installed_agents(host), bskills.agents.ListOptions { global: .Some(false) })
+    let base = SourceFetcher.new(console, github, policy)
     base.in_background = true
-    let git = ctx.policy.git
     let env = environment_copy()
-    let clones = bskills.utils.map_concurrent(groups, bskills.utils.fetch_concurrency(), { group: PinGroup => clone_for_pinning_with_env(env, base, group, git) })
+    let clones = bskills.utils.map_concurrent(groups, bskills.utils.fetch_concurrency(), { group: PinGroup => clone_for_pinning_with_env(env, base, group) })
 
     let pins: Vec<bskills.lock.CommitPin> = []
     for i in 0..groups.len() {
-        for warning in clones[i].warnings { ctx.console.warn(warning) }
+        for warning in clones[i].warnings { console.warn(warning) }
         let .Some(dir) = clones[i].dir else { continue }
-        ctx.clones.mark(dir)
+        checkouts.hold_dir(dir)
         if clones[i].refused is .Some(error) {
             for item in groups[i].entries {
-                ctx.console.warn(bskills.core.diag("SKILLS_SKILL_SKIPPED", "⚠ Skipped ${bskills.skills.sanitize_metadata(item.name)} — ${ctx.console.palette.format_diag(error)}"))
+                console.warn(bskills.core.diag("SKILLS_SKILL_SKIPPED", "⚠ Skipped ${bskills.skills.sanitize_metadata(item.name)} — ${console.palette.format_diag(error)}"))
             }
         }
         if clones[i].commit is .Some(commit) {
             for item in groups[i].entries {
                 let copies = installed_copies(installed.directories, item.name)
                 if copies.len() == 0 || copies.any({ path => bskills.lock.locked_skill_state(item.entry.computed_hash, path) != .Tracked }) { continue }
-                let .Some(source) = ctx.find_restorable_skill(dir, item, commit) else { continue }
+                let .Some(source) = find_restorable_skill(console, github, policy, mut checkouts, dir, item, commit) else { continue }
                 let bound = if item.entry.skill_name is .Some(_) { source.renamed(item.name) } else { source.clone() }
-                let hash: Option<str> = try ctx.source_skill_hash(bound)
+                let hash: Option<str> = try source_skill_hash(checkouts.roots, bound)
                 if hash == .Some(item.entry.computed_hash.clone()) {
                     pins.push(bskills.lock.CommitPin { name: item.name.clone(), entry: item.entry.clone(), commit: commit.clone() })
                 }
             }
         }
-        ctx.release_temp_dir(dir)
+        checkouts.release_dir(dir)
     }
-    bskills.lock.pin_local_commits(cwd, pins)?
+    bskills.lock.pin_local_commits(host.cwd, pins)?
 }

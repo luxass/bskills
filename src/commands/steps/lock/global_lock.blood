@@ -1,0 +1,113 @@
+/// Records installed skills in the global lock, `~/.agents/.skill-lock.json`.
+namespace bskills.commands
+
+/// The hash by which `update` sees a change: GitHub's hash of the folder where there is one, else
+/// that of the files.
+priv fn global_folder_hash(roots: bskills.sources.CloneRoots, origin: SourceOrigin, source: SourceSkill, tree: Option<bskills.sources.RepoTree>) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let kind = origin.parsed.kind
+    let skill_path = origin.repo_path(source) ?? ""
+    if skill_path == "" { return if kind == .Local { bskills.skills.compute_skill_folder_hash(source.skill.path, roots)? } else { "" } }
+    if origin.blob_tree is .Some(blob_tree) { return bskills.sources.skill_folder_hash_from_tree(blob_tree, skill_path) ?? "" }
+    let temp_dir = origin.temp_dir ?? ""
+    if tree is .Some(known) {
+        if kind == .Github {
+            if bskills.sources.skill_folder_hash_from_tree(known, skill_path) is .Some(hash) { return hash.clone() }
+            // GitHub's tree stops at a submodule.
+            return if temp_dir == "" { "" } else { bskills.sources.git_tree_hash(temp_dir, skill_path) ?? "" }
+        }
+    }
+    if temp_dir == "" { "" } else { bskills.skills.compute_skill_folder_hash(source.skill.path, roots)? }
+}
+
+/// The global lock entries for `skills`. Nothing is written, but GitHub is asked for the tree of a
+/// cloned repository. A skill whose files cannot be hashed goes to `failures`, and `warnings` names
+/// the downloads that get no entry. Empty for a source that `update` could not find again.
+priv fn global_lock_entries(
+    mut github: bskills.sources.GitHubApi, roots: bskills.sources.CloneRoots, origin: SourceOrigin, skills: Vec<SourceSkill>, copied: bool,
+    mut warnings: Vec<bskills.core.Diag>, mut failures: Vec<LockWriteFailure>,
+) -> Vec<bskills.lock.NamedGlobalEntry> needs { std.sys.Env, std.sys.Fs, std.sys.Process, http.Client } {
+    let entries: Vec<bskills.lock.NamedGlobalEntry> = []
+    let parsed = origin.parsed
+    let owner_repo = bskills.sources.owner_repo_of(parsed)
+    let is_download = origin.downloads is .Some(_)
+    if !is_download && owner_repo is .None && parsed.kind != .Local { return entries }
+
+    let downloads: Vec<Option<DownloadFields>> = if origin.downloads is .Some(roots_of_downloads) { download_fields(roots_of_downloads, skills, mut warnings) } else { [] }
+    let tree: Option<bskills.sources.RepoTree> = .None
+    if !is_download && parsed.kind == .Github && origin.blob_tree is .None {
+        if owner_repo is .Some(slug) { tree = github.fetch_repo_tree(slug, parsed.git_ref, bskills.sources.github_host()) }
+    }
+    let lock_source = lock_source_of(parsed.url, owner_repo) ?? ""
+    for i in 0..skills.len() {
+        let source = skills[i]
+        let hash: Result<str, std.sys.IoError> = if is_download { try source_skill_hash(roots, source) } else { try global_folder_hash(roots, origin, source, tree) }
+        let folder_hash = match hash {
+            .Ok(text) => text,
+            .Err(e) => {
+                failures.push(LockWriteFailure { skill: source.skill.name.clone(), why: io_diag(e.kind, e.path).why })
+                continue
+            },
+        }
+        let entry = bskills.lock.GlobalLockEntry {
+            source: if lock_source == "" { parsed.url.clone() } else { lock_source.clone() },
+            source_type: bskills.lock.LockedSourceType.from_source(parsed.kind), source_url: parsed.url.clone(), git_ref: parsed.git_ref.clone(), commit: origin.commit.clone(),
+            skill_path: origin.repo_path(source), skill_folder_hash: folder_hash.clone(),
+        }
+        if is_download {
+            let .Some(fields) = downloads[i] else { continue }
+            entry = bskills.lock.GlobalLockEntry {
+                source: fields.source.clone(), source_type: .Download, source_url: fields.url.clone(), skill_path: .Some(fields.skill_path.clone()), skill_folder_hash: folder_hash.clone(),
+            }
+        }
+        entry.skill_name = source.skill.renamed_from.clone()
+        entry.plugin_name = try source.skill.plugin_names.get(0)
+        entry.copied = copied
+        entries.push(bskills.lock.NamedGlobalEntry { name: source.skill.name.clone(), entry })
+    }
+    entries
+}
+
+priv fn write_global_lock(entries: Vec<bskills.lock.NamedGlobalEntry>) -> Vec<LockWriteFailure> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if entries.len() == 0 { return [] }
+    let why = try { bskills.lock.add_to_global_lock(entries)?; "" } catch {
+        std.sys.IoError { kind, path } => io_diag(kind, path).why,
+        bskills.core.Diag { why: text, .. } => text,
+    }
+    if why == "" { [] } else { [LockWriteFailure { skill: item.name.clone(), why: why.clone() } for item in entries] }
+}
+
+/// Records the skills in the global lock. They stay installed when that fails. Records nothing for
+/// a source that `update` could not find again.
+pub fn record_global_lock(
+    console: bskills.ui.Console, mut github: bskills.sources.GitHubApi, roots: bskills.sources.CloneRoots, origin: SourceOrigin, skills: Vec<SourceSkill>, copied: bool,
+) -> Vec<LockWriteFailure> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, http.Client } {
+    if skills.len() == 0 { return [] }
+    let warnings: Vec<bskills.core.Diag> = []
+    let failures: Vec<LockWriteFailure> = []
+    let entries = global_lock_entries(mut github, roots, origin, skills, copied, mut warnings, mut failures)
+    for warning in warnings { console.warn(warning) }
+    failures.append_move(write_global_lock(entries))
+    failures
+}
+
+/// The global lock entry of a skill from a well-known site.
+pub fn global_well_known_entry(base_url: str, fetched: bskills.sources.WellKnownSkill) -> bskills.lock.GlobalLockEntry {
+    bskills.lock.GlobalLockEntry {
+        source: bskills.sources.well_known_source_identifier(base_url), source_type: .WellKnown, source_url: fetched.source_url.clone(),
+        well_known_digest: .Some(bskills.sources.compute_well_known_skill_digest(fetched)), skill_folder_hash: "", source_base_url: .Some(base_url.clone()),
+    }
+}
+
+/// Records skills from a well-known site in the global lock.
+pub fn record_global_well_known_lock(base_url: str, skills: Vec<SourceSkill>, copied: bool) -> Vec<LockWriteFailure> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let entries: Vec<bskills.lock.NamedGlobalEntry> = []
+    for source in skills {
+        let .WellKnown { fetched } = source.content else { continue }
+        let entry = global_well_known_entry(base_url, fetched)
+        entry.skill_name = source.skill.renamed_from.clone()
+        entry.copied = copied
+        entries.push(bskills.lock.NamedGlobalEntry { name: source.skill.name.clone(), entry })
+    }
+    write_global_lock(entries)
+}

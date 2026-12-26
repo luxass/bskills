@@ -2,9 +2,9 @@
 namespace bskills.commands
 
 /// The last line of a successful install.
-pub fn Context.print_done(ctx: Context) needs { std.sys.Stdio } {
-    let palette = ctx.console.palette
-    ctx.console.outro("${palette.green("Done!")}${palette.dim(" Review skills before use; they run with full agent permissions.")}")
+pub fn print_done(console: bskills.ui.Console) needs { std.sys.Stdio } {
+    let palette = console.palette
+    console.outro("${palette.green("Done!")}${palette.dim(" Review skills before use; they run with full agent permissions.")}")
 }
 
 /// Says what happened to `.gitignore`, if anything.

@@ -1,0 +1,70 @@
+/// Helpers for the tests of the steps and of the commands: a temp HOME with real git, and fetching
+/// with what a `Context` holds.
+namespace bskills.commands
+
+/// Points the process at the folder `root` for HOME, temp folders and git config, for the tests that
+/// run the real git. Call it in a block that provides `Env.Test`.
+priv fn use_temp_home(root: str, path: str) needs { std.sys.Env.TestControl, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/tmp")?
+    std.sys.Fs.make_dir_all("$root/project")?
+    std.sys.Fs.write("$root/global.gitconfig", std.bytes.of_str("[url \"file://$root/repos/\"]\n  insteadOf = https://git.example.com/\n[protocol \"file\"]\n  allow = always\n"))?
+    for (name, value) in [
+        ("PATH", path.clone()), ("HOME", root.clone()), ("TMPDIR", "$root/tmp"), ("DISABLE_TELEMETRY", "1"),
+        ("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", "$root/global.gitconfig"),
+        ("GIT_AUTHOR_NAME", "t"), ("GIT_AUTHOR_EMAIL", "t@example.com"), ("GIT_COMMITTER_NAME", "t"), ("GIT_COMMITTER_EMAIL", "t@example.com"),
+    ] { std.sys.Env.Test.set(name, value) }
+}
+
+/// Runs the real git with the environment of the test, which a child does not get on its own.
+priv fn test_git(dir: str, args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.NotFound, std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    cmd.args = ["-C", dir.clone()]
+    for arg in args { cmd.args.push(arg.clone()) }
+    let env = bskills.sources.git_env_for_other_repo()
+    cmd.env = .Some(["${name}=${env.lookup(name) ?? ""}" for name in env.keys()])
+    if std.sys.Process.run_status(cmd)?.status != (std.sys.Exit.Code { code: 0 }) { fail std.NotFound {} }
+}
+
+/// Makes the repository `https://git.example.com/<name>` with one commit of `files`.
+priv fn make_repo(root: str, name: str, files: Vec<(str, str)>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.NotFound, std.sys.IoError } {
+    let dir = "$root/repos/$name"
+    std.sys.Fs.make_dir_all(dir)?
+    test_git(dir, ["init", "-q", "-b", "main"])?
+    for (path, text) in files { write_file("$dir/$path", text)? }
+    test_git(dir, ["add", "-A"])?
+    test_git(dir, ["commit", "-qm", "fixture"])?
+}
+
+priv fn skill_text(name: str) -> str { "---\nname: ${name}\ndescription: ${name} skill\n---\n" }
+
+priv fn git_request(name: str, skills: Vec<str>) -> SourceRequest {
+    SourceRequest { parsed: bskills.core.ParsedSource { kind: .Git, url: "https://git.example.com/$name" }, skills: skills.clone() }
+}
+
+/// Fetches `request` with what `ctx` holds.
+priv fn fetch_for(mut ctx: Context, request: SourceRequest) -> FetchedSource needs { FetchServices } fails { bskills.core.Diag } {
+    fetch_source(ctx.console, ctx.github, ctx.policy, mut ctx.checkouts, request)?
+}
+
+/// All skills of a source that needs no temporary folder.
+priv fn fetch_skills(mut ctx: Context, request: SourceRequest) -> Vec<SourceSkill> needs { FetchServices } fails { bskills.core.Diag } {
+    let fetched = fetch_for(mut ctx, request)?
+    defer ctx.checkouts.release(move fetched)
+    fetched.select_skills([])?
+}
+
+/// Fetches `request` and installs its skills `names` in the project, as `sync` does.
+priv fn install_request(mut ctx: Context, request: SourceRequest, names: Vec<str>, options: SourceInstallOptions) -> SourceInstallResult
+    needs { CommandServices } fails { bskills.core.Diag } {
+    let fetched = fetch_for(mut ctx, request)?
+    let selected: Result<Vec<SourceSkill>, bskills.core.Diag> = try fetched.select_skills(names)
+    match selected {
+        .Ok(skills) => install_from_source(ctx.console, ctx.host, mut ctx.checkouts, move fetched, skills, options),
+        .Err(error) => {
+            ctx.checkouts.release(move fetched)
+            fail error.clone()
+        },
+    }
+}
+
+priv fn local_source(dir: str) -> bskills.core.ParsedSource { bskills.core.ParsedSource { kind: .Local, url: dir.clone(), local_path: .Some(dir.clone()) } }

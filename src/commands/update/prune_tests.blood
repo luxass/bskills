@@ -9,9 +9,7 @@ priv fn make_prune_fixture(root: str, path: str) -> PruneFixture
     make_repo(root, "acme/pack.git", [("skills/alpha/SKILL.md", skill_text("alpha")), ("skills/alpha/run.sh", "echo hi\n"), ("skills/beta/SKILL.md", skill_text("beta"))])?
     let project = "$root/project"
     let ctx = new_context([], project, "1.0.0")?
-    let fetched = ctx.fetch_source(git_request("acme/pack.git", ["alpha"]))
-    let done = ctx.install_from_source(fetched, fetched.select_skills(["alpha"])?, SourceInstallOptions { agents: ["claude-code", "codex"], via: Map.new() })
-    ctx.release_source(fetched)
+    let done = install_request(mut ctx, git_request("acme/pack.git", ["alpha"]), ["alpha"], SourceInstallOptions { agents: ["claude-code", "codex"], via: Map.new() })?
     if done.installed != ["alpha"] { fail std.NotFound {} }
     let repo = "$root/repos/acme/pack.git"
     test_git(repo, ["rm", "-rq", "skills/alpha"])?

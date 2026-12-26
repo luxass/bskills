@@ -1,0 +1,181 @@
+/// Clones a source and finds its skills, with the submodules that hold some of them. Part of
+/// upstream's `src/commands/add/pipeline.ts`.
+namespace bskills.commands
+
+priv fn SourceFetcher.discover_at(mut f: SourceFetcher, root: str, request: SourceRequest, search: bskills.skills.DiscoverOptions) -> Vec<bskills.core.Skill>
+    needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag, std.sys.IoError } {
+    let found = bskills.skills.discover_skills(root, request.parsed.subpath ?? "", bskills.skills.DiscoverOptions {
+        include_internal: request.includes_internal(), ..search.clone()
+    })?
+    f.warnings.append_cloned(found.warnings)
+    found.skills
+}
+
+/// Finds the skills below `root`: at the locked paths, else in the usual places, else anywhere.
+pub fn SourceFetcher.discover(mut f: SourceFetcher, root: str, request: SourceRequest) -> Vec<bskills.core.Skill>
+    needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag, std.sys.IoError } {
+    let agent_skill_dirs = bskills.agents.agent_project_skill_dirs()
+    let usual = bskills.skills.DiscoverOptions {
+        agent_skill_dirs: agent_skill_dirs.clone(), full_depth: request.full_depth, include_duplicate_names: request.include_duplicate_names,
+    }
+    if request.skill_paths.len() > 0 {
+        let exact = bskills.skills.discover_skills_at_paths(root, request.skill_paths, agent_skill_dirs, request.includes_internal())?
+        f.warnings.append_cloned(exact.warnings)
+        if exact.missing_paths.len() == 0 { return exact.skills }
+        // A locked path is gone. Search everything, so that a moved skill can be found again, and
+        // keep skills with the same name, so that the caller sees when it is not clear which one.
+        let all = f.discover_at(root, request, bskills.skills.DiscoverOptions { full_depth: true, include_duplicate_names: true, ..usual.clone() })?
+        let skills = exact.skills.clone()
+        for skill in all {
+            let folder = std.path.normalize(skill.path)
+            if !(exact.skills.any({ known => std.path.normalize(known.path) == folder })) { skills.push(skill.clone()) }
+        }
+        return skills
+    }
+    let warnings_before = f.warnings.len()
+    let found = f.discover_at(root, request, usual)?
+    if request.full_depth || !is_skill_missing(found, request) { return found }
+    // The full search reports the same broken files again.
+    f.warnings.truncate(warnings_before)
+    f.discover_at(root, request, bskills.skills.DiscoverOptions { full_depth: true, ..usual.clone() })?
+}
+
+/// Fetches those of `paths` that are not there yet. `false` when any fetch of this clone failed.
+priv fn SourceFetcher.fetch_submodules(mut f: SourceFetcher, mut spinner: bskills.ui.Spinner, dir: str, paths: Vec<str>, submodules: Vec<str>) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let missing: Vec<str> = [path.clone() for path in paths if !f.fetched_submodules.contains(path)]
+    if f.submodules_failed || missing.len() == 0 { return !f.submodules_failed }
+    let is_all = f.fetched_submodules.len() == 0 && missing.len() == submodules.len()
+    f.fetched_submodules.append_cloned(missing)
+    spinner.message("Fetching submodules…")
+    let wanted = bskills.sources.SubmoduleOptions { paths: if is_all { .None } else { .Some(missing) } }
+    let is_fetched = spinner.while_busy() { bskills.sources.fetch_submodules(f.clones, dir, wanted, mut f.warnings) }
+    if !is_fetched {
+        f.submodules_failed = true
+        std.sys.Stdio.eprintln(bskills.sources.SUBMODULES_FAILED_WARNING)
+        if !is_all { bskills.sources.fetch_submodules(f.clones, dir, bskills.sources.SubmoduleOptions { }, mut f.warnings) }
+    }
+    spinner.message("Discovering skills…")
+    !f.submodules_failed
+}
+
+/// Finds the skills of a clone, and fetches only the submodules that this needs.
+priv fn SourceFetcher.discover_clone(mut f: SourceFetcher, mut spinner: bskills.ui.Spinner, dir: str, request: SourceRequest) -> Vec<bskills.core.Skill>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { bskills.core.Diag, std.sys.IoError } {
+    let subpath = request.parsed.subpath ?? ""
+    if subpath != "" && !bskills.skills.is_subpath_safe(dir, subpath) { return f.discover(dir, request)? }
+    let .Some(links) = bskills.sources.list_clone_links(dir) else {
+        if !bskills.sources.fetch_submodules(f.clones, dir, bskills.sources.SubmoduleOptions { }, mut f.warnings) {
+            std.sys.Stdio.eprintln(bskills.sources.SUBMODULES_FAILED_WARNING)
+        }
+        return f.discover(dir, request)?
+    }
+    let submodules = links.submodules.clone()
+    if submodules.len() == 0 { return f.discover(dir, request)? }
+    if !request.full_depth && request.skill_paths.len() == 0 {
+        if f.discover_in_needed_submodules(mut spinner, dir, request, links)? is .Some(skills) { return skills }
+    }
+    f.fetch_submodules(mut spinner, dir, submodules, submodules)
+    f.discover(dir, request)?
+}
+
+/// The skills of the usual places, with only the submodules fetched that those places and the skills
+/// lie in. `.None` when that cannot be told, or when a wanted skill is not among them.
+priv fn SourceFetcher.discover_in_needed_submodules(
+    mut f: SourceFetcher, mut spinner: bskills.ui.Spinner, dir: str, request: SourceRequest, links: bskills.sources.CloneLinks,
+) -> Option<Vec<bskills.core.Skill>>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { bskills.core.Diag, std.sys.IoError } {
+    let submodules = links.submodules
+    let mapped = bskills.sources.list_mapped_submodule_paths(dir)
+    if submodules.any({ path => !mapped.contains(path) }) { return .None }
+    let real_dir = bskills.utils.real_path(dir)?
+    let searched = searched_submodules(real_dir, request.parsed.subpath ?? "", submodules)
+    if !f.fetch_submodules(mut spinner, dir, searched, submodules) { return .None }
+    let unfetched: Vec<str> = [path.clone() for path in submodules if !f.fetched_submodules.contains(path)]
+    if has_unfetched_submodule_link(real_dir, links.symlinks, unfetched) { return .None }
+    let warnings_before = f.warnings.len()
+    let skills = f.discover_at(dir, request, bskills.skills.DiscoverOptions {
+        agent_skill_dirs: bskills.agents.agent_project_skill_dirs(), include_duplicate_names: request.include_duplicate_names, skip_full_search: true,
+    })?
+    if skills.len() > 0 && !is_skill_missing(skills, request)
+        && f.fetch_submodules(mut spinner, dir, submodules_in_skills(real_dir, submodules, skills), submodules) {
+        return .Some(skills)
+    }
+    f.warnings.truncate(warnings_before)
+    .None
+}
+
+/// Clones the repository, or gives the clone that the requests share.
+pub fn SourceFetcher.clone_source(mut f: SourceFetcher, parsed: bskills.core.ParsedSource) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { bskills.core.Diag } {
+    if f.shared_clone is .Some(known) {
+        match known {
+            .Ok(dir) => return dir.clone(),
+            .Err(error) => fail error.clone(),
+        }
+    }
+    f.fetched_submodules = []
+    f.submodules_failed = false
+    // Others may need other folders of a shared clone.
+    let subpath: Option<str> = if f.is_shared { .None } else { parsed.subpath.clone() }
+    let cloned: Result<str, bskills.core.Diag> = try bskills.sources.clone_repo(mut f.clones, parsed.url, bskills.sources.CloneOptions {
+        git_ref: parsed.git_ref.clone(), subpath, submodules: f.git.submodules,
+    })
+    if f.is_shared { f.shared_clone = .Some(cloned.clone()) }
+    cloned?
+}
+
+/// The commit of the clone, after the checks that the config asks for.
+pub fn SourceFetcher.checked_commit(mut f: SourceFetcher, dir: str, url: str) -> Option<str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client } fails { bskills.core.Diag } {
+    let .Some(policy) = bskills.security.commit_policy(f.git) else { return bskills.sources.head_commit(dir) }
+    if f.shared_commit is .Some(answer) {
+        match answer {
+            .Ok(commit) => return commit.clone(),
+            .Err(error) => fail error.clone(),
+        }
+    }
+    let remote = bskills.sources.parse_github_repo_url(url)
+    let host = bskills.sources.git_remote_host(url)
+    let is_on_github = remote is .Some(_) && host is .Some(_)
+    let slug: str = if remote is .Some(found) { found.slug() } else { "" }
+    let api_host = host ?? ""
+    let github = f.github.clone()
+    let checked: Result<str, bskills.core.Diag> = try bskills.security.check_commit_policy(
+        bskills.sources.head_metadata(dir), policy, is_on_github, mut f.warnings,
+        { sha => github.fetch_commit_verification(slug, sha, api_host) },
+    )
+    f.github = github
+    let answer: Result<Option<str>, bskills.core.Diag> = match move checked {
+        .Ok(commit) => .Ok(.Some(commit)),
+        .Err(error) => .Err(error),
+    }
+    if f.is_shared { f.shared_commit = .Some(answer.clone()) }
+    answer?
+}
+
+pub fn SourceFetcher.clone_and_discover(mut f: SourceFetcher, mut spinner: bskills.ui.Spinner, request: SourceRequest, is_started: bool) -> FoundSource
+    needs { FetchServices } fails { bskills.core.Diag } {
+    if is_started { spinner.message("Cloning repository…") } else { spinner.start("Cloning repository…") }
+    let dir = spinner.while_busy() { f.clone_source(request.parsed)? }
+    // A shared clone stays for the other requests; the fetch of the group removes it.
+    let found: Result<FoundSource, bskills.core.Diag> = try f.read_clone(mut spinner, dir, request)
+    if found is .Err(_) && !f.is_shared { remove_temp_dir(mut f.clones, dir) }
+    found?
+}
+
+/// Checks the commit of the clone and finds its skills.
+priv fn SourceFetcher.read_clone(mut f: SourceFetcher, mut spinner: bskills.ui.Spinner, dir: str, request: SourceRequest) -> FoundSource
+    needs { FetchServices } fails { bskills.core.Diag } {
+    let commit = f.checked_commit(dir, request.parsed.url)?
+    spinner.stop("Repository cloned")
+    spinner.start("Discovering skills…")
+    let skills = f.discover_clone(mut spinner, dir, request) catch {
+        std.sys.IoError { kind, path } => fail io_diag(kind, path),
+        _ => ?,
+    }
+    FoundSource {
+        skills: folder_skills(skills),
+        origin: SourceOrigin { parsed: request.parsed.clone(), temp_dir: .Some(dir.clone()), root_dir: .Some(dir.clone()), commit },
+    }
+}

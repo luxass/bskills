@@ -1,0 +1,56 @@
+namespace bskills.commands
+
+test "clones a repository once for all requests and removes the clone after the last release" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-add-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        make_repo(root, "acme/both.git", [("skills/alpha/SKILL.md", skill_text("alpha")), ("skills/beta/SKILL.md", skill_text("beta"))])?
+        make_repo(root, "acme/other.git", [("SKILL.md", skill_text("gamma"))])?
+        let ctx = new_context([], "$root/project", "1.0.0")?
+        let fetched = fetch_sources(ctx.console, ctx.github, ctx.policy, mut ctx.checkouts, [
+            git_request("acme/both.git", ["alpha"]), git_request("acme/missing.git", []), git_request("acme/other.git", []), git_request("acme/both.git", ["beta"]),
+        ])
+        // What each request gave: its folder, whether it has a commit, and how many skills.
+        let seen: Vec<(str, bool, u64)> = [match source {
+            .Ok(held) => (held.origin.temp_dir.clone() ?? "", held.origin.commit is .Some(_), held.skills.len()),
+            .Err(_) => ("", false, 0),
+        } for source in fetched]
+        // Whether the shared clone is still there after each release, in the order of the requests.
+        let shared_after: Vec<bool> = []
+        for source in move fetched {
+            if move source is .Ok(held) { ctx.checkouts.release(move held) }
+            shared_after.push(path_exists(seen[0].0))
+        }
+        assert seen[1] == ("", false, 0)
+        assert seen[0].0 != "" && seen[0].0 == seen[3].0
+        assert seen[0].1
+        assert seen[2].2 == 1
+        assert shared_after == [true, true, true, false]
+        assert std.sys.Fs.list("$root/tmp")?.len() == 0
+    }
+}
+
+test "installs a skill that lies in a submodule" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bskills-add-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().clone()
+        use_temp_home(root, path)?
+        make_repo(root, "acme/sub.git", [("SKILL.md", skill_text("inner"))])?
+        make_repo(root, "acme/outer.git", [("README.md", "outer")])?
+        let outer = "$root/repos/acme/outer.git"
+        // A submodule may use a local repository only when the user asks for it.
+        for (name, value) in [("GIT_CONFIG_COUNT", "1"), ("GIT_CONFIG_KEY_0", "protocol.file.allow"), ("GIT_CONFIG_VALUE_0", "always")] { std.sys.Env.Test.set(name, value) }
+        test_git(outer, ["submodule", "add", "-q", "https://git.example.com/acme/sub.git", "skills/inner"])?
+        test_git(outer, ["commit", "-qm", "submodule"])?
+        let ctx = new_context([], "$root/project", "1.0.0")?
+        let done = install_request(mut ctx, git_request("acme/outer.git", ["inner"]), ["inner"], SourceInstallOptions { agents: ["codex"], via: Map.new() })?
+        assert done.installed == ["inner"]
+        assert std.sys.Fs.read_text("$root/project/.agents/skills/inner/SKILL.md")?.contains("name: inner")
+        assert std.sys.Fs.read_text("$root/project/skills-lock.json")?.contains("\"skillPath\": \"skills/inner/SKILL.md\"")
+    }
+}

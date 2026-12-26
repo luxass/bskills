@@ -1,0 +1,45 @@
+/// What a command asks of a source, before anything is fetched.
+namespace bskills.commands
+
+/// A source to fetch, and how to search it. The git rules and the size limits are those of the run:
+/// [[SourceFetcher.new]] takes them from the policy.
+@derive(Eq)
+pub struct SourceRequest {
+    pub parsed: bskills.core.ParsedSource,
+    /// The wanted skills. The full search runs when the usual places miss one.
+    pub skills: Vec<str> = [],
+    /// `skills` may hold patterns, as on the command line of `add`.
+    pub are_patterns: bool = false,
+    /// Skills to leave out. They are not downloaded when the source has snapshots.
+    pub exclude: Vec<str> = [],
+    /// Only the names are wanted, so no snapshots.
+    pub names_only: bool = false,
+    pub full_depth: bool = false,
+    /// `.None` includes internal skills when `skills` names any.
+    pub include_internal: Option<bool> = .None,
+    pub include_duplicate_names: bool = false,
+    /// The locked `SKILL.md` paths, to read directly instead of searching the source.
+    pub skill_paths: Vec<str> = [],
+}
+
+pub fn SourceRequest.includes_internal(request: SourceRequest) -> bool { request.include_internal ?? (request.skills.len() > 0) }
+
+/// The same for requests that can use the same clone; empty for those that need none.
+priv fn clone_key_of(request: SourceRequest) -> str {
+    if request.parsed.kind is .Github | .Gitlab | .Git { "${request.parsed.url}\n${request.parsed.git_ref ?? ""}" } else { "" }
+}
+
+/// Whether one of the wanted skills is not in `found`.
+priv fn is_skill_missing(found: Vec<bskills.core.Skill>, request: SourceRequest) -> bool needs { std.sys.Env } {
+    for name in request.skills {
+        if name == "*" { continue }
+        let matches = if request.are_patterns { bskills.skills.filter_skills_for_add(found, [name.clone()]) } else { bskills.skills.filter_skills(found, [name.clone()]) }
+        if matches.len() == 0 { return true }
+    }
+    false
+}
+
+/// Whether the selectors name a skill. A named skill may be internal; a pattern finds none of those.
+pub fn includes_named_internal_skills(selectors: Vec<str>) -> bool {
+    !selectors.contains("*") && selectors.any({ name => !bskills.skills.is_skill_glob(name) })
+}

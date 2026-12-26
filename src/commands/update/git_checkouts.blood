@@ -53,13 +53,13 @@ priv fn is_root_tree_lock(item: LockedSkill) -> bool {
 
 priv fn tree_file_paths(tree: bskills.sources.RepoTree) -> Vec<str> { [entry.path.clone() for entry in tree.entries if entry.kind is .Blob] }
 
-pub fn SourceFetcher.clone_group(mut f: SourceFetcher, group: GitGroup, url: str, git: bskills.config.GitConfig) -> Option<str> needs { CommandServices } {
+pub fn SourceFetcher.clone_group(mut f: SourceFetcher, group: GitGroup, url: str) -> Option<str> needs { CommandServices } {
     let parsed = bskills.core.ParsedSource { kind: .Git, url: url.clone(), git_ref: group.items[0].source.git_ref.clone() }
-    try f.clone_source(parsed, ResolveOptions { git: git })
+    try f.clone_source(parsed)
 }
 
-pub fn SourceFetcher.checkout_clone(mut f: SourceFetcher, group: GitGroup, url: str, git: bskills.config.GitConfig, note: str) -> SourceCheckout needs { CommandServices } {
-    let .Some(dir) = f.clone_group(group, url, git) else { return .FetchFailed }
+pub fn SourceFetcher.checkout_clone(mut f: SourceFetcher, group: GitGroup, url: str, note: str) -> SourceCheckout needs { CommandServices } {
+    let .Some(dir) = f.clone_group(group, url) else { return .FetchFailed }
     if !bskills.sources.fetch_submodules(f.clones, dir, bskills.sources.SubmoduleOptions { }, mut f.warnings) {
         std.sys.Stdio.eprintln(bskills.sources.SUBMODULES_FAILED_WARNING)
     }
@@ -67,51 +67,50 @@ pub fn SourceFetcher.checkout_clone(mut f: SourceFetcher, group: GitGroup, url: 
 }
 
 /// Uses the GitHub API when it can answer for every locked path, and a clone otherwise.
-pub fn SourceFetcher.checkout_global(mut f: SourceFetcher, group: GitGroup, git: bskills.config.GitConfig) -> SourceCheckout needs { CommandServices } {
+pub fn SourceFetcher.checkout_global(mut f: SourceFetcher, group: GitGroup) -> SourceCheckout needs { CommandServices } {
     let source = group.items[0].source.clone()
     let url = if source.source_url != "" { source.source_url.clone() } else { source.source.clone() }
-    if !group.uses_tree_api { return f.checkout_clone(group, url, git, "") }
+    if !group.uses_tree_api { return f.checkout_clone(group, url, "") }
     let found = f.github.fetch_repo_tree(source.source, source.git_ref, bskills.sources.github_host())
-    let .Some(tree) = found else { return f.checkout_clone(group, url, git, "GitHub API unavailable; checking via Git clone") }
+    let .Some(tree) = found else { return f.checkout_clone(group, url, "GitHub API unavailable; checking via Git clone") }
     let paths = tree_file_paths(tree)
     for skill in group.locked {
         if skill.source.skill_path != "" && resolve_tree_skill_path(paths, skill.source.skill_path) is .None {
-            return f.checkout_clone(group, url, git, "Skill paths changed; resolving via Git clone")
+            return f.checkout_clone(group, url, "Skill paths changed; resolving via Git clone")
         }
     }
     if !(group.items.any({ item => is_root_tree_lock(item) && item.commit != tree.sha && item.hash != tree.sha })) { return .Tree { tree, root_hash: .None } }
-    let .Some(dir) = f.clone_group(group, url, git) else { return .FetchFailed }
+    let .Some(dir) = f.clone_group(group, url) else { return .FetchFailed }
     let root_hash = bskills.sources.git_tree_hash(dir, "SKILL.md")
     remove_temp_dir(mut f.clones, dir)
     .Tree { tree, root_hash }
 }
 
 /// Runs in a task, which cannot use the environment of the process, so it gets a copy.
-priv fn checkout_with_env(env: std.sys.EnvMap, f: SourceFetcher, group: GitGroup, git: bskills.config.GitConfig, global: bool) -> FetchedCheckout
+priv fn checkout_with_env(env: std.sys.EnvMap, f: SourceFetcher, group: GitGroup, global: bool) -> FetchedCheckout
     needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Random, http.Client, std.tasks.Tasks } {
     provide { std.sys.Env.Fixed(env.clone()), bskills.ui.FixedTty(80, 24) } {
         let fetcher = f.clone()
-        let checkout: SourceCheckout = if global { fetcher.checkout_global(group, git) } else if group.clone_url is .Some(url) {
-            fetcher.checkout_clone(group, url, git, "")
+        let checkout: SourceCheckout = if global { fetcher.checkout_global(group) } else if group.clone_url is .Some(url) {
+            fetcher.checkout_clone(group, url, "")
         } else { .MissingUrl }
         FetchedCheckout { checkout, warnings: fetcher.warnings.clone() }
     }
 }
 
 /// Fetches the groups, several at a time. `unchanged` holds the places of those that need no fetch.
-/// Every `Clone` must be given back with [[Context.release_temp_dir]].
+/// Every `Clone` must be given back with [[Checkouts.release_dir]].
 pub fn Context.fetch_checkouts(mut ctx: Context, groups: Vec<GitGroup>, global: bool, unchanged: Vec<u64>) -> Vec<SourceCheckout> needs { CommandServices } {
-    let base = ctx.new_fetcher()
+    let base = SourceFetcher.new(ctx.console, ctx.github, ctx.policy)
     base.in_background = true
     let env = environment_copy()
-    let git = ctx.policy.git
     let places: Vec<u64> = [i for i in 0..groups.len() if !unchanged.contains(i)]
     let limit = if groups.any({ group => !group.uses_tree_api }) { bskills.utils.fetch_concurrency() } else { bskills.utils.http_concurrency() }
-    let fetched = bskills.utils.map_concurrent(places, limit, { i: u64 => checkout_with_env(env, base, groups[i], git, global) })
+    let fetched = bskills.utils.map_concurrent(places, limit, { i: u64 => checkout_with_env(env, base, groups[i], global) })
     let checkouts: Vec<SourceCheckout> = [.Unchanged for _ in groups]
     for at in 0..places.len() {
         for warning in fetched[at].warnings { ctx.console.warn(warning) }
-        if fetched[at].checkout is .Clone { dir, .. } { ctx.clones.mark(dir) }
+        if fetched[at].checkout is .Clone { dir, .. } { ctx.checkouts.hold_dir(dir) }
         checkouts[places[at]] = fetched[at].checkout.clone()
     }
     checkouts

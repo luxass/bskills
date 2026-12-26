@@ -1,0 +1,51 @@
+namespace bskills.commands
+
+priv fn no_rules() -> bskills.config.SkillsConfig { bskills.config.SkillsConfig { } }
+
+priv fn eve_request() -> AgentRequest { AgentRequest { exclusive_prompt: "Use Eve?", may_ask_exclusive: true } }
+
+test "settles the agents that the request names without a look at the detected ones" {
+    let named = AgentRequest { agents: ["cursor", "codex"], global: .Some(true) }.plan(no_rules(), ["claude-code"])
+    assert named == .Settled(TargetAgentSelection { agents: ["cursor", "codex"], global: .Some(true) })
+    let .Settled(every) = AgentRequest { agents: ["*"] }.plan(no_rules(), []) else { assert false; return }
+    assert every.automatic == .Some(.All)
+    assert every.agents == bskills.agents.get_agent_ids()
+}
+
+test "never plans an agent that the config forbids, also for a star" {
+    let config = bskills.config.SkillsConfig { agents: .Some(bskills.config.AgentsConfig { exclude: .Some(["cursor"]) }) }
+    let .Settled(every) = AgentRequest { agents: ["*"] }.plan(config, []) else { assert false; return }
+    assert !every.agents.contains("cursor") && every.agents.contains("codex")
+    let .AskAmong { offered } = AgentRequest { }.plan(config, []) else { assert false; return }
+    assert !offered.contains("cursor") && offered.contains("codex")
+}
+
+test "plans no question with --yes: every agent when none is detected, else the detected and the universal ones" {
+    let .Settled(every) = AgentRequest { yes: true }.plan(no_rules(), []) else { assert false; return }
+    assert every.automatic == .Some(.All)
+    let .Settled(detected) = AgentRequest { yes: true }.plan(no_rules(), ["claude-code", "trae"]) else { assert false; return }
+    assert detected.automatic == .Some(.Detected)
+    assert !detected.explicit
+    assert detected.agents == ensure_universal_agents(["claude-code", "trae"])
+}
+
+test "plans a question only when several agents are detected, or none" {
+    let .Settled(only) = AgentRequest { }.plan(no_rules(), ["claude-code"]) else { assert false; return }
+    assert only.automatic == .Some(.Detected)
+    assert AgentRequest { }.plan(no_rules(), ["claude-code", "trae"]) == .AskScopeAndAgents
+    let .AskAmong { offered } = AgentRequest { global: .Some(true) }.plan(no_rules(), []) else { assert false; return }
+    // Eve has no global folder.
+    assert offered.len() > 0 && !offered.contains("eve")
+}
+
+test "plans the project's own agent first, but not for a global install or a command that does not offer it" {
+    assert eve_request().plan(no_rules(), ["claude-code", "eve"]) == .Exclusive { agent: "eve", asks: true }
+    assert AgentRequest { yes: true, ..eve_request() }.plan(no_rules(), ["eve"]) == .Exclusive { agent: "eve", asks: false }
+    // A running AI agent cannot answer, and did not say yes.
+    assert AgentRequest { may_ask_exclusive: false, ..eve_request() }.plan(no_rules(), ["claude-code", "eve"]) == .AskScopeAndAgents
+    assert AgentRequest { global: .Some(true), ..eve_request() }.plan(no_rules(), ["claude-code", "eve"]) == .AskScopeAndAgents
+    assert AgentRequest { }.plan(no_rules(), ["claude-code", "eve"]) == .AskScopeAndAgents
+    // The question about Eve was not asked, so the list does not offer it either.
+    let .AskAmong { offered } = eve_request().plan(no_rules(), []) else { assert false; return }
+    assert !offered.contains("eve")
+}

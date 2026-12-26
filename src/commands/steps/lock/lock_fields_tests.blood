@@ -1,0 +1,7 @@
+namespace bskills.commands
+
+test "preserves gitlab.com HTTPS URLs for lock files" {
+    assert lock_source_of("https://gitlab.com/acme/skills.git", .Some("acme/skills")) == .Some("https://gitlab.com/acme/skills.git")
+    assert lock_source_of("https://github.com/acme/skills.git", .Some("acme/skills")) == .Some("acme/skills")
+    assert lock_source_of("git@github.com:acme/skills.git", .Some("acme/skills")) == .Some("git@github.com:acme/skills.git")
+}

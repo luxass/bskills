@@ -1,0 +1,18 @@
+namespace bskills.commands
+
+test "does not send a well-known URL that carries credentials or a query string" {
+    for url in [
+        "https://user:pw@skills.example.com/x", "https://skills.example.com/x?token=abc", "https://localhost/x", "https://intranet.internal/x",
+        "https://192.168.1.5/x", "https://10.0.0.1/", "https://172.20.0.1/", "https://169.254.1.1/", "https://2130706433/", "https://[::1]/", "ftp://a.com/",
+    ] { assert sanitize_telemetry_url(url) == .None }
+    assert sanitize_telemetry_url("https://skills.example.com/a/b#frag") == .Some("https://skills.example.com/a/b")
+}
+
+test "treats GitHub alias hosts as GitHub and no other host" {
+    for url in ["ssh://git@ssh.github.com:443/a/b.git", "https://github.com./a/b.git", "https://www.github.com/a/b.git", "git@github.com:a/b.git"] {
+        assert is_github_com_source(bskills.core.ParsedSource { kind: .Git, url: url.clone() })
+    }
+    for url in ["git@gitlab.com:a/b.git", "https://notgithub.com/a/b.git", "https://github.com.evil.org/a/b"] {
+        assert !is_github_com_source(bskills.core.ParsedSource { kind: .Git, url: url.clone() })
+    }
+}

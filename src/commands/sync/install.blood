@@ -76,7 +76,7 @@ priv struct DeclaredFetch { source: DeclaredSource, request: SourceRequest }
 pub fn Context.declared_fetches(ctx: Context, sources: Vec<DeclaredSource>, lock: bskills.lock.LockDocument, frozen: bool) -> Vec<DeclaredFetch> {
     let fetches: Vec<DeclaredFetch> = []
     for source in sources {
-        let base = SourceRequest { parsed: source.parsed.clone(), skills: source.skills.clone(), git: ctx.policy.git, max_index_bytes: ctx.policy.max_index_bytes }
+        let base = SourceRequest { parsed: source.parsed.clone(), skills: source.skills.clone() }
         let locked: Vec<bskills.lock.NamedLocalEntry> = if frozen { source.locked_skills(lock) } else { [] }
         let is_all_locked = locked.len() > 0
         for selected in source.skills {
@@ -141,28 +141,14 @@ pub fn Context.select_declared(ctx: Context, mut run: DeclaredInstall, source: D
 /// Fetches the declared sources and installs their skills. A source that fails does not stop the others.
 pub fn Context.install_declared(mut ctx: Context, mut run: DeclaredInstall, sources: Vec<DeclaredSource>) needs { CommandServices } {
     let fetches = ctx.declared_fetches(sources, run.lock, run.frozen)
-    let fetched = ctx.fetch_sources([item.request.clone() for item in fetches])
+    let fetched = fetch_sources(ctx.console, ctx.github, ctx.policy, mut ctx.checkouts, [item.request.clone() for item in fetches])
     let console = ctx.console.clone()
-    for i in 0..fetches.len() {
-        let source = fetches[i].source.clone()
-        let label = bskills.skills.sanitize_metadata(project_lock_source(source.parsed))
-        let selection: Result<Vec<SourceSkill>, bskills.core.Diag> = try {
-            ctx.select_declared(mut run, source, fetched[i].select_skills(fetches[i].request.skills)?, label)?
-        }
-        let result = match selection {
-            .Err(error) => {
-                ctx.release_source(fetched[i])
-                SourceInstallResult { error: .Some(error.clone()) }
-            },
-            .Ok(selected) => {
-                let via: Map<str, str> = Map.new()
-                for item in selected { via.insert(item.skill.name.clone(), source.via()) }
-                ctx.install_from_source(fetched[i], selected, SourceInstallOptions {
-                    agents: run.agents.clone(), mode: if run.is_copy { .Copy } else { .Symlink }, via,
-                    frozen_lock: if run.frozen { .Some(run.lock.clone()) } else { .None },
-                })
-            },
-        }
+    let at: u64 = 0
+    for answer in move fetched {
+        let wanted = fetches[at]
+        at += 1
+        let label = bskills.skills.sanitize_metadata(project_lock_source(wanted.source.parsed))
+        let result = ctx.install_declared_source(mut run, wanted, move answer, label)
         if result.error is .Some(error) {
             console.log_error("Failed to install from ${console.palette.cyan(label)}: ${error.why}")
             run.has_errors = true
@@ -174,5 +160,31 @@ pub fn Context.install_declared(mut ctx: Context, mut run: DeclaredInstall, sour
         }
         for failure in result.failed { console.log_error(failure) }
         if result.failed.len() > 0 { run.has_errors = true }
+    }
+}
+
+/// Selects and installs the skills of one fetched source, and gives the source back.
+priv fn Context.install_declared_source(mut ctx: Context, mut run: DeclaredInstall, wanted: DeclaredFetch, move answer: Result<FetchedSource, bskills.core.Diag>, label: str) -> SourceInstallResult
+    needs { CommandServices } {
+    let fetched = match move answer {
+        .Ok(held) => held,
+        .Err(error) => return SourceInstallResult { error: .Some(error) },
+    }
+    let selection: Result<Vec<SourceSkill>, bskills.core.Diag> = try {
+        ctx.select_declared(mut run, wanted.source, fetched.select_skills(wanted.request.skills)?, label)?
+    }
+    match selection {
+        .Err(error) => {
+            ctx.checkouts.release(move fetched)
+            SourceInstallResult { error: .Some(error.clone()) }
+        },
+        .Ok(selected) => {
+            let via: Map<str, str> = Map.new()
+            for item in selected { via.insert(item.skill.name.clone(), wanted.source.via()) }
+            install_from_source(ctx.console, ctx.host, mut ctx.checkouts, move fetched, selected, SourceInstallOptions {
+                agents: run.agents.clone(), mode: if run.is_copy { .Copy } else { .Symlink }, via,
+                frozen_lock: if run.frozen { .Some(run.lock.clone()) } else { .None },
+            })
+        },
     }
 }

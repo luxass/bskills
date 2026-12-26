@@ -127,7 +127,7 @@ pub fn Context.apply_sync(mut ctx: Context, plan: SyncPlan, options: SyncOptions
     ctx.sync_gitignore(plan.gitignore, plan.frozen, lock, GitignorePlan { active })
     ctx.report_sync(results, synced)
     ctx.telemetry.track(.ExperimentalSync { skill_count: skills.len() + cached.len(), success_count: synced.len(), agents: std.text.join(plan.agents, ",") })
-    ctx.print_done()
+    print_done(ctx.console)
     if run.has_errors || (results.any({ r => !r.result.succeeded() })) { 1 } else { 0 }
 }
 

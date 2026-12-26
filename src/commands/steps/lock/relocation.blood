@@ -47,12 +47,16 @@ pub fn normalize_skill_path(path: str) -> str {
 pub fn resolve_tree_skill_path(tree_paths: Vec<str>, skill_path: str) -> Option<str> {
     let wanted = normalize_skill_path(skill_path)
     if tree_paths.contains(wanted) { return .Some(wanted) }
+    let found = paths_in_other_case(tree_paths, wanted)
+    if found.len() == 1 { .Some(found[0].clone()) } else { .None }
+}
+
+/// The paths that are `wanted` when letter case does not count, each once.
+priv fn paths_in_other_case(paths: Vec<str>, wanted: str) -> Vec<str> {
     let lower = bskills.utils.to_lowercase(wanted)
     let found: Vec<str> = []
-    for path in tree_paths {
-        if bskills.utils.to_lowercase(path) == lower && !found.contains(path) { found.push(path.clone()) }
-    }
-    if found.len() == 1 { .Some(found[0].clone()) } else { .None }
+    for path in paths { if bskills.utils.to_lowercase(path) == lower { add_name(mut found, path) } }
+    found
 }
 
 /// Finds each locked skill in `discovered`: at its path, or else by its name when only one skill has
@@ -68,15 +72,11 @@ pub fn resolve_skill_locations(locked: Vec<LockedLocation>, discovered: Vec<Disc
             continue
         }
         // Older locks may have another letter case.
-        let lower = bskills.utils.to_lowercase(locked_path)
-        let candidates: Vec<str> = []
-        for path in paths {
-            if bskills.utils.to_lowercase(path) == lower && !candidates.contains(path) { candidates.push(path.clone()) }
-        }
+        let candidates = paths_in_other_case(paths, locked_path)
         if candidates.len() == 0 {
             let wanted = bskills.skills.normalize_skill_name(entry.skill_name ?? entry.name)
             for i in 0..paths.len() {
-                if bskills.skills.normalize_skill_name(discovered[i].name) == wanted && !candidates.contains(paths[i]) { candidates.push(paths[i].clone()) }
+                if bskills.skills.normalize_skill_name(discovered[i].name) == wanted { add_name(mut candidates, paths[i]) }
             }
         }
         if candidates.len() == 0 {
