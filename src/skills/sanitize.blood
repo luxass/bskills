@@ -113,8 +113,7 @@ priv fn sanitize_non_ascii_name(normalized: str) -> str {
         if next > MAX_NAME_BYTES { break }
         end = next
     }
-    while end > 0 && cleaned.byte(end - 1) == '-' { end -= 1 }
-    cleaned[0..end].clone()
+    cleaned[..cleaned.rskip_bytes(end, { b => b == '-' })].clone()
 }
 
 /// A lowercase folder name for the skill `name` that cannot leave its parent folder.
@@ -132,19 +131,11 @@ pub fn sanitize_name(name: str) -> str {
         }
         in_gap = !keep
     }
-    let start: u64 = 0
-    let end = hyphenated.len()
-    while start < end && (hyphenated.byte(start) == '.' || hyphenated.byte(start) == '-') { start += 1 }
-    while end > start && (hyphenated.byte(end - 1) == '.' || hyphenated.byte(end - 1) == '-') { end -= 1 }
-    let has_alnum = false
-    for i in start..end {
-        if std.text.is_ascii_alnum(hyphenated.byte(i)) { has_alnum = true }
-    }
-    if end > start + MAX_NAME_BYTES { end = start + MAX_NAME_BYTES }
-    if has_alnum { return hyphenated[start..end].clone() }
+    let trimmed = hyphenated.trim_bytes { b => b == '.' || b == '-' }
+    let short = trimmed[..std.num.min(trimmed.len(), MAX_NAME_BYTES)].clone()
+    if trimmed.find_byte_from(0, std.text.is_ascii_alnum) is .Some(_) { return short }
     let other_script = sanitize_non_ascii_name(normalized)
-    if other_script != "" { return other_script }
-    if end > start { hyphenated[start..end].clone() } else { "unnamed-skill" }
+    if other_script != "" { other_script } else if short != "" { short } else { "unnamed-skill" }
 }
 
 /// What a failed file operation on `path` tells the user.

@@ -1,5 +1,5 @@
 /// Skills that Claude Code plugin manifests declare: `.claude-plugin/marketplace.json` and
-/// `.claude-plugin/plugin.json`. Mirrors upstream's `src/skills/plugin-manifest.ts`.
+/// `.claude-plugin/plugin.json`.
 ///
 /// The manifests come from a source that is not trusted. A path in them counts only when it starts
 /// with `./` and stays inside the source.
@@ -12,21 +12,6 @@ priv struct LocalPlugin {
     skills: Vec<str>,
 }
 
-/// Names in the order they were added, each once.
-@derive(Default)
-pub struct UniqueNames {
-    pub names: Vec<str> = [],
-    priv seen: std.Set<str>,
-}
-
-pub fn UniqueNames.new() -> UniqueNames { UniqueNames { names: [], seen: std.Set.new() } }
-
-pub fn UniqueNames.add(mut unique: UniqueNames, name: str) {
-    if unique.seen.contains(name) { return }
-    unique.seen.insert(name.clone())
-    unique.names.push(name.clone())
-}
-
 /// The JSON file `path` below `base`. `.None` when it is missing, invalid, or a link that leaves
 /// `base`.
 priv fn read_contained_json(base: str, path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
@@ -36,20 +21,14 @@ priv fn read_contained_json(base: str, path: str) -> Option<std.json.Value> need
         if !bskills.utils.is_path_within(real_file, real_base) { return .None }
         .Some(bskills.lock.parse_js_json(std.text.from_utf8_lossy(std.sys.Fs.read(real_file)?))?)
     } catch {
-        std.sys.IoError { .. } => .None,
-        std.json.Bad { .. } => .None,
+        std.sys.IoError { .. } | std.json.Bad { .. } => .None,
     }
 }
 
 /// The strings in the list `key` of `object`. Other values are left out.
 priv fn text_list(object: std.json.Value, key: str) -> Vec<str> {
-    let texts: Vec<str> = []
-    if bskills.lock.member(object, key) is .Some(value) && value is .List { items } {
-        for i in 0..items.len() {
-            if items[i] is .Str { value: text } { texts.push(text.clone()) }
-        }
-    }
-    texts
+    let .Some(.List(items)) = object.get_view(key) else { return [] }
+    [text.clone() for item in items.view_of() if item is .Str(text)]
 }
 
 priv fn local_plugin(folder: str, manifest: std.json.Value) -> LocalPlugin {
@@ -63,9 +42,9 @@ priv fn local_plugin(folder: str, manifest: std.json.Value) -> LocalPlugin {
 /// The path in the member `key` of `object`: empty when there is none, `.None` when it is not a
 /// text that starts with `./`.
 priv fn manifest_path(object: std.json.Value, key: str) -> Option<str> {
-    match bskills.lock.member(object, key) {
+    match object.get_view(key) {
         .None => .Some(""),
-        .Some(.Str { value }) => if value.starts_with("./") { .Some(value.clone()) } else { .None },
+        .Some(.Str(value)) => if value.starts_with("./") { .Some(value.clone()) } else { .None },
         .Some(_) => .None,
     }
 }
@@ -75,16 +54,16 @@ priv fn manifest_path(object: std.json.Value, key: str) -> Option<str> {
 priv fn local_plugins(base: str) -> Vec<LocalPlugin> needs { std.sys.Fs } {
     let plugins: Vec<LocalPlugin> = []
     if read_contained_json(base, ".claude-plugin/marketplace.json") is .Some(marketplace) {
-        let metadata = bskills.lock.member(marketplace, "metadata") ?? .Null
-        if manifest_path(metadata, "pluginRoot") is .Some(root) && bskills.lock.member(marketplace, "plugins") is .Some(listed) && listed is .List { items } {
-            for i in 0..items.len() {
-                let .Some(source) = manifest_path(items[i], "source") else { continue }
+        let metadata = marketplace.get("metadata") ?? .Null
+        if manifest_path(metadata, "pluginRoot") is .Some(root) && marketplace.get_view("plugins") is .Some(.List(listed)) {
+            for plugin in listed.view_of() {
+                let .Some(source) = manifest_path(plugin, "source") else { continue }
                 let folder = bskills.utils.join_path_like_node(base, "${root}/${source}")
-                if bskills.utils.is_path_within(folder, base) { plugins.push(local_plugin(folder, items[i])) }
+                if bskills.utils.is_path_within(folder, base) { plugins.push(local_plugin(folder, plugin)) }
             }
         }
     }
-    if read_contained_json(base, ".claude-plugin/plugin.json") is .Some(manifest) && manifest is .Object { .. } {
+    if read_contained_json(base, ".claude-plugin/plugin.json") is .Some(manifest) && manifest.is_object() {
         plugins.push(local_plugin(base, manifest))
     }
     plugins
@@ -92,22 +71,22 @@ priv fn local_plugins(base: str) -> Vec<LocalPlugin> needs { std.sys.Fs } {
 
 /// The folders below the absolute folder `base` where its plugins keep skills.
 pub fn plugin_skill_paths(base: str) -> Vec<str> needs { std.sys.Fs } {
-    let folders = UniqueNames.new()
+    let folders: Set<str> = Set.new()
     for plugin in local_plugins(base) {
         for path in plugin.skills {
             if !path.starts_with("./") { continue }
             let folder = bskills.utils.join_path_like_node(plugin.folder, path)
-            if bskills.utils.is_path_within(folder, base) { folders.add(folder) }
+            if bskills.utils.is_path_within(folder, base) { let _ = folders.insert(folder) }
         }
-        folders.add(bskills.utils.join_path_like_node(plugin.folder, "skills"))
+        let _ = folders.insert(bskills.utils.join_path_like_node(plugin.folder, "skills"))
     }
-    folders.names
+    folders.items()
 }
 
 /// The names of the plugins that list each skill folder below the absolute folder `base`, in
 /// manifest order. The names are safe to print.
-pub fn plugin_groupings(base: str) -> std.Map<str, Vec<str>> needs { std.sys.Fs } {
-    let groups: std.Map<str, UniqueNames> = std.Map.new()
+pub fn plugin_groupings(base: str) -> Map<str, Vec<str>> needs { std.sys.Fs } {
+    let groups: Map<str, Set<str>> = Map.new()
     for plugin in local_plugins(base) {
         let name = if plugin.skills.len() > 0 { sanitize_metadata(plugin.name) } else { "" }
         if name == "" { continue }
@@ -115,9 +94,9 @@ pub fn plugin_groupings(base: str) -> std.Map<str, Vec<str>> needs { std.sys.Fs 
             if !path.starts_with("./") { continue }
             let folder = std.path.normalize(std.path.join(plugin.folder, path))
             if !bskills.utils.is_path_within(folder, base) { continue }
-            let at = groups.ensure(folder, UniqueNames.new())
-            groups.with_value_mut(at) { names => names.add(name) }
+            let at = groups.ensure(folder, Set.new())
+            groups.with_value_mut(at) { names => let _ = names.insert(name.clone()) }
         }
     }
-    std.Map.map_values(move groups) { move unique => unique.names }
+    std.Map.map_values(move groups) { move names => names.items() }
 }

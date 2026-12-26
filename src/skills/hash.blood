@@ -46,7 +46,7 @@ pub fn hash_skill_files(files: [HashedFile]) -> str {
     let entries: Vec<HashedFile> = [
         HashedFile { path: file.path.replace("\\", "/"), content: normalize_line_endings(file.content) } for file in files
     ]
-    entries.sort_by_key({ entry => entry.path.clone() })
+    entries.sort_by { a, b => a.path.cmp(b.path) }
     let hasher = std.crypto.Sha256.new()
     for entry in entries {
         hasher.update(entry.path)
@@ -85,7 +85,7 @@ priv fn collect_files(real_dir: str, prefix: str, root: str, mut ancestors: Vec<
         let real_path = std.path.join(real_dir, entry.name)
         let kind = entry.kind
         if kind is .Symlink {
-            let target = bskills.utils.real_path(real_path) catch { std.sys.IoError { .. } => continue }
+            let target = bskills.utils.real_path(real_path) ?? continue
             if !is_allowed_link_target(root, target) { continue }
             kind = std.sys.Fs.lstat(target)?.kind
             real_path = target
@@ -97,22 +97,17 @@ priv fn collect_files(real_dir: str, prefix: str, root: str, mut ancestors: Vec<
             files.push(HashedFile { path: "${prefix}${entry.name}", content: std.sys.Fs.read(real_path)? })
         }
     }
-    let _ = ancestors.pop() ?? ""
+    ancestors.truncate(ancestors.len() - 1)
 }
 
 /// The folder that symlinks in `skill_dir` may not leave: its clone, or the skill itself.
 pub fn link_root(skill_dir: str, clones: bskills.sources.CloneRoots) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    if clones.find(skill_dir)? is .Some(root) { return root.clone() }
-    bskills.utils.real_path(skill_dir)?
+    clones.find(skill_dir)? ?? bskills.utils.real_path(skill_dir)?
 }
 
 /// Whether the real path `target` is inside `root` and not in a `.git` folder.
 pub fn is_allowed_link_target(root: str, target: str) -> bool {
     if target == root { return true }
-    if !target.starts_with("${root}/") { return false }
-    let inside: str = target[root.len() + 1..target.len()].clone()
-    for part in inside.split("/") {
-        if std.text.ascii_lower_str(part) == ".git" { return false }
-    }
-    true
+    let inside = target.strip_prefix("${root}/") ?? return false
+    !inside.split("/").any({ part => part.eq_ignore_ascii_case(".git") })
 }

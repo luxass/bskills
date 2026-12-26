@@ -1,5 +1,4 @@
-/// Comparing the installed skills with a lock file, for `list`. Mirrors upstream's
-/// `src/skills/list-state.ts`.
+/// Comparing the installed skills with a lock file, for `list`.
 namespace bskills.skills
 
 /// What `list` shows of a lock entry.
