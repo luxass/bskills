@@ -54,7 +54,10 @@ test "supports init, set, get, list, unset, path, and validate (local default, -
         assert json_at(listed.out, ["effective", "git.submodules"])? == r#"{"value":"all","source":"global"}"#
         assert json_at(listed.out, ["effective", "exclude"])? == r#"{"value":["legacy-*","draft-skill"],"source":"local"}"#
         assert json_at(listed.out, ["effective", "audit.exclude"])? == r#"{"value":["acme-org/internal-skills"],"source":"global"}"#
-        assert json_at(listed.out, ["sources"])? == r#"{"local":"/work/skills.config.yaml","global":"/home/u/.config/skills/config.yaml"}"#
+        assert json_at(listed.out, ["sources"])? == r#"{"global":"/home/u/.config/skills/config.yaml","local":"/work/skills.config.yaml"}"#
+        let plain = run_program(["config", "list", "--no-color"])?
+        assert plain.code == 0
+        assert plain.out.starts_with("Effective config\n  local: ${LOCAL_CONFIG}\n  global: ${GLOBAL_CONFIG}\n")
         assert json_at(listed.out, ["config"])? == r#"{"scope":"global","mode":"copy","audit":{"exclude":["acme-org/internal-skills"]},"exclude":["legacy-*","draft-skill"],"git":{"submodules":"all"}}"#
 
         let valid = run_program(["config", "validate"])?

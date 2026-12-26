@@ -116,12 +116,14 @@ priv fn config_file_listing(console: bskills.ui.Console, cwd: str, file: ConfigF
 priv fn merged_config_listing(console: bskills.ui.Console, cwd: str, json: bool) -> str
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { bskills.core.Diag, std.sys.IoError } {
     let loaded = merged_config(console, cwd, json)?
-    // In the order of upstream's JSON for the files and of its text for people.
-    let files: [(str, Option<str>); 3] = [("file", loaded.explicit_file.clone()), ("local", loaded.local_file.clone()), ("global", loaded.global_file.clone())]
+    // Upstream lists sources in load order in JSON and in precedence order in the terminal.
+    let explicit = ("file", loaded.explicit_file.clone())
+    let local = ("local", loaded.local_file.clone())
+    let global = ("global", loaded.global_file.clone())
     let keys = shown_config_keys()
     if json {
         let sources = bskills.lock.empty_object()
-        for (name, file) in files {
+        for (name, file) in [explicit, global, local] {
             if file is .Some(path) { bskills.lock.set_member(mut sources, name, bskills.lock.json_text(path)) }
         }
         let effective = bskills.lock.empty_object()
@@ -143,7 +145,7 @@ priv fn merged_config_listing(console: bskills.ui.Console, cwd: str, json: bool)
     let bold = palette.start_bold()
     let reset = palette.reset()
     let lines: Vec<str> = ["${bold}Effective config${reset}"]
-    for (name, file) in files {
+    for (name, file) in [explicit, local, global] {
         if file is .Some(path) { lines.push("  ${dim}${name}: ${path}${reset}") }
     }
     if lines.len() == 1 { lines.push("  ${dim}(defaults)${reset}") }
