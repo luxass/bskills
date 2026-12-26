@@ -1,5 +1,6 @@
-/// The places that an installation writes to, and which agents the config allows. Mirrors upstream's
-/// `src/commands/add/targets.ts`; the questions about them are in `target_prompts.blood`.
+/// The places that an installation writes to. Mirrors upstream's `src/commands/add/targets.ts`. Which
+/// agents a run may use is in `allowed_agents.blood`, how they are chosen in `agent_choice.blood`,
+/// and the questions in `prompts.blood`.
 ///
 /// Upstream ends the process when the user cancels a prompt. Here every function that asks fails
 /// with [[InstallCancelled]] instead, after it told the user; the command returns its `status`.
@@ -123,64 +124,4 @@ pub fn default_install_mode(targets: Vec<InstallTarget>, global: bool, host: bsk
         if !spec.owns_canonical_dir { each_owns_its_copy = false }
     }
     if folders.len() <= 1 || each_owns_its_copy { .Copy } else { .Symlink }
-}
-
-/// Whether `agents.include` and `agents.exclude` of the config allow the agent.
-pub fn Context.is_agent_allowed(ctx: Context, id: str) -> bool {
-    let .Some(rules) = ctx.config.agents else { return true }
-    if rules.include is .Some(include) { if !include.contains(id) { return false } }
-    if rules.exclude is .Some(exclude) { if exclude.contains(id) { return false } }
-    true
-}
-
-pub fn Context.allowed_agents(ctx: Context, agents: Vec<str>) -> Vec<str> {
-    [id.clone() for id in agents if ctx.is_agent_allowed(id)]
-}
-
-/// Fails for an unknown agent, or one that the config forbids.
-pub fn Context.validate_requested_agents(ctx: Context, requested: Vec<str>) fails { bskills.core.Diag } {
-    let known = bskills.agents.get_agent_ids()
-    let invalid: Vec<str> = [id.clone() for id in requested if !known.contains(id)]
-    if invalid.len() > 0 { fail bskills.config.invalid_agents(invalid, known) }
-    let refused: Vec<str> = [id.clone() for id in requested if !ctx.is_agent_allowed(id)]
-    if refused.len() > 0 {
-        fail bskills.core.diag("SKILLS_AGENT_NOT_ALLOWED", "Not allowed by config.agents: ${std.text.join(refused, ", ")}")
-    }
-}
-
-/// The agents that the config allows, chosen without a question: the running agent, else the only
-/// agent of the project, else the detected ones, else all. The first and third come with the
-/// universal agents.
-pub fn Context.non_interactive_target_agents(ctx: Context, prefer_project_exclusive: bool) -> Vec<str>
-    needs { std.sys.Env, std.sys.Fs } {
-    if bskills.agents.agent_id_of_running_agent(ctx.running_agent ?? "") is .Some(running) {
-        let targets = ctx.allowed_agents(ensure_universal_agents([running]))
-        if targets.len() > 0 { return targets }
-    }
-    let installed = bskills.agents.detect_installed_agents(ctx.host)
-    if prefer_project_exclusive {
-        for id in installed {
-            if ctx.is_agent_allowed(id) && agent_has(id, { spec => spec.project_exclusive }) { return [id.clone()] }
-        }
-    }
-    if installed.len() > 0 {
-        let detected = ctx.allowed_agents(ensure_universal_agents(installed))
-        if detected.len() > 0 { return detected }
-    }
-    ctx.allowed_agents(bskills.agents.get_agent_ids())
-}
-
-/// Leaves out agents without a global folder on a global install. Keeps those in `named`, so that
-/// they give an error, and keeps all when none has such a folder.
-pub fn skip_agents_without_global_dir(console: bskills.ui.Console, agents: Vec<str>, global: bool, named: Vec<str> = []) -> Vec<str>
-    needs { std.sys.Stdio } {
-    if !global { return agents.clone() }
-    let kept: Vec<str> = []
-    let skipped: Vec<str> = []
-    for id in agents {
-        if supports_global(id) || named.contains(id) { kept.push(id.clone()) } else { skipped.push(agent_display_name(id)) }
-    }
-    if skipped.len() == 0 || !(agents.any({ id => supports_global(id) })) { return agents.clone() }
-    console.log_info("Skipping ${bskills.ui.format_list(skipped)}: no global skills directory")
-    kept
 }

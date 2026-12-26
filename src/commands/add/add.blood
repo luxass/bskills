@@ -95,14 +95,14 @@ priv fn Context.prepare_add_options(ctx: Context, mut run: AddRun, source: str) 
     let agents_config = ctx.config.agents.clone() ?? bskills.config.AgentsConfig { }
     let defaults: Vec<str> = agents_config.default.clone() ?? []
     if options.agents.len() == 0 && defaults.len() > 0 {
-        options.agents = ctx.allowed_agents(defaults)
+        options.agents = allowed_agents(ctx.config, defaults)
         if options.agents.len() == 0 { fail ctx.end_with_error(mut run, no_target_agents()) }
         for agent in options.agents { run.named_agents.push(agent.clone()) }
     }
     if ctx.running_agent is .Some(name) {
         options.yes = true
         if options.agents.len() == 0 {
-            if bskills.agents.agent_id_of_running_agent(name) is .Some(agent) { options.agents = ctx.allowed_agents(ensure_universal_agents([agent.clone()])) }
+            if bskills.agents.agent_id_of_running_agent(name) is .Some(agent) { options.agents = allowed_agents(ctx.config, ensure_universal_agents([agent.clone()])) }
         }
     }
     run.options = options.clone()
@@ -122,7 +122,7 @@ priv fn Context.prepare_add_options(ctx: Context, mut run: AddRun, source: str) 
     }
     // A wrong agent name fails before anything is fetched or asked.
     if options.agents.len() > 0 && !options.agents.contains("*") {
-        ctx.validate_requested_agents(options.agents) catch { d => fail ctx.end_with_error(mut run, d) }
+        validate_requested_agents(ctx.config, options.agents) catch { d => fail ctx.end_with_error(mut run, d) }
     }
 }
 
@@ -147,17 +147,17 @@ pub struct AddTargets {
 pub fn Context.choose_add_targets(mut ctx: Context, mut run: AddRun, names: Vec<str>, exclusive_prompt: str) -> AddTargets
     needs { CommandServices } fails { AddEnded, InstallCancelled, bskills.core.Diag, std.sys.IoError } {
     let options = run.options.clone()
-    let chosen = ctx.choose_target_agents(AgentRequest {
+    let chosen = choose_target_agents(mut ctx.console, ctx.host, ctx.config, AgentRequest {
         agents: options.agents.clone(), yes: options.yes, global: options.global, exclusive_prompt: exclusive_prompt.clone(), may_ask_exclusive: ctx.running_agent is .None,
     })?
     if chosen.agents.len() == 0 && options.subagents.len() == 0 { fail ctx.end_with_error(mut run, no_target_agents()) }
-    let final_targets = ctx.finalize_target_agents(chosen, options.subagents, run.named_agents, options.yes)?
+    let final_targets = finalize_target_agents(mut ctx.console, ctx.host, chosen, options.subagents, run.named_agents, options.yes)?
     let locked: Vec<str> = if !run.writes_lock(ctx.config) { [] } else if final_targets.global { bskills.lock.read_global_lock()?.skill_names() } else {
         bskills.lock.read_local_lock(ctx.host.cwd)?.skill_names()
     }
     bskills.agents.check_install_names(names, locked)?
     let requested: Option<bskills.agents.InstallMode> = if options.copy { .Some(.Copy) } else if options.symlink { .Some(.Symlink) } else { .None }
-    let resolved = ctx.resolve_install_mode(final_targets, requested, options.yes)?
+    let resolved = resolve_install_mode(mut ctx.console, ctx.host, ctx.config, final_targets, requested, options.yes)?
     AddTargets { final_targets, explicit: chosen.explicit, mode: resolved.mode, lock_as_copied: resolved.lock_as_copied }
 }
 

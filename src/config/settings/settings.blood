@@ -44,6 +44,14 @@ pub struct SkillsConfig {
     pub max_index_size: Option<std.json.Value> = .None,
 }
 
+/// Whether `agents.include` and `agents.exclude` allow the agent `id`.
+pub fn SkillsConfig.allows_agent(config: SkillsConfig, id: str) -> bool {
+    let .Some(rules) = config.agents else { return true }
+    if rules.include is .Some(include) { if !include.contains(id) { return false } }
+    if rules.exclude is .Some(exclude) { if exclude.contains(id) { return false } }
+    true
+}
+
 /// Where commands act by default.
 @derive(Eq, Show, Copy)
 pub enum Scope { Project, Global }

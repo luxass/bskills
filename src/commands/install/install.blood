@@ -65,18 +65,18 @@ pub fn run_install(mut ctx: Context, args: Vec<str>, lock_only: bool) -> u8 need
 /// config, else the last choice of `add`, else the installed ones. The universal agents come along.
 pub fn Context.restore_agents(ctx: Context, requested: Vec<str>) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
     let known = bskills.agents.get_agent_ids()
-    if requested.contains("*") { return ctx.allowed_agents(known) }
+    if requested.contains("*") { return allowed_agents(ctx.config, known) }
     let defaults: Vec<str> = if ctx.config.agents is .Some(rules) { rules.default.clone() ?? [] } else { [] }
     let chosen: Vec<str> = []
     if requested.len() > 0 {
-        ctx.validate_requested_agents(requested)?
+        validate_requested_agents(ctx.config, requested)?
         chosen = requested.clone()
     } else if defaults.len() > 0 {
-        chosen = ctx.allowed_agents(defaults)
+        chosen = allowed_agents(ctx.config, defaults)
     } else {
         chosen = [id.clone() for id in remembered_agents() ?? [] if known.contains(id)]
         if chosen.len() == 0 { chosen = bskills.agents.detect_installed_agents(ctx.host) }
-        chosen = ctx.allowed_agents(chosen)
+        chosen = allowed_agents(ctx.config, chosen)
     }
-    union_of(chosen, ctx.allowed_agents(bskills.agents.get_universal_agents()))
+    union_of(chosen, allowed_agents(ctx.config, bskills.agents.get_universal_agents()))
 }

@@ -118,7 +118,7 @@ pub fn Context.refresh_targets(ctx: Context, name: str, targets: Vec<InstallTarg
     let kept: Vec<InstallTarget> = []
     for target in targets {
         let spec = bskills.agents.get_agent(target.agent) ?? continue
-        let keep = !(creates_subagents && spec.has_subagents) || ctx.is_agent_allowed(target.agent)
+        let keep = !(creates_subagents && spec.has_subagents) || ctx.config.allows_agent(target.agent)
         if !keep && project_root is .Some(root) { keep = has_own_canonical_skill(name, spec, target.subagent, root, ctx.host)? }
         if keep { kept.push(target.clone()) }
     }
@@ -160,10 +160,10 @@ pub fn Context.plan_placement(ctx: Context, mut planner: PlacementPlanner, name:
     }
 
     if planner.detected is .None {
-        planner.detected = .Some(skip_agents_without_global_dir(ctx.console, ctx.non_interactive_target_agents(!global), global))
+        planner.detected = .Some(skip_agents_without_global_dir(ctx.console, non_interactive_target_agents(ctx.config, ctx.host, ctx.running_agent, !global), global))
     }
     let agents = planner.detected ?? []
-    if has_subagents { agents = union_of(agents, ctx.allowed_agents(subagent_agents)) }
+    if has_subagents { agents = union_of(agents, allowed_agents(ctx.config, subagent_agents)) }
     let targets = build_install_targets(agents, wanted_subagents)
     let mode: bskills.agents.InstallMode = if copied { .Copy } else { default_install_mode(targets, global, ctx.host) }
     if !global && name is .Some(skill) { targets = targets_in_project(skill, targets, mode, project_root, ctx.host)? }

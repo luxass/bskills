@@ -58,7 +58,7 @@ pub fn Context.install_added(mut ctx: Context, mut run: AddRun, move added: AddS
 
     let audit = ctx.audit_added(run, added, selected)
     ctx.refuse_critical_skills(mut run, added, audit)?
-    if !run.options.yes { ctx.confirm_proceed(confirm_proceed_message(plan, audit.is_flagged), !audit.is_flagged)? }
+    if !run.options.yes { confirm_proceed(mut ctx.console, confirm_proceed_message(plan, audit.is_flagged), !audit.is_flagged)? }
 
     let spinner = ctx.console.spinner()
     spinner.start("Installing skills…")

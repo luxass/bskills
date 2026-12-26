@@ -125,7 +125,7 @@ pub fn Context.add_well_known_skills(mut ctx: Context, mut run: AddRun, url: str
     let plan = ctx.render_install_summary(ctx.well_known_summary_items(loaded, names, is_pack), SummaryOptions {
         targets: targets.final_targets.targets.clone(), mode: targets.mode, global, interactive: !run.options.yes,
     })?
-    if !run.options.yes { ctx.confirm_proceed(confirm_proceed_message(plan))? }
+    if !run.options.yes { confirm_proceed(mut ctx.console, confirm_proceed_message(plan))? }
 
     let agents = targets.final_targets.agents.clone()
     if is_pack && !(sources.any({ source => source.skill.renamed_from is .Some(_) })) {
