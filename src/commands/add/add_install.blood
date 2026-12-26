@@ -75,7 +75,7 @@ pub fn Context.install_added(mut ctx: Context, mut run: AddRun, move added: AddS
 
     if run.options.json {
         for source in selected { run.rows.push(added_row(added, source, targets, results, hashes, audit)) }
-        let has_failure = results.any({ r => !r.result.success }) || added.skipped.any({ entry => !entry.1 }) ||
+        let has_failure = results.any({ r => !r.result.succeeded() }) || added.skipped.any({ entry => !entry.1 }) ||
             names.any({ name => !(results.any({ r => r.skill == name })) })
         return AddOutcome { status: if has_failure { 1 } else { status } }
     }
@@ -88,7 +88,7 @@ priv fn Context.hash_installed(ctx: Context, selected: Vec<SourceSkill>, results
     let hashes: Map<str, str> = Map.new()
     for source in selected {
         let name = bskills.skills.skill_display_name(source.skill)
-        if !(results.any({ r => r.result.success && r.skill == name })) { continue }
+        if !(results.any({ r => r.result.succeeded() && r.skill == name })) { continue }
         let hash: Option<str> = try ctx.source_skill_hash(source)
         if hash is .Some(known) { hashes.insert(name, known.clone()) }
     }
@@ -99,7 +99,7 @@ priv fn Context.hash_installed(ctx: Context, selected: Vec<SourceSkill>, results
 priv fn Context.lock_added(
     mut ctx: Context, run: AddRun, added: AddSource, selected: Vec<SourceSkill>, targets: AddTargets, results: Vec<TargetInstallResult>, hashes: Map<str, str>,
 ) -> u8 needs { CommandServices } {
-    let successful: Vec<TargetInstallResult> = [r.clone() for r in results if r.result.success]
+    let successful: Vec<TargetInstallResult> = [r.clone() for r in results if r.result.succeeded()]
     if !run.writes_lock(ctx.config) || successful.len() == 0 { return 0 }
     if targets.final_targets.global {
         let has_repo = !added.is_download && bskills.sources.owner_repo_of(added.fetched.parsed) is .Some(_)
@@ -130,12 +130,12 @@ priv fn added_row(added: AddSource, source: SourceSkill, targets: AddTargets, re
     if own.len() == 0 { return skipped_row(name, "Conflicts with a category directory") }
     let row = bskills.lock.empty_object()
     bskills.lock.set_member(mut row, "name", bskills.lock.json_text(name))
-    if own.find_index({ r => !r.result.success }) is .Some(at) {
+    if own.find_index({ r => !r.result.succeeded() }) is .Some(at) {
         bskills.lock.set_member(mut row, "status", bskills.lock.json_text("failed"))
-        bskills.lock.set_member(mut row, "error", bskills.lock.json_text(own[at].result.error.clone() ?? "Installation failed"))
+        bskills.lock.set_member(mut row, "error", bskills.lock.json_text(own[at].result.error() ?? "Installation failed"))
         return row
     }
-    let written = own[own.find_index({ r => !r.result.missing_agent_project_directory }) ?? 0].result.clone()
+    let written = own[own.find_index({ r => r.result.status != .AgentNotInProject }) ?? 0].result.clone()
     let parsed = added.fetched.parsed.clone()
     let repo = bskills.sources.owner_repo_of(parsed)
     let place: str = if !added.is_download && repo is .Some(slug) { slug.clone() } else if parsed.kind == .Local { parsed.local_path.clone() ?? parsed.url.clone() } else { parsed.url.clone() }
@@ -145,7 +145,7 @@ priv fn added_row(added: AddSource, source: SourceSkill, targets: AddTargets, re
     bskills.lock.set_member(mut row, "hash", json_text_or_null(if hashes.lookup(name) is .Some(hash) { .Some(hash.clone()) } else { .None }))
     bskills.lock.set_member(mut row, "path", bskills.lock.json_text(written.canonical_path.clone() ?? written.path.clone()))
     bskills.lock.set_member(mut row, "scope", bskills.lock.json_text(if targets.final_targets.global { "global" } else { "project" }))
-    bskills.lock.set_member(mut row, "agents", json_texts([r.agent_name() for r in own if !r.result.skipped]))
+    bskills.lock.set_member(mut row, "agents", json_texts([r.agent_name() for r in own if !r.result.is_skipped()]))
     bskills.lock.set_member(mut row, "mode", bskills.lock.json_text(written.mode.id()))
     let security: std.json.Value = if bskills.security.build_json_security(audit.data, source_skill_name(source.skill), repo) is .Some(found) {
         std.json.Value.parse(std.json.encode(found)) ?? .Null

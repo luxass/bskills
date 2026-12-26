@@ -57,7 +57,7 @@ pub fn run_install(mut ctx: Context, args: Vec<str>, lock_only: bool) -> u8 need
     if !lock_only && parse_add_options(args).sources.len() > 0 { return run_add(mut ctx, args)? }
     let options = parse_install_options(args)?
     ctx.load_config(args)?
-    ctx.console.rail_warnings = true
+    ctx.console.marks_warnings = true
     ctx.restore_from_lock(options)?
 }
 

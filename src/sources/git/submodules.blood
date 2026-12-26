@@ -1,0 +1,150 @@
+/// Fetches the submodules of a clone, by default only those on the host of the repository.
+namespace bskills.sources
+
+priv const MAX_SUBMODULE_DEPTH: u64 = 8
+/// Keeps one command below the argument length limit of the system.
+priv const SUBMODULE_PATH_BATCH: u64 = 100
+
+/// The line to print when [[fetch_submodules]] returns `false`.
+pub const SUBMODULES_FAILED_WARNING: str = "Warning: failed to initialize Git submodules; installed skills may be incomplete."
+
+@derive(Eq, Show)
+pub struct SubmoduleOptions {
+    /// Only the submodules at these paths. `None` fetches every submodule.
+    pub paths: Option<Vec<str>> = .None,
+    /// Where the clone came from, when this process did not make it.
+    pub repo_url: Option<str> = .None,
+    pub submodules: Option<bskills.config.SubmodulesPolicy> = .None,
+}
+
+/// Fetches the submodules of the clone in `dir`. It returns `false` when git failed; the caller
+/// then prints [[SUBMODULES_FAILED_WARNING]] unless it tries again.
+pub fn fetch_submodules(clones: GitClones, dir: str, options: SubmoduleOptions, mut warnings: Vec<bskills.core.Diag>) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if options.paths is .Some(paths) && paths.is_empty() { return true }
+    if exists_in(dir, ".git") && !exists_in(dir, ".gitmodules") { return true }
+    (try update_submodules(clones, dir, options, mut warnings)) is .Ok(_)
+}
+
+priv fn exists_in(dir: str, name: str) -> bool needs { std.sys.Fs } {
+    target_exists(std.path.join_in(std.path.host_flavor(), dir, name))
+}
+
+/// Whether `path` exists once links are followed.
+priv fn target_exists(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat(path)) is .Ok(_) }
+
+priv fn update_submodules(clones: GitClones, dir: str, options: SubmoduleOptions, mut warnings: Vec<bskills.core.Diag>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { GitFailure } {
+    let context = clones.contexts.get(clone_key(dir)) ?? CloneContext {}
+    let git = git_client(if has_file_protocol_opt_in() { TOP_LEVEL_GIT_PROTOCOLS } else { NETWORK_GIT_PROTOCOLS }, context.env)
+    git.env.insert("GIT_LITERAL_PATHSPECS", "1")
+    match options.submodules ?? context.submodules ?? clones.submodules {
+        .All => run_on_paths(git, dir, ["submodule", "update", "--init", "--recursive", "--depth", "1"], options.paths)?,
+        .SameHost => {
+            let url = options.repo_url.clone() ?? context.repo_url
+            if url == "" && options.repo_url is .None {
+                url = (run_git(git, dir, ["config", "--local", "--get", "remote.origin.url"]) ?? "").trim()
+            }
+            SameHostUpdate { git, repo_host: git_remote_host(url) }.update(dir, options.paths, 0, mut warnings)?
+        },
+    }
+}
+
+/// Runs `git <args>`, or `git <args> -- <paths>` for a part of `paths` at a time.
+priv fn run_on_paths(git: GitClient, dir: str, args: Vec<str>, paths: Option<Vec<str>>) needs { std.sys.Env, std.sys.Process } fails { GitFailure } {
+    let .Some(selected) = paths else {
+        run_git(git, dir, args.clone())?
+        return
+    }
+    let start: u64 = 0
+    while start < selected.len() {
+        let end = std.num.min(start + SUBMODULE_PATH_BATCH, selected.len())
+        let batch = args.clone()
+        batch.push("--")
+        batch.append_move(selected.slice(start, end))
+        run_git(git, dir, batch)?
+        start = end
+    }
+}
+
+/// Fetches only the submodules on `repo_host`.
+priv struct SameHostUpdate {
+    priv git: GitClient,
+    priv repo_host: Option<str>,
+}
+
+/// Fetches the submodules of `dir`, and theirs. Those on another host are switched off, so that no
+/// later git command contacts them.
+priv fn SameHostUpdate.update(
+    run: SameHostUpdate, dir: str, requested: Option<Vec<str>>, depth: u64, mut warnings: Vec<bskills.core.Diag>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { GitFailure } {
+    if depth > MAX_SUBMODULE_DEPTH || !exists_in(dir, ".gitmodules") { return }
+
+    // `init` writes the URLs with relative ones resolved, without using the network.
+    run_on_paths(run.git, dir, ["submodule", "init"], requested)?
+    let urls = read_submodule_config(run.git, dir, .Resolved, "url")
+    if urls.is_empty() { return }
+    let paths = read_submodule_config(run.git, dir, .Declared, "path")
+    let wanted: Map<str, bool> = Map.new()
+    for path in requested ?? [] { wanted.insert(path.clone(), true) }
+
+    let declared: Option<Map<str, str>> = .None
+    let allowed: Vec<str> = []
+    for name in urls.keys_view() {
+        let url = urls.get(name) ?? ""
+        let path = paths.get(name) ?? ""
+        if requested is .Some(_) && !wanted.contains(path) { continue }
+        if path != "" && is_same_host_submodule_url(url, run.repo_host) {
+            allowed.push(path)
+            continue
+        }
+        run_git(run.git, dir, ["config", "--local", "--remove-section", "submodule.$name"])?
+        run_git(run.git, dir, ["config", "--local", "submodule.$name.active", "false"])?
+        if path == "" { continue }
+        if declared is .None { declared = .Some(read_submodule_config(run.git, dir, .Declared, "url")) }
+        // The declared URL is what the repository's author wrote. The resolved one can hold the
+        // user's credentials.
+        if declared is .Some(written) { warnings.push(other_host_skipped(written.get(name) ?? url)) }
+    }
+    run_on_paths(run.git, dir, ["submodule", "update", "--depth", "1"], .Some(allowed.clone()))?
+
+    let root = clone_key(dir)
+    for path in allowed {
+        let submodule = absolute_path(path, .Some(root.clone())) ?? continue
+        if submodule == root || !std.path.is_under_in(std.path.host_flavor(), submodule, root) { continue }
+        run.update(submodule, .None, depth + 1, mut warnings)?
+    }
+}
+
+priv fn other_host_skipped(url: str) -> bskills.core.Diag {
+    bskills.core.Diag {
+        code: "SKILLS_SUBMODULE_OTHER_HOST",
+        why: "Skipping Git submodule on a different host than the repository: ${format_submodule_warning_url(url)}",
+        fix: "Run `bskills config set -g git.submodules all` if you trust this repository",
+    }
+}
+
+/// Which description of the submodules to read.
+@derive(Copy)
+priv enum SubmoduleConfig {
+    /// `.gitmodules`, as the author of the repository wrote it.
+    Declared,
+    /// The config of the clone, after `git submodule init`.
+    Resolved,
+}
+
+/// The `submodule.<name>.<field>` values in `source`, by name.
+priv fn read_submodule_config(git: GitClient, dir: str, source: SubmoduleConfig, field: str) -> Map<str, str> needs { std.sys.Env, std.sys.Process } {
+    let args: Vec<str> = match source {
+        .Declared => ["config", "-f", ".gitmodules"],
+        .Resolved => ["config", "--local"],
+    }
+    args.append_move(["-z", "--get-regexp", "^submodule\\..*\\.$field$"])
+    let values: Map<str, str> = Map.new()
+    // Git exits with 1 when nothing matches.
+    let output = run_git(git, dir, args) ?? return values
+    for entry in output.split("\0") {
+        let setting = entry.split_once("\n") ?? continue
+        let name = setting.before.strip_prefix("submodule.") ?? continue
+        values.insert(name.strip_suffix(".$field") ?? continue, setting.after)
+    }
+    values
+}

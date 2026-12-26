@@ -1,0 +1,152 @@
+/// Turns a parsed glob into the steps of the regular expression that Node builds from it.
+namespace bskills.utils
+
+/// One step of the matching expression.
+@derive(Eq)
+priv enum GlobNode {
+    Char { value: u32 },
+    /// `?`
+    Any,
+    /// `*`, which needs a character when `at_least_one`.
+    Star { at_least_one: bool },
+    Class { class: GlobClass },
+    /// Matches nothing.
+    Never,
+    /// The text goes on without a dot here.
+    NoDot,
+    /// The whole text is neither `.` nor `..`.
+    NoDotDirs,
+    End,
+    /// One of `options`, once.
+    One { options: Vec<Vec<GlobNode>> },
+    /// `options` any number of times, also none.
+    Many { options: Vec<Vec<GlobNode>> },
+    /// None of `options` matches from here.
+    NotAhead { options: Vec<Vec<GlobNode>> },
+}
+
+/// Where a list of parts stands in the pattern.
+@derive(Copy)
+priv struct GlobPlace {
+    at_start: bool,
+    at_end: bool,
+    /// Whether the list is an option of a `!(..)`.
+    in_negation: bool,
+    /// Whether a wildcard may match a dot at the start.
+    allow_dot: bool,
+}
+
+priv fn compile_glob_parts(parts: [GlobPart], place: GlobPlace) -> Vec<GlobNode> {
+    let nodes: Vec<GlobNode> = []
+    let only_text = parts.all({ part => part is .Text { .. } })
+    let only_negations = true
+    for i in 0..parts.len() {
+        let inner = GlobPlace {
+            at_start: place.at_start && only_negations,
+            at_end: place.at_end && i == parts.len() - 1,
+            in_negation: false,
+            allow_dot: place.allow_dot,
+        }
+        match parts[i] {
+            .Text { text } => {
+                push_text_nodes(mut nodes, text, place.at_start && place.at_end && only_text)
+                only_negations = false
+            }
+            .Unclosed { text } => {
+                nodes.append_move(compile_glob_parts([.Text { text: text.clone() }], inner))
+                only_negations = false
+            }
+            .Group { group } => {
+                nodes.append_move(compile_group(group, inner))
+                if !(group.kind is .Not) { only_negations = false }
+            }
+        }
+    }
+    let guarded: Vec<GlobNode> = []
+    if place.at_start && start_guard(parts, nodes, place.allow_dot) is .Some(guard) { guarded.push(guard.clone()) }
+    guarded.append_move(move nodes)
+    if place.in_negation { guarded.push(.End) }
+    guarded
+}
+
+/// What keeps a wildcard at the start from matching a leading dot, or the names `.` and `..`.
+priv fn start_guard(parts: [GlobPart], nodes: [GlobNode], allow_dot: bool) -> Option<GlobNode> {
+    if parts.len() == 0 || !(parts[0] is .Text { .. }) { return .None }
+    if parts == [GlobPart.Text { text: "." }] || parts == [GlobPart.Text { text: ".." }] { return .None }
+    let dots: u64 = 0
+    while dots < nodes.len() && nodes[dots] is .Char { value: '.' } { dots += 1 }
+    if dots > 2 || dots == nodes.len() || !is_wildcard(nodes[dots]) { return .None }
+    if dots > 0 || allow_dot { .Some(.NoDotDirs) } else { .Some(.NoDot) }
+}
+
+priv fn compile_group(group: GlobGroup, place: GlobPlace) -> Vec<GlobNode> {
+    if group.kind is .Not { return compile_negation(group, place) }
+    let options = compile_options(group, place, place.allow_dot)
+    if options.len() == 0 && place.at_start && place.at_end {
+        // An empty group alone is its own text.
+        return [.Char { value: c } for c in scalars_of(glob_text([.Group { group: group.clone() }]))]
+    }
+    let nodes: Vec<GlobNode> = [.One { options: options.clone() }]
+    if group.kind is .AnyTimes | .AtLeastOnce {
+        // Only the first round stands at the start, so later rounds may match a dot.
+        nodes.push(.Many { options: if place.allow_dot { options } else { compile_options(group, place, true) } })
+    }
+    if group.kind is .Optional | .AnyTimes { [.One { options: [nodes, []] }] } else { nodes }
+}
+
+/// A `!(..)`: any text, unless one of the options matches it.
+priv fn compile_negation(group: GlobGroup, place: GlobPlace) -> Vec<GlobNode> {
+    let nodes: Vec<GlobNode> = if group.is_empty { [] } else { [.NotAhead { options: compile_options(group, place, place.allow_dot) }] }
+    if place.at_start && !place.allow_dot { nodes.push(.NoDot) }
+    nodes.push(.Star { at_least_one: group.is_empty })
+    nodes
+}
+
+priv fn compile_options(group: GlobGroup, place: GlobPlace, allow_dot: bool) -> Vec<Vec<GlobNode>> {
+    let is_negation = group.kind is .Not
+    let out: Vec<Vec<GlobNode>> = []
+    for option in group.options {
+        let nodes = compile_glob_parts(option.parts, GlobPlace {
+            at_start: place.at_start && option.can_start,
+            at_end: place.at_end || is_negation,
+            in_negation: is_negation,
+            allow_dot,
+        })
+        // A group that is the whole pattern does not match the empty text.
+        if nodes.len() > 0 || !(place.at_start && place.at_end) { out.push(move nodes) }
+    }
+    out
+}
+
+/// Appends the nodes of a text without groups.
+priv fn push_text_nodes(mut nodes: Vec<GlobNode>, text: str, star_needs_text: bool) {
+    let p = scalars_of(text)
+    let only_stars = p.all({ c => c == '*' })
+    let i: u64 = 0
+    while i < p.len() {
+        if p[i] == '*' {
+            if i == 0 || p[i - 1] != '*' || !(nodes.len() > 0 && nodes[nodes.len() - 1] is .Star { .. }) {
+                nodes.push(.Star { at_least_one: star_needs_text && only_stars })
+            }
+            i += 1
+        } else if p[i] == '?' {
+            nodes.push(.Any)
+            i += 1
+        } else if p[i] == '[' && parse_glob_class(p, i) is .Some(class) {
+            i = class.end
+            nodes.push(class.node.clone())
+        } else {
+            nodes.push(.Char { value: p[i] })
+            i += 1
+        }
+    }
+}
+
+/// Whether Node's expression for `node` starts with a bracket, which is how it finds a wildcard.
+priv fn is_wildcard(node: GlobNode) -> bool {
+    match node {
+        .Any | .Star { .. } => true,
+        .Class { class } => !(class.graph && class.ranges.len() > 0),
+        _ => false,
+    }
+}

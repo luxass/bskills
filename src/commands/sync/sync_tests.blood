@@ -92,7 +92,7 @@ test "configured agents: syncs with the allowed host and an excluded universal a
             assert run.out.contains("Agent detected")
             assert std.sys.Fs.read_text("$cwd/.agents/skills/demo/SKILL.md")? == std.sys.Fs.read_text("$cwd/node_modules/lib/skills/demo/SKILL.md")?
             let entry = locked(cwd, "demo")?
-            assert entry.source == "lib" && entry.source_type == "node_modules"
+            assert entry.source == "lib" && entry.source_type == .NodeModules
             assert entry.version == .Some("1.0.0")
             assert entry.skill_path == .Some("skills/demo/SKILL.md")
         }
@@ -289,7 +289,7 @@ test "cleanup: preserves synced files when root package.json becomes invalid" {
             "$project/.agents/skills/helper/SKILL.md", "$project/.claude/skills/helper/SKILL.md", "$source/skills/helper/SKILL.md",
             "$project/skills-lock.json", gitignore.clone(),
         ]
-        assert locked(project, "helper")?.source_type == "node_modules"
+        assert locked(project, "helper")?.source_type == .NodeModules
         assert std.sys.Fs.read_text(gitignore)?.contains("/.claude/skills/helper")
         let before = snapshot_of(files)
         let manifest = "$project/package.json"
@@ -932,7 +932,7 @@ test "does not let a colliding remote request overwrite a stale skill replaced d
         assert std.sys.Fs.read_text("$project/.agents/skills/gone/SKILL.md")? == mine
         assert locked_json(project, "gone")? == replacement
         let entry = locked(project, "safe-remote")?
-        assert entry.source == "https://git.example.com/repo.git" && entry.source_type == "git"
+        assert entry.source == "https://git.example.com/repo.git" && entry.source_type == .Git
         assert entry.via == .Some(".")
     }
 }
@@ -953,7 +953,7 @@ test "keeps lock entries added by another process while sync prunes" {
         ctx.load_config([])?
         let plan = ctx.plan_sync(options)?
         bskills.lock.add_to_local_lock(project, [bskills.lock.NamedLocalEntry {
-            name: "other", entry: bskills.lock.LocalLockEntry { source: "org/other", source_type: "github", computed_hash: "hash-other" },
+            name: "other", entry: bskills.lock.LocalLockEntry { source: "org/other", source_type: .Github, computed_hash: "hash-other" },
         }])?
         assert ctx.apply_sync(plan, options)? == 0
         assert !has_locked(project, "gone")?

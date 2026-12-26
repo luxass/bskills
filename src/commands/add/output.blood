@@ -89,7 +89,7 @@ pub fn Context.copy_result_lines(ctx: Context, skill: str, results: Vec<TargetIn
     let paths: Vec<str> = []
     let skipped: Vec<str> = []
     for r in results {
-        if r.result.missing_agent_project_directory { skipped.push(r.agent_name()); continue }
+        if r.result.status == .AgentNotInProject { skipped.push(r.agent_name()); continue }
         let short = bskills.ui.shorten_path(r.result.path, ctx.host.cwd)
         if !paths.contains(short) { paths.push(short) }
     }
@@ -109,9 +109,9 @@ pub fn result_lines(palette: bskills.ui.Palette, results: Vec<TargetInstallResul
     let skipped: Vec<str> = []
     for r in results {
         let name = r.agent_name()
-        if r.result.skipped {
-            if r.result.missing_agent_project_directory && linked.contains(name) { skipped.push(name) }
-        } else if r.result.symlink_failed { copied.push(name) } else if !universal.contains(name) { symlinked.push(name) }
+        if r.result.is_skipped() {
+            if r.result.status == .AgentNotInProject && linked.contains(name) { skipped.push(name) }
+        } else if r.result.status == .CopiedInsteadOfLinked { copied.push(name) } else if !universal.contains(name) { symlinked.push(name) }
     }
     joined_lines([
         labeled_line(palette, palette.green("universal"), palette.green(":"), [name.clone() for name in universal if !failed.contains(name)]),
@@ -170,19 +170,19 @@ priv fn print_skill_entries(console: bskills.ui.Console, entries: Vec<SkillListE
 pub fn Context.report_install_results(ctx: Context, results: Vec<TargetInstallResult>, agents: Vec<str>, global: bool) -> u8
     needs { std.sys.Env, std.sys.Stdio } {
     let palette = ctx.console.palette
-    let installed: Vec<TargetInstallResult> = [r.clone() for r in results if r.result.success]
-    let failed: Vec<TargetInstallResult> = [r.clone() for r in results if !r.result.success]
+    let installed: Vec<TargetInstallResult> = [r.clone() for r in results if r.result.succeeded()]
+    let failed: Vec<TargetInstallResult> = [r.clone() for r in results if !r.result.succeeded()]
     if installed.len() > 0 {
         let names: Vec<str> = []
         for r in installed { if !names.contains(r.skill) { names.push(r.skill.clone()) } }
         let lines = ctx.installed_lines(names, installed, failed, agents, global)
         let title = palette.green("Installed ${bskills.ui.pluralize(names.len(), "skill")}")
-        ctx.console.log_success(bskills.ui.rail_section(title, std.text.join(lines, "\n")))
+        ctx.console.log_success(bskills.ui.titled_section(title, std.text.join(lines, "\n")))
 
         let copied: Vec<str> = []
         for r in installed {
             let name = r.agent_name()
-            if r.result.mode == .Symlink && r.result.symlink_failed && !copied.contains(name) { copied.push(name) }
+            if r.result.mode == .Symlink && r.result.status == .CopiedInsteadOfLinked && !copied.contains(name) { copied.push(name) }
         }
         if copied.len() > 0 {
             ctx.console.log_warn("${palette.yellow("Symlinks failed for: ${bskills.ui.format_list(copied)}")}\n${palette.dim("Files were copied instead. On Windows, enable Developer Mode for symlink support.")}")
@@ -190,7 +190,7 @@ pub fn Context.report_install_results(ctx: Context, results: Vec<TargetInstallRe
     }
     if failed.len() == 0 { return 0 }
     let lines: Vec<str> = [palette.red("Failed to install ${failed.len()}")]
-    for r in failed { lines.push("${palette.red("✗")} ${r.skill} → ${r.agent_name()}: ${palette.dim(r.result.error.clone() ?? "")}") }
+    for r in failed { lines.push("${palette.red("✗")} ${r.skill} → ${r.agent_name()}: ${palette.dim(r.result.error() ?? "")}") }
     ctx.console.log_error(std.text.join(lines, "\n"))
     1
 }
@@ -266,9 +266,9 @@ priv fn Context.installed_lines(ctx: Context, names: Vec<str>, installed: Vec<Ta
 pub fn Context.ignore_installed_skills(ctx: Context, installed: Vec<TargetInstallResult>) needs { std.sys.Fs, std.sys.Stdio } {
     let written: Vec<str> = []
     for r in installed {
-        if !r.result.success { continue }
+        if !r.result.succeeded() { continue }
         if r.result.canonical_path is .Some(path) { written.push(path.clone()) }
-        if !r.result.skipped { written.push(r.result.path.clone()) }
+        if !r.result.is_skipped() { written.push(r.result.path.clone()) }
     }
     ctx.ignore_skill_paths(written)
 }

@@ -1,0 +1,41 @@
+namespace bskills.skills
+
+test "renames a skill whose closing delimiter has trailing whitespace" {
+    let renamed = set_frontmatter_name("---\r\nname: alpha\r\ndescription: d\r\n---  \t\r\n# Body\r\n", "beta")
+    assert renamed == "---\r\nname: beta\r\ndescription: d\r\n---  \t\r\n# Body\r\n"
+    let (data, content) = parsed(renamed)?
+    assert data == "{\"name\":\"beta\",\"description\":\"d\"}"
+    assert content == "# Body\r\n"
+}
+
+test "updates a quoted name key without touching comments, nested names or the body" {
+    let renamed = set_frontmatter_name("---\r\n\"name\": alpha # original\r\nmetadata:\r\n  name: nested\r\n---\r\n# Body\r\n", "beta")
+    assert renamed == "---\r\n\"name\": beta # original\r\nmetadata:\r\n  name: nested\r\n---\r\n# Body\r\n"
+    assert (parse_frontmatter(renamed)?.text("name") ?? "") == "beta"
+}
+
+test "keeps the next key on its own line when replacing a folded name" {
+    let (data, _) = parsed(set_frontmatter_name("---\n  name: >-\n    alpha\n  description: d\n---\n", "true"))?
+    assert data == "{\"name\":\"true\",\"description\":\"d\"}"
+}
+
+test "fills an empty name before its inline comment" {
+    assert set_frontmatter_name("---\nname: # placeholder\n---\n", "beta") == "---\nname: beta # placeholder\n---\n"
+}
+
+test "keeps long space-separated names on a single line" {
+    let long_name = "${"word ".repeat(24)}word"
+    let renamed = set_frontmatter_name("---\nname: alpha\ndescription: d\n---\n", long_name)
+    assert renamed == "---\nname: ${long_name}\ndescription: d\n---\n"
+}
+
+test "adds a missing name first" {
+    assert set_frontmatter_name("---\ndescription: d\n---\n", "beta") == "---\nname: beta\ndescription: d\n---\n"
+}
+
+test "a new name stays a string in YAML" {
+    for name in ["12", "null", "~", "- x", "a: b", "a #b", "it's", "\"q\"", "%a", "", "\x1bx", "1e5"] {
+        let renamed = set_frontmatter_name("---\nname: alpha\n---\n", name)
+        assert (parse_frontmatter(renamed)?.text("name") ?? "missing") == name
+    }
+}

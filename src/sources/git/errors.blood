@@ -1,0 +1,59 @@
+/// What a failed clone means, read from git's messages, and how to tell the user.
+namespace bskills.sources
+
+/// Whether git says that the remote does not have the requested ref.
+pub fn is_missing_ref_error(message: str) -> bool {
+    let lower = message.lower()
+    if lower.contains("couldn't find remote ref") || lower.contains("upload-pack: not our ref") { return true }
+    lower.lines().any({ line => cut(line, "remote branch ").after.contains(" not found in upstream origin") })
+}
+
+priv fn is_github_sso_auth_error(message: str) -> bool {
+    let lower = message.lower()
+    for part in ["saml sso", "enforced sso", "enabled or enforced saml", "re-authorize the oauth application"] {
+        if lower.contains(part) { return true }
+    }
+    false
+}
+
+priv fn is_auth_failure(message: str) -> bool {
+    for part in [
+        "Authentication failed", "could not read Username", "Permission denied", "Repository not found",
+        "requested URL returned error: 403",
+    ] {
+        if message.contains(part) { return true }
+    }
+    is_github_sso_auth_error(message)
+}
+
+priv fn clone_failed(url: str, detail: str) -> bskills.core.Diag {
+    let shown = format_submodule_warning_url(url)
+    if detail.starts_with("spawn git ENOENT") {
+        return bskills.core.Diag {
+            code: "SKILLS_GIT_CLONE_FAILED",
+            why: "Failed to clone $shown: Git was not found.",
+            fix: "Install Git or add it to your PATH, then run `git --version` to verify.",
+        }
+    }
+    bskills.core.diag("SKILLS_GIT_CLONE_FAILED", "Failed to clone $shown: $detail")
+}
+
+priv fn clone_timed_out() -> bskills.core.Diag needs { std.sys.Env } {
+    bskills.core.Diag {
+        code: "SKILLS_GIT_CLONE_TIMEOUT",
+        why: "Clone timed out after ${(clone_timeout_ms() + 500) / 1000}s. Common causes:\n  - Large repository: raise the timeout with SKILLS_CLONE_TIMEOUT_MS=600000 (10m)\n  - Slow network: retry, or clone manually and pass the local path to 'skills add'\n  - Private repo without credentials: ensure auth is configured\n      - For SSH: ssh-add -l (to check loaded keys)\n      - For HTTPS: gh auth status (if using GitHub CLI)",
+    }
+}
+
+priv fn auth_failed(url: str, remote: Option<GitHubRemote>, message: str) -> bskills.core.Diag {
+    let shown = format_submodule_warning_url(url)
+    let .Some(repo) = remote else {
+        return bskills.core.diag("SKILLS_GIT_AUTH_FAILED", "Could not access $shown.\n  - Check the repository URL. The repository may have been renamed or deleted.\n  - For private repos, ensure you have access\n  - For SSH: Check your keys with 'ssh -T git@github.com'\n  - For HTTPS: Run 'gh auth login' or configure git credentials")
+    }
+    let ssh_url = repo.ssh_url()
+    let checks = "gh auth status -h ${repo.host} or ssh -T git@${repo.host}"
+    if is_github_sso_auth_error(message) {
+        return bskills.core.diag("SKILLS_GIT_SAML_SSO_BLOCKED", "GitHub blocked HTTPS access to $shown because the organization enforces SAML SSO.\n  skills tried your existing git credentials and available fallbacks, but none succeeded.\n  - Re-authorize your GitHub credentials/app for that org's SSO policy\n  - Or rerun with SSH: bskills add $ssh_url\n  - Verify access with: $checks")
+    }
+    bskills.core.diag("SKILLS_GIT_AUTH_FAILED", "Could not access $shown.\n  - Check the repository URL. The repository may have been renamed or deleted.\n  - For private repos, ensure you have access\n  - Retry with SSH: bskills add $ssh_url\n  - Check access with: $checks")
+}

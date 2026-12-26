@@ -1,0 +1,32 @@
+/// Remembers what GitHub said about repositories during one operation.
+namespace bskills.sources
+
+/// Repository lookups that one operation has made. Names that differ only by case share an entry.
+pub struct GitHubRepoInfoCache {
+    priv entries: Map<str, GitHubRepoInfo>,
+}
+
+pub fn GitHubRepoInfoCache.new() -> GitHubRepoInfoCache { GitHubRepoInfoCache { entries: Map.new() } }
+
+/// Whether `owner/repo` is private, or `None` when unknown.
+/// `fetch` is [[GitHubApi.fetch_repo_info]].
+pub fn GitHubRepoInfoCache.is_private(
+    mut cache: GitHubRepoInfoCache, owner: str, repo: str, fetch: str -> Option<GitHubRepoInfo> from {},
+) -> Option<bool> {
+    let info = cache.lookup(owner, repo, fetch) ?? return .None
+    info.private
+}
+
+/// What GitHub says about `owner/repo`, from `cache` or from `fetch`, or `None` for a bad name.
+/// Unknown answers are not kept, so that a passing failure can be retried.
+pub fn GitHubRepoInfoCache.lookup(
+    mut cache: GitHubRepoInfoCache, owner: str, repo: str, fetch: str -> Option<GitHubRepoInfo> from {},
+) -> Option<GitHubRepoInfo> {
+    let slug = "$owner/$repo"
+    if !is_github_full_name(slug) { return .None }
+    let key = slug.ascii_lower_str()
+    if cache.entries.get_cloned(key) is .Some(known) { return .Some(known) }
+    let info = fetch(slug) ?? return .None
+    if info.private is .Some(_) { cache.entries.insert(key, info.clone()) }
+    .Some(info)
+}

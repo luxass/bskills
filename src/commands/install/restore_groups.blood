@@ -11,7 +11,7 @@ pub struct RestoreGroup {
     priv pinned: bool,
     priv git_ref: Option<str>,
     priv mode: bskills.agents.InstallMode,
-    priv source_type: str,
+    priv source_type: bskills.lock.LockedSourceType,
     priv subagents: Vec<str>,
     priv entries: Vec<bskills.lock.NamedLocalEntry>,
 }
@@ -39,7 +39,7 @@ pub fn RestoreGroup.entry(group: RestoreGroup, name: str) -> Option<bskills.lock
 priv fn restore_group_of(item: bskills.lock.NamedLocalEntry, override_mode: Option<bskills.agents.InstallMode>) -> Option<RestoreGroup> {
     let entry = item.entry
     let commit = entry.commit ?? ""
-    let is_download = entry.source_type == "download"
+    let is_download = entry.source_type is .Download
     let source = if is_download { entry.source_url.clone() } else { UpdateSource.of_local(entry).local_clone_source() }
     let address = source ?? ""
     if address == "" { return .None }
@@ -49,7 +49,7 @@ priv fn restore_group_of(item: bskills.lock.NamedLocalEntry, override_mode: Opti
     let subagents = entry.subagents.clone() ?? []
     let ref_key = if !pinned { "" } else if entry.git_ref is .Some(git_ref) { "#${git_ref}" } else { "HEAD" }
     .Some(RestoreGroup {
-        key: std.text.join([mode.id().clone(), entry.source_type.clone(), address.clone(), ref_key, std.text.join(subagents, "\u{1}")], "\u{0}"),
+        key: std.text.join([mode.id().clone(), entry.source_type.id(), address.clone(), ref_key, std.text.join(subagents, "\u{1}")], "\u{0}"),
         source: address, pinned, git_ref: entry.git_ref.clone(), mode, source_type: entry.source_type.clone(), subagents, entries: [item.clone()],
     })
 }
@@ -58,7 +58,7 @@ priv fn restore_group_of(item: bskills.lock.NamedLocalEntry, override_mode: Opti
 /// must be searched.
 priv fn RestoreGroup.locked_paths(group: RestoreGroup) -> Vec<str> {
     let paths: Vec<str> = []
-    if group.source_type == "well-known" { return paths }
+    if group.source_type is .WellKnown { return paths }
     for item in group.entries {
         let path = (item.entry.skill_path ?? "").clone()
         if path == "" { return [] }
@@ -68,7 +68,7 @@ priv fn RestoreGroup.locked_paths(group: RestoreGroup) -> Vec<str> {
 }
 
 pub fn Context.restore_request(ctx: Context, group: RestoreGroup) -> SourceRequest needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
-    let is_download = group.source_type == "download"
+    let is_download = group.source_type is .Download
     let paths = group.locked_paths()
     SourceRequest {
         parsed: if is_download { bskills.core.ParsedSource { kind: .Download, url: group.source.clone() } } else { bskills.sources.parse_source(group.source)? },

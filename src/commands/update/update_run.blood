@@ -238,15 +238,12 @@ pub struct LockedSkill {
 
 pub fn LockedSkill.source_name(locked: LockedSkill) -> str { locked.skill_name.clone() ?? locked.name.clone() }
 
-pub fn LockedSkill.is_git(locked: LockedSkill) -> bool {
-    let kind = locked.source.source_type
-    kind == "github" || kind == "gitlab" || kind == "git"
-}
+pub fn LockedSkill.is_git(locked: LockedSkill) -> bool { locked.source.source_type.is_git() }
 
 /// Names the repository and ref that the skill follows.
 pub fn LockedSkill.tracked_source_key(locked: LockedSkill) -> str {
     let source = locked.source
-    "${source.source_type}\n${if source.source_url != "" { source.source_url } else { source.source }}\n${source.git_ref.clone() ?? ""}"
+    "${source.source_type.id()}\n${if source.source_url != "" { source.source_url } else { source.source }}\n${source.git_ref.clone() ?? ""}"
 }
 
 priv fn locked_skill_of(lock: bskills.lock.LockDocument, name: str, global: bool) -> Option<LockedSkill> {
@@ -371,7 +368,7 @@ pub fn LockedSkill.named(locked: LockedSkill, source: SourceSkill) -> SourceSkil
 /// What writing one skill to its agents gave.
 pub fn target_outcome(results: Vec<TargetInstallResult>) -> InstallOutcome {
     InstallOutcome {
-        ok: results.any({ r => r.result.success }),
-        failed: ["${r.agent_name()}: ${r.result.error.clone() ?? "Unknown error"}" for r in results if !r.result.success],
+        ok: results.any({ r => r.result.succeeded() }),
+        failed: ["${r.agent_name()}: ${r.result.error() ?? "Unknown error"}" for r in results if !r.result.succeeded()],
     }
 }

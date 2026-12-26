@@ -1,0 +1,48 @@
+/// The `sourceType` of a lock entry.
+namespace bskills.lock
+
+/// Where a locked skill came from.
+@derive(Eq, Show)
+pub enum LockedSourceType {
+    Github,
+    Gitlab,
+    Git,
+    Local,
+    WellKnown,
+    Download,
+    /// An npm package of the project.
+    NodeModules,
+    /// A text that only another version of the CLI knows, kept so that a rewrite does not lose it.
+    /// Empty when the entry has no `sourceType`.
+    Other(str),
+}
+
+priv const KNOWN_SOURCE_TYPES: [LockedSourceType; 7] = [.Github, .Gitlab, .Git, .Local, .WellKnown, .Download, .NodeModules]
+
+/// The source type that lock files call `id`.
+pub fn LockedSourceType.from_id(id: str) -> LockedSourceType {
+    for known in KNOWN_SOURCE_TYPES {
+        if known.id() == id { return known.clone() }
+    }
+    .Other(id.clone())
+}
+
+/// The source type to lock for a skill from a source of the kind `kind`.
+pub fn LockedSourceType.from_source(kind: bskills.core.SourceType) -> LockedSourceType { LockedSourceType.from_id(kind.id()) }
+
+/// The name that lock files and `--json` output use.
+pub fn LockedSourceType.id(source_type: LockedSourceType) -> str {
+    match source_type {
+        .Github => bskills.core.SourceType.Github.id(),
+        .Gitlab => bskills.core.SourceType.Gitlab.id(),
+        .Git => bskills.core.SourceType.Git.id(),
+        .Local => bskills.core.SourceType.Local.id(),
+        .WellKnown => bskills.core.SourceType.WellKnown.id(),
+        .Download => bskills.core.SourceType.Download.id(),
+        .NodeModules => "node_modules",
+        .Other(id) => id.clone(),
+    }
+}
+
+/// Whether the skill came from a Git repository.
+pub fn LockedSourceType.is_git(source_type: LockedSourceType) -> bool { source_type is .Github | .Gitlab | .Git }

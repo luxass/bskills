@@ -1,0 +1,81 @@
+/// The caller's tokens for private repositories: which one a URL may get, and how git gets it without
+/// writing it to disk.
+namespace bskills.sources
+
+/// An authorization header for one origin, passed to git through its environment.
+priv struct TokenAuth {
+    priv token: str,
+    priv encoded: str,
+    priv env: Vec<(str, str)>,
+}
+
+/// The caller's token for `url`, when it is an HTTPS URL on GitHub or GitLab without credentials.
+/// The token goes only to that origin, and never into the URL that git stores.
+priv fn resolve_token_auth(url: str) -> Option<TokenAuth> needs { std.sys.Env } {
+    if has_ambiguous_url_char(url) { return .None }
+    let parsed = std.url.parse(url) ?? return .None
+    if parsed.scheme != "https" || parsed.userinfo != "" { return .None }
+
+    let origin = parsed.origin()
+    let (user, token) = login_for_origin(origin) ?? return .None
+    let count = caller_config_count() ?? return .None
+    if caller_git_config(count).any({ entry => is_extra_header_for_origin(entry.key, origin) }) { return .None }
+    let encoded = std.enc.base64_str("$user:$token", .Standard)
+    .Some(TokenAuth {
+        env: [
+            ("GIT_CONFIG_COUNT", "${count + 1}"),
+            ("GIT_CONFIG_KEY_$count", "http.$origin/.extraheader"),
+            ("GIT_CONFIG_VALUE_$count", "AUTHORIZATION: basic $encoded"),
+        ],
+        token,
+        encoded,
+    })
+}
+
+/// The user name and token for `origin`, from the first variable that is set.
+priv fn login_for_origin(origin: str) -> Option<(str, str)> needs { std.sys.Env } {
+    let logins: Vec<(str, str)> = if origin == "https://${github_host().lower()}" {
+        [("x-access-token", "GITHUB_TOKEN"), ("x-access-token", "GH_TOKEN")]
+    } else if gitlab_origin() == .Some(origin.clone()) {
+        [("oauth2", "GITLAB_TOKEN"), ("gitlab-ci-token", "CI_JOB_TOKEN")]
+    } else {
+        []
+    }
+    for (user, variable) in logins {
+        let token = trimmed_var(variable)
+        if token != "" { return .Some((user.clone(), token)) }
+    }
+    .None
+}
+
+priv fn trimmed_var(name: str) -> str needs { std.sys.Env } { (std.sys.Env.var(name) ?? "").trim() }
+
+/// The only origin that may get a GitLab token, or `None` when `CI_SERVER_URL` is not a plain HTTPS
+/// URL.
+priv fn gitlab_origin() -> Option<str> needs { std.sys.Env } {
+    let server = trimmed_var("CI_SERVER_URL")
+    if server == "" { return .Some("https://gitlab.com") }
+    if has_ambiguous_url_char(server) { return .None }
+    let url = std.url.parse(server) ?? return .None
+    if url.scheme != "https" || url.userinfo != "" || (url.query ?? "") != "" || (url.fragment ?? "") != "" { return .None }
+    .Some(url.origin())
+}
+
+/// Whether the caller's config already sends a header to `origin`, which must win over the token.
+priv fn is_extra_header_for_origin(key: str, origin: str) -> bool {
+    let lower = key.lower()
+    lower == "http.extraheader" || lower == "http.$origin/.extraheader" || lower == "http.$origin.extraheader"
+}
+
+priv fn token_env(auth: Option<TokenAuth>) -> Vec<(str, str)> { if auth is .Some(found) { found.env.clone() } else { [] } }
+
+/// `text` from git without terminal escapes, the token, or the credentials in `url`.
+priv fn redact_git_output(text: str, url: str, auth: Option<TokenAuth>) -> str {
+    let out = bskills.skills.strip_terminal_escapes(text)
+    if auth is .Some(found) { out = out.replace(found.encoded, "[REDACTED]").replace(found.token, "[REDACTED]") }
+    if userinfo_span(url) is .Some((from, to)) {
+        // `git@` is how every SSH remote starts, and no secret.
+        if to - from > 1 && url[from..to] != "git@" { out = out.replace(url[from..to], "") }
+    }
+    out
+}

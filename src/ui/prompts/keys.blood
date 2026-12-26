@@ -1,0 +1,92 @@
+/// Turns the bytes that a terminal sends into keys.
+namespace bskills.ui
+
+/// One key press.
+@derive(Eq, Show)
+pub enum Key {
+    Up,
+    Down,
+    Left,
+    Right,
+    Enter,
+    Space,
+    Backspace,
+    Escape,
+    /// Ctrl with a lower-case letter.
+    Ctrl { letter: str },
+    /// One printable character.
+    Text { text: str },
+    /// A key that no prompt uses.
+    Other,
+}
+
+/// What each key sends, for tests that script a prompt through standard input.
+pub const KEY_UP: str = "\x1b[A"
+pub const KEY_DOWN: str = "\x1b[B"
+pub const KEY_RIGHT: str = "\x1b[C"
+pub const KEY_LEFT: str = "\x1b[D"
+pub const KEY_ENTER: str = "\r"
+pub const KEY_SPACE: str = " "
+pub const KEY_BACKSPACE: str = "\x7f"
+pub const KEY_ESCAPE: str = "\x1b"
+pub const KEY_CTRL_A: str = "\x01"
+pub const KEY_CTRL_C: str = "\x03"
+pub const KEY_CTRL_N: str = "\x0e"
+pub const KEY_CTRL_P: str = "\x10"
+
+/// A key and how many bytes it took.
+@derive(Eq, Show)
+priv struct DecodedKey {
+    key: Key,
+    size: u64,
+}
+
+/// The key that `bytes` start with, or `.None` when its last bytes have not arrived. An escape byte
+/// with nothing behind it is the Escape key, because a terminal sends a sequence in one piece.
+priv fn decode_key(bytes: [u8]) -> Option<DecodedKey> {
+    if bytes.len() == 0 { return .None }
+    match bytes[0] {
+        0x1b => .Some(decode_escape(bytes)),
+        '\r' | '\n' => .Some(DecodedKey { key: .Enter, size: 1 }),
+        ' ' => .Some(DecodedKey { key: .Space, size: 1 }),
+        0x7f | 0x08 => .Some(DecodedKey { key: .Backspace, size: 1 }),
+        first if first > 0 && first < 0x1b => .Some(DecodedKey { key: .Ctrl(std.text.from_scalar(first.to_u32() + 0x60)), size: 1 }),
+        first if first < 0x20 => .Some(DecodedKey { key: .Other, size: 1 }),
+        _ => decode_text(bytes),
+    }
+}
+
+priv fn decode_text(bytes: [u8]) -> Option<DecodedKey> {
+    let first = bytes[0]
+    let size: u64 = if first < 0x80 { 1 } else if first < 0xe0 { 2 } else if first < 0xf0 { 3 } else { 4 }
+    if bytes.len() < size { return .None }
+    let text = std.text.from_utf8_slice(bytes[..size]) catch {
+        std.Malformed { .. } => return .Some(DecodedKey { key: .Other, size: 1 }),
+    }
+    .Some(DecodedKey { key: if is_printable(text) { .Text(text) } else { .Other }, size })
+}
+
+/// Whether `text` has no control character and no line or paragraph separator.
+priv fn is_printable(text: str) -> bool {
+    for c in text.chars() {
+        if c < 0x20 || (c >= 0x7f && c < 0xa0) || c == 0x2028 || c == 0x2029 { return false }
+    }
+    true
+}
+
+/// An arrow is `ESC [ A` or `ESC O A`, with modifiers between; anything else is not used.
+priv fn decode_escape(bytes: [u8]) -> DecodedKey {
+    if bytes.len() == 1 || bytes[1] == 0x1b { return DecodedKey { key: .Escape, size: 1 } }
+    if bytes[1] != '[' && bytes[1] != 'O' { return DecodedKey { key: .Other, size: 2 } }
+    let end: u64 = 2
+    while end < bytes.len() && bytes[end] >= 0x20 && bytes[end] < 0x40 { end += 1 }
+    if end == bytes.len() { return DecodedKey { key: .Other, size: end } }
+    let key: Key = match bytes[end] {
+        'A' => .Up,
+        'B' => .Down,
+        'C' => .Right,
+        'D' => .Left,
+        _ => .Other,
+    }
+    DecodedKey { key, size: end + 1 }
+}

@@ -1,0 +1,32 @@
+namespace bskills.ui
+
+/// Every key in `text`.
+priv fn keys_of(text: str) -> Vec<Key> {
+    let bytes: Vec<u8> = [text.byte(i) for i in 0..text.len()]
+    let keys: Vec<Key> = []
+    let at: u64 = 0
+    while decode_key(bytes[at..]) is .Some(found) {
+        keys.push(found.key.clone())
+        at += found.size
+    }
+    keys
+}
+
+test "decodes the keys that prompts use" {
+    assert keys_of("\x1b[A\x1b[B\x1b[C\x1b[D") == [.Up, .Down, .Right, .Left]
+    assert keys_of("\x1bOA\x1b[1;5B") == [.Up, .Down]
+    assert keys_of("\r\n \x7f\x08") == [.Enter, .Enter, .Space, .Backspace, .Backspace]
+    assert keys_of("\x01\x03\x0e\x10") == [.Ctrl { letter: "a" }, .Ctrl { letter: "c" }, .Ctrl { letter: "n" }, .Ctrl { letter: "p" }]
+    assert keys_of("a中😀") == [.Text { text: "a" }, .Text { text: "中" }, .Text { text: "😀" }]
+}
+
+test "an escape byte alone is the Escape key, and other sequences are one unused key" {
+    assert keys_of("\x1b") == [.Escape]
+    assert keys_of("\x1b[3~x") == [.Other, .Text { text: "x" }]
+    assert keys_of("\x1bb") == [.Other]
+    assert keys_of("\u{9b}\u{2028}") == [.Other, .Other]
+}
+
+test "waits for the rest of a character" {
+    assert decode_key([0xe4, 0xb8]) == .None
+}

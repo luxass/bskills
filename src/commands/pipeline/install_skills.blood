@@ -33,7 +33,7 @@ pub struct TargetInstallResult {
 pub fn TargetInstallResult.agent_name(r: TargetInstallResult) -> str { r.target.display_name() }
 
 /// The target's folder is the source itself, so nothing was written.
-priv fn is_source_itself(result: bskills.agents.InstallResult) -> bool { result.skipped && !result.missing_agent_project_directory }
+priv fn is_source_itself(result: bskills.agents.InstallResult) -> bool { result.status == .SourceInPlace }
 
 /// A skill that was installed, with its `computedHash`.
 @derive(Eq)
@@ -107,7 +107,7 @@ priv fn Context.install_skill_to_targets(ctx: Context, source: SourceSkill, plac
             ..options_of[i].clone()
         })
         for warning in result.warnings { ctx.console.warn(warning) }
-        if result.success && !is_source_itself(result) {
+        if result.succeeded() && !is_source_itself(result) {
             if result.canonical_path is .Some(path) {
                 if !prepared.contains(copy_owner) { prepared.push(copy_owner) }
                 if !renamed_paths.contains(path) { renamed_paths.push(path.clone()) }
@@ -135,7 +135,7 @@ priv fn rename_installed(path: str, name: str) needs { std.sys.Fs } fails { std.
 pub fn locked_subagents(results: Vec<TargetInstallResult>, skill_name: str) -> Vec<str> {
     let subagents: Vec<str> = []
     for r in results {
-        if !r.result.success || r.skill != skill_name || !agent_has(r.target.agent, { spec => spec.has_subagents }) { continue }
+        if !r.result.succeeded() || r.skill != skill_name || !agent_has(r.target.agent, { spec => spec.has_subagents }) { continue }
         let name = r.target.subagent.clone() ?? ""
         if !subagents.contains(name) { subagents.push(name) }
     }
@@ -148,8 +148,8 @@ pub fn Context.collect_installed(ctx: Context, skills: Vec<SourceSkill>, results
     let installed: Vec<InstalledSource> = []
     for source in skills {
         let name = bskills.skills.skill_display_name(source.skill)
-        let at = results.find_index({ r => r.result.success && r.skill == name && (!r.result.skipped || r.result.canonical_path is .Some(_)) })
-        if at is .None { at = results.find_index({ r => r.result.success && r.skill == name }) }
+        let at = results.find_index({ r => r.result.succeeded() && r.skill == name && (!r.result.is_skipped() || r.result.canonical_path is .Some(_)) })
+        if at is .None { at = results.find_index({ r => r.result.succeeded() && r.skill == name }) }
         let .Some(place) = at else { continue }
         let result = results[place].result.clone()
         let hash = if source.content is .WellKnown { .. } {
@@ -188,12 +188,12 @@ pub fn Context.install_fetched(ctx: Context, selected: Vec<SourceSkill>, placeme
 priv fn Context.install_and_collect(ctx: Context, selected: Vec<SourceSkill>, placement: InstallPlacement) -> FetchedInstallOutcome
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let results = ctx.install_to_targets(selected, placement)?
-    let failed: Vec<str> = [failure_line(r) for r in results if !r.result.success]
+    let failed: Vec<str> = [failure_line(r) for r in results if !r.result.succeeded()]
     FetchedInstallOutcome { installed: ctx.collect_installed(selected, results)?, failed }
 }
 
 /// `<skill> → <agent>: <error>`.
-pub fn failure_line(r: TargetInstallResult) -> str { "${r.skill} → ${r.agent_name()}: ${r.result.error.clone() ?? "Unknown error"}" }
+pub fn failure_line(r: TargetInstallResult) -> str { "${r.skill} → ${r.agent_name()}: ${r.result.error() ?? "Unknown error"}" }
 
 /// How [[Context.install_from_source]] installs.
 pub struct SourceInstallOptions {

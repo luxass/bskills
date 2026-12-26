@@ -325,7 +325,7 @@ test "clones a repository once for multiple locked skills, skips unrelated broke
         let lock = bskills.lock.read_local_lock(project)?
         let .Some(alpha) = lock.local_entry("alpha") else { assert false; return }
         let .Some(beta) = lock.local_entry("beta") else { assert false; return }
-        assert alpha.source == "acme/skills" && alpha.source_type == "github"
+        assert alpha.source == "acme/skills" && alpha.source_type == .Github
         assert alpha.commit == .Some(commit.clone()) && beta.commit == .Some(commit.clone())
         assert alpha.git_ref is .None
         assert alpha.skill_path == .Some("skills/alpha/SKILL.md") && beta.skill_path == .Some("skills/beta/SKILL.md")

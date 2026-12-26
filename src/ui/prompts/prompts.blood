@@ -1,0 +1,77 @@
+/// Asks questions in the terminal: the loop of keys and drawings behind each prompt.
+namespace bskills.ui
+
+/// Asks for one of `choices` and answers its value, or `.None` when the user cancels. The cursor
+/// starts at the value `initial`.
+pub fn Console.select(mut console: Console, message: str, choices: Vec<Choice>, initial: str = "") -> Option<str>
+    needs { std.sys.Stdio, std.sys.Tty }
+{
+    let prompt = new_select(message, choices, initial)
+    if console.run_list(mut prompt) { .Some(value_at_cursor(prompt)) } else { .None }
+}
+
+/// Asks for several of `choices`, or answers `.None` when the user cancels. `initial` is ticked at
+/// the start, and `required` refuses an empty answer.
+pub fn Console.multiselect(mut console: Console, message: str, choices: Vec<Choice>, initial: Vec<str> = [], required: bool = true) -> Option<Vec<str>>
+    needs { std.sys.Stdio, std.sys.Tty }
+{
+    let prompt = new_multiselect(message, choices, initial, required)
+    if console.run_list(mut prompt) { .Some(prompt.ticked) } else { .None }
+}
+
+/// Asks a yes-or-no question; `.None` when the user cancels.
+pub fn Console.confirm(mut console: Console, message: str, initial: bool = true) -> Option<bool>
+    needs { std.sys.Stdio, std.sys.Tty }
+{
+    let prompt = new_confirm(message, initial)
+    if console.run_list(mut prompt) { .Some(prompt.cursor == 0) } else { .None }
+}
+
+/// Asks for several items of a long list that can be searched. Answers the locked values and then
+/// the chosen ones, or `.None` when the user cancels.
+pub fn Console.search_multiselect(mut console: Console, options: SearchOptions) -> Option<Vec<str>>
+    needs { std.sys.Stdio, std.sys.Tty }
+{
+    let prompt = new_search_prompt(options)
+    let screen = open_screen()
+    defer close_screen(screen)
+    draw_screen(console, mut screen, search_frame(prompt, console.palette, screen.size))
+    while prompt.status is .Active {
+        if press_search_key(mut prompt, next_key(mut console)) { draw_screen(console, mut screen, search_frame(prompt, console.palette, screen.size)) }
+    }
+    if prompt.status is .Submitted { .Some(search_answer(prompt)) } else { .None }
+}
+
+/// Runs a short list; answers whether the user confirmed it.
+priv fn Console.run_list(mut console: Console, mut prompt: ListPrompt) -> bool needs { std.sys.Stdio, std.sys.Tty } {
+    let screen = open_screen()
+    defer close_screen(screen)
+    console.show_cursor(false)
+    defer console.show_cursor(true)
+    draw_screen(console, mut screen, list_frame(prompt, console.palette, screen.size))
+    while prompt.status is .Active {
+        if press_list_key(mut prompt, next_key(mut console)) { draw_screen(console, mut screen, list_frame(prompt, console.palette, screen.size)) }
+    }
+    prompt.status is .Submitted
+}
+
+/// Keeps `bytes` that a prompt read itself. The next keys come from them.
+pub fn Console.add_input(mut console: Console, bytes: Vec<u8>) { console.unread.append_copy(bytes) }
+
+/// The next key of the input that is already here, or `.None`.
+pub fn Console.take_key(mut console: Console) -> Option<Key> {
+    let .Some(found) = decode_key(console.unread) else { return .None }
+    console.unread.drop_front(found.size)
+    .Some(found.key.clone())
+}
+
+/// The next key. The end of the input counts as Escape, so that a prompt without a user stops.
+priv fn next_key(mut console: Console) -> Key needs { std.sys.Stdio } {
+    loop {
+        if console.take_key() is .Some(key) { return key.clone() }
+        let more = std.bytes.Bytes.new()
+        let count = try { std.sys.Stdio.read_in(mut more)? } catch { std.sys.IoError { .. } => 0 }
+        if count == 0 { return .Escape }
+        console.add_input(std.bytes.Bytes.into_vec(move more))
+    }
+}

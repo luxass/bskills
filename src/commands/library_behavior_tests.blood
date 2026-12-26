@@ -419,8 +419,8 @@ test "configures wellKnown.maxIndexSize without reading an env var" {
     }
 }
 
-test "telemetry is sent unless turned off per call or in config" {
-    let modes: Vec<(Vec<str>, str)> = [([], ""), (["--no-telemetry"], ""), ([], "telemetry: false\n")]
+test "telemetry is sent only when the config turns it on, and never with --no-telemetry" {
+    let modes: Vec<(Vec<str>, str)> = [([], "telemetry: true\n"), (["--no-telemetry"], "telemetry: true\n"), ([], "telemetry: false\n"), ([], "")]
     for at in 0..modes.len() {
         provide { std.sys.MemFs, std.sys.Env.Fixed(add_env(telemetry_on())?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone(two_skills()), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(audited("{}")?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
             for dir in ["/project", "/tmp"] { std.sys.Fs.make_dir_all(dir)? }

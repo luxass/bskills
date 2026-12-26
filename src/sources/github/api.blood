@@ -1,0 +1,290 @@
+/// Reads repositories through the GitHub API. Every request is anonymous first. The token, or else the login of the
+/// GitHub CLI, is used only after GitHub reports a rate limit or hides a private repository.
+namespace bskills.sources
+
+priv const GITHUB_FETCH_TIMEOUT_MS: u64 = 10_000
+
+/// GitHub cuts trees off at 7 MB, and larger blobs than this are no skill.
+priv const MAX_GITHUB_RESPONSE_BYTES: u64 = 67_108_864
+
+/// What the GitHub CLI may print.
+priv const MAX_GH_OUTPUT_BYTES: u64 = 16_777_216
+
+/// Access to the GitHub API for one run of a command, with what it learned so far.
+pub struct GitHubApi {
+    /// Goes only to the API host of a request. Never print it.
+    priv token: Option<str>,
+    /// GitHub limited this address, so anonymous requests are pointless.
+    priv is_rate_limited: bool = false,
+    priv has_no_gh: bool = false,
+}
+
+/// API access with `token`, which [[bskills.lock.github_token]] reads from the environment.
+pub fn GitHubApi.new(token: Option<str>) -> GitHubApi { GitHubApi { token: token.clone() } }
+
+/// What GitHub says about a repository. A field is `None` when GitHub did not say.
+@derive(Eq, Show)
+pub struct GitHubRepoInfo {
+    pub private: Option<bool> = .None,
+    /// The canonical `owner/repo`, after renames and transfers.
+    pub full_name: Option<str> = .None,
+}
+
+@derive(Eq, Show, Copy, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum RepoTreeEntryKind {
+    Blob,
+    Tree,
+    /// A submodule.
+    Commit,
+}
+
+/// A file or folder of a repository.
+@derive(Eq, Show, std.Json)
+pub struct RepoTreeEntry {
+    /// From the root of the repository.
+    pub path: str,
+    @std.Json(rename: "type")
+    pub kind: RepoTreeEntryKind,
+    /// The hash of the Git object.
+    pub sha: str,
+    /// The Git mode, such as `100755` for a program or `120000` for a symlink.
+    pub mode: str = "",
+}
+
+/// Every file and folder of a repository at one commit.
+@derive(Eq, Show)
+pub struct RepoTree {
+    pub sha: str,
+    /// The branch, tag or commit that was asked for.
+    pub branch: str,
+    pub entries: Vec<RepoTreeEntry>,
+}
+
+/// An answer of the API to one request.
+priv enum ApiAnswer {
+    Body { bytes: Vec<u8> },
+    RateLimited,
+    /// GitHub hides private repositories from anonymous requests.
+    NeedsAuth,
+    Failed,
+}
+
+/// The result of trying several endpoints.
+@derive(Copy)
+priv enum ApiLookup<T> {
+    Found { value: T },
+    /// GitHub hides the repository, and no login could open it, or the name is not valid.
+    Hidden,
+    /// GitHub gave no usable answer.
+    Unanswered,
+}
+
+/// The value that was found, whatever the reason when there is none.
+priv fn found_value<T>(move lookup: ApiLookup<T>) -> Option<T> {
+    match move lookup {
+        .Found { value } => .Some(value),
+        .Hidden | .Unanswered => .None,
+    }
+}
+
+priv fn github_api_base(host: str) -> str {
+    if host == DEFAULT_GITHUB_HOST { "https://api.github.com" } else { "https://$host/api/v3" }
+}
+
+priv fn github_headers() -> Vec<(str, str)> { [("Accept", "application/vnd.github.v3+json"), ("User-Agent", "skills-cli")] }
+
+/// Sends one request to the API of `host`, with `token` when it is given.
+priv fn send_github_request(host: str, endpoint: str, token: Option<str>) -> ApiAnswer needs { http.Client } {
+    let base = github_api_base(host)
+    let headers = github_headers()
+    if token is .Some(secret) { headers.push(("Authorization", "Bearer $secret")) }
+    let response = fetch_url("$base/$endpoint", headers, GITHUB_FETCH_TIMEOUT_MS, MAX_GITHUB_RESPONSE_BYTES) ?? return .Failed
+    if response.is_ok() { return .Body { bytes: response.body } }
+    // A 403 without this header means that access is denied.
+    if response.status == 403 && response.headers.get("x-ratelimit-remaining") == .Some("0") { return .RateLimited }
+    if response.status == 401 || response.status == 404 { .NeedsAuth } else { .Failed }
+}
+
+/// Asks the GitHub CLI, which uses its stored login without showing it to this program.
+priv fn run_gh_api(mut api: GitHubApi, host: str, endpoint: str) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Process } {
+    if api.has_no_gh { return .None }
+    let command = std.sys.command("gh")
+    command.args = ["api", endpoint.clone(), "--method", "GET", "--hostname", host.clone()]
+    let env: Vec<str> = []
+    for (name, value) in std.sys.Env.vars() {
+        if name != "GH_PROMPT_DISABLED" { env.push("$name=$value") }
+    }
+    env.push("GH_PROMPT_DISABLED=1")
+    command.env = .Some(env)
+    std.sys.timeout(mut command, GITHUB_FETCH_TIMEOUT_MS * 1_000_000)
+    let output = std.sys.Process.run_status(command) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { api.has_no_gh = true }
+            return .None
+        },
+    }
+    if output.status != (std.sys.Exit.Code { code: 0 }) || output.stdout.len() > MAX_GH_OUTPUT_BYTES { return .None }
+    .Some(std.bytes.of_str(output.stdout))
+}
+
+/// The first of `endpoints` that `parse` accepts, with the token and then with the GitHub CLI.
+priv fn get_with_auth<T>(
+    mut api: GitHubApi, endpoints: [str], host: str, parse: ([u8], u64) -> Option<T> from {},
+) -> Option<T> needs { http.Client, std.sys.Env, std.sys.Process } {
+    if api.token is .Some(_) {
+        for i in 0..endpoints.len() {
+            match send_github_request(host, endpoints[i], api.token) {
+                .Body { bytes } => {
+                    if parse(bytes, i) is .Some(value) { return .Some(value) }
+                },
+                _ => (),
+            }
+        }
+    }
+    for i in 0..endpoints.len() {
+        if run_gh_api(mut api, host, endpoints[i]) is .Some(bytes) {
+            if parse(bytes, i) is .Some(value) { return .Some(value) }
+        }
+    }
+    .None
+}
+
+/// The first of `endpoints` that `parse` accepts. `parse` gets the body and the endpoint's place.
+priv fn get_first_endpoint<T>(
+    mut api: GitHubApi, owner_repo: str, endpoints: [str], host: str, parse: ([u8], u64) -> Option<T> from {},
+) -> ApiLookup<T> needs { http.Client, std.sys.Env, std.sys.Process } {
+    if !is_github_full_name(owner_repo) { return .Hidden }
+    for i in 0..endpoints.len() {
+        if api.is_rate_limited { break }
+        match send_github_request(host, endpoints[i], .None) {
+            .Body { bytes } => {
+                if parse(bytes, i) is .Some(value) { return .Found { value } }
+            },
+            .RateLimited => { api.is_rate_limited = true },
+            .NeedsAuth => {
+                return match get_with_auth(mut api, endpoints, host, parse) {
+                    .Some(value) => .Found { value },
+                    .None => .Hidden,
+                }
+            },
+            .Failed => (),
+        }
+    }
+    if !api.is_rate_limited { return .Unanswered }
+    match get_with_auth(mut api, endpoints, host, parse) {
+        .Some(value) => .Found { value },
+        .None => .Unanswered,
+    }
+}
+
+/// What GitHub.com says about `owner_repo`. The fields are `None` when it gave no usable answer, and
+/// the result is `None` when it hides the repository.
+pub fn GitHubApi.fetch_repo_info(mut api: GitHubApi, owner_repo: str) -> Option<GitHubRepoInfo> needs { http.Client, std.sys.Env, std.sys.Process } {
+    let lookup = get_first_endpoint(mut api, owner_repo, ["repos/$owner_repo"], DEFAULT_GITHUB_HOST, { body, _ =>
+        let data = parse_json(body) ?? return .None
+        if !data.is_object() { return .None }
+        let full_name = text_member(data, "full_name")
+        .Some(GitHubRepoInfo {
+            private: .Some(bool_member(data, "private") == .Some(true)),
+            full_name: if is_github_full_name(full_name) { .Some(full_name.to_owned()) } else { .None },
+        })
+    })
+    match move lookup {
+        .Found { value } => .Some(value),
+        .Hidden => .None,
+        .Unanswered => .Some(GitHubRepoInfo {}),
+    }
+}
+
+/// The body of a tree request.
+@derive(std.Json)
+priv struct TreeResponse {
+    priv sha: str = "",
+    priv tree: Vec<RepoTreeEntry> = [],
+    priv truncated: bool = false,
+}
+
+/// All files of the repository at `git_ref`, or at its default branch. `None` when GitHub cannot
+/// list all of them.
+pub fn GitHubApi.fetch_repo_tree(mut api: GitHubApi, owner_repo: str, git_ref: Option<str>, host: str) -> Option<RepoTree> needs { http.Client, std.sys.Env, std.sys.Process } {
+    let branches: Vec<str> = match git_ref {
+        .Some(name) => [name.clone()],
+        .None => ["HEAD", "main", "master"],
+    }
+    let endpoints = ["repos/$owner_repo/git/trees/${encoded_component(branch)}?recursive=1" for branch in branches]
+    // An incomplete answer still tells that the branch exists, so no other branch is tried.
+    let lookup: ApiLookup<Option<RepoTree>> = get_first_endpoint(mut api, owner_repo, endpoints, host, { body, at =>
+        let response = std.json.decode_bytes<TreeResponse>(body) ?? return .None
+        if response.truncated { return .Some(.None) }
+        if response.sha == "" { return .None }
+        .Some(.Some(RepoTree { sha: response.sha, branch: branches[at].clone(), entries: response.tree }))
+    })
+    found_value(move lookup) ?? .None
+}
+
+/// The answer to one request without a login.
+pub struct AnonymousTree {
+    pub tree: Option<RepoTree> = .None,
+    /// GitHub refused the request or cut the list off, so nothing is known about the repository.
+    pub is_incomplete: bool = false,
+    /// How many more requests this address may send, when GitHub said.
+    pub remaining_requests: Option<u64> = .None,
+}
+
+/// All files of the repository at `git_ref`, asked for once and never with a login.
+pub fn fetch_anonymous_tree(owner_repo: str, git_ref: str, host: str, timeout_ms: u64) -> AnonymousTree needs { http.Client } {
+    if !is_github_full_name(owner_repo) { return AnonymousTree {} }
+    let url = "${github_api_base(host)}/repos/$owner_repo/git/trees/${encoded_component(git_ref)}?recursive=1"
+    let response = fetch_url(url, github_headers(), timeout_ms, MAX_GITHUB_RESPONSE_BYTES) ?? return AnonymousTree {}
+    let remaining_requests: Option<u64> = match response.headers.get("x-ratelimit-remaining") {
+        .Some(text) => if text.trim() == "0" { .Some(0) } else { bskills.utils.parse_positive_integer(text.trim()) },
+        .None => .None,
+    }
+    if !response.is_ok() { return AnonymousTree { remaining_requests, is_incomplete: response.status == 403 || response.status == 429 } }
+    let listing = std.json.decode_bytes<TreeResponse>(response.body) ?? return AnonymousTree { remaining_requests }
+    if listing.truncated { return AnonymousTree { remaining_requests, is_incomplete: true } }
+    if listing.sha == "" { return AnonymousTree { remaining_requests } }
+    AnonymousTree { remaining_requests, tree: .Some(RepoTree { sha: listing.sha, branch: git_ref.clone(), entries: listing.tree }) }
+}
+
+/// Whether GitHub verified the signature on the commit `sha`. `None` when it did not say.
+pub fn GitHubApi.fetch_commit_verification(mut api: GitHubApi, owner_repo: str, sha: str, host: str) -> Option<bskills.security.CommitVerification> needs { http.Client, std.sys.Env, std.sys.Process } {
+    let lookup = get_first_endpoint(mut api, owner_repo, ["repos/$owner_repo/git/commits/$sha"], host, { body, _ =>
+        let data = parse_json(body) ?? return .None
+        if text_member(data, "sha") != sha { return .None }
+        let .Some(record) = data.get_view("verification") else { return .None }
+        let verified = bool_member(record, "verified") ?? return .None
+        .Some(bskills.security.CommitVerification { verified, time_ms: parse_time_ms(text_member(record, "verified_at")) })
+    })
+    found_value(move lookup)
+}
+
+/// `text`, such as `2026-01-02T03:04:05Z`, in milliseconds since 1970.
+priv fn parse_time_ms(text: str) -> Option<i64> {
+    let at = std.time.parse_rfc3339(text) ?? return .None
+    .Some(at.ns / 1_000_000)
+}
+
+/// The newest commit on the branch of `tree`, or `None` when it no longer has that tree.
+pub fn GitHubApi.fetch_tree_commit(mut api: GitHubApi, owner_repo: str, tree: RepoTree, host: str) -> Option<str> needs { http.Client, std.sys.Env, std.sys.Process } {
+    let branch = if tree.branch == "HEAD" { "" } else { "&sha=${encoded_component(tree.branch)}" }
+    // The list leaves out the statistics of each file, so it is a smaller answer than one commit.
+    let lookup = get_first_endpoint(mut api, owner_repo, ["repos/$owner_repo/commits?per_page=1$branch"], host, { body, _ =>
+        let commits = parse_json(body) ?? return .None
+        let .Some(latest) = commits.at_view(0) else { return .None }
+        let sha = text_member(latest, "sha")
+        if !is_commit_sha(sha) { return .None }
+        let tree_sha = commit_tree_sha(latest)
+        // For a branch, GitHub answers a tree request with the hash of the commit.
+        if sha == tree.sha || tree_sha == tree.sha { .Some(sha.to_owned().ascii_lower_str()) } else { .None }
+    })
+    found_value(move lookup)
+}
+
+/// The hash of the tree in an API answer about a commit, or empty.
+priv fn commit_tree_sha(answer: std.json.Value) -> view str from { answer } {
+    let .Some(commit) = answer.get_view("commit") else { return "" }
+    let .Some(tree) = commit.get_view("tree") else { return "" }
+    text_member(tree, "sha")
+}

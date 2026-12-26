@@ -1,0 +1,116 @@
+/// Downloads the files of a skill that a website lists, and checks them against the index. Files,
+/// artifacts and archives are untrusted.
+namespace bskills.sources
+
+priv const MAX_WELL_KNOWN_UNPACKED_BYTES: u64 = 52_428_800
+priv const MAX_WELL_KNOWN_FILES: u64 = 1000
+priv const MAX_SKILL_MD_BYTES: u64 = 2_097_152
+priv const FILE_FETCH_TIMEOUT_MS: u64 = 30_000
+
+/// The body at `url` when the server answers with success and at most `max_bytes`, or else the HTTP
+/// status when there is one.
+priv fn fetch_well_known_file(url: str, headers: [(str, str)], max_bytes: u64) -> Result<http.ClientResponse, Option<u16>> needs { http.Client } {
+    let response = fetch_url(url, headers, FILE_FETCH_TIMEOUT_MS, max_bytes) catch {
+        http.ClientError.Response { status, .. } => return .Err(if is_success_status(status) { .None } else { .Some(status) }),
+        http.ClientError.Request { .. } => return .Err(.None),
+    }
+    if !response.is_ok() { return .Err(.Some(response.status)) }
+    if is_body_over(response, max_bytes) { return .Err(.None) }
+    .Ok(response)
+}
+
+/// The text of the `SKILL.md` of a version 0.1.0 entry.
+priv fn fetch_legacy_skill_md(entry: WellKnownEntry) -> Option<str> needs { http.Client } {
+    match fetch_well_known_file(well_known_entry_source_url(entry), [], MAX_SKILL_MD_BYTES) {
+        .Ok(response) => .Some(decode_text(response.body)),
+        .Err(_) => .None,
+    }
+}
+
+/// The files at `paths` below `directory`. `skill_md_bytes` counts toward the limit for all files.
+/// @fails bskills.core.Diag `SKILLS_WELLKNOWN_FILE_FETCH_FAILED` when one file cannot be fetched, or
+/// when all files together are too large.
+priv fn fetch_legacy_files(skill: str, directory: str, paths: [str], skill_md_bytes: u64) -> Vec<ArchiveFile> needs { http.Client, std.sys.Env, std.tasks.Tasks } fails { bskills.core.Diag } {
+    let used = std.sync.Atomic.new(skill_md_bytes)
+    let fetched: Vec<Result<Vec<u8>, Option<u16>>> = bskills.utils.map_concurrent(paths, bskills.utils.http_concurrency(), { path: str =>
+        let left = MAX_WELL_KNOWN_UNPACKED_BYTES.saturating_sub(used.load(.SeqCst))
+        match fetch_well_known_file("$directory/$path", [], left) {
+            .Ok(response) => {
+                let size = response.body.len()
+                if used.fetch_add(size, .SeqCst) + size > MAX_WELL_KNOWN_UNPACKED_BYTES { return .Err(.None) }
+                .Ok(response.body)
+            },
+            .Err(status) => .Err(status),
+        }
+    })
+    let files: Vec<ArchiveFile> = []
+    for i in 0..paths.len() {
+        match fetched[i] {
+            .Ok(contents) => files.push(ArchiveFile { path: paths[i].clone(), contents: contents.clone() }),
+            .Err(status) => fail file_fetch_failed(skill, paths[i], status),
+        }
+    }
+    files
+}
+
+/// A downloaded artifact and its SHA-256, written as in an index.
+priv struct Artifact {
+    priv content_type: str,
+    priv bytes: Vec<u8>,
+    priv digest: str,
+}
+
+priv fn fetch_artifact(url: str, headers: [(str, str)]) -> Option<Artifact> needs { http.Client } {
+    match fetch_well_known_file(url, headers, MAX_WELL_KNOWN_UNPACKED_BYTES) {
+        .Ok(response) => .Some(Artifact {
+            content_type: response.headers.get("content-type") ?? "",
+            digest: sha256_digest(response.body),
+            bytes: response.body,
+        }),
+        .Err(_) => .None,
+    }
+}
+
+/// The files of the version 0.2.0 artifact at `url`. `None` when it cannot be fetched.
+/// @fails bskills.core.Diag `SKILLS_WELLKNOWN_DIGEST_MISMATCH` when it is not what the index promises.
+priv fn fetch_artifact_files(skill: str, url: str, digest: str, format: ArtifactFormat) -> Option<Vec<ArchiveFile>> needs { http.Client } fails { bskills.core.Diag } {
+    let artifact = fetch_artifact(url, []) ?? return .None
+    if artifact.digest != digest {
+        // Some CDNs keep serving an old compressed variant, so ask once for the plain one.
+        artifact = fetch_artifact(url, [("Accept-Encoding", "identity")]) ?? artifact
+        if artifact.digest != digest { fail digest_mismatch(skill, digest, artifact.digest) }
+    }
+    match format {
+        .SkillMd => .Some([ArchiveFile { path: "SKILL.md", contents: artifact.bytes }]),
+        .Archive => (try read_well_known_archive(artifact.bytes, url, artifact.content_type)).ok(),
+    }
+}
+
+/// The server's type, the name or the first bytes tell the format.
+priv fn read_well_known_archive(bytes: [u8], url: str, content_type: str) -> Vec<ArchiveFile> fails { bskills.core.Diag } {
+    let name = url.ascii_lower_str()
+    if content_type.contains("application/zip") || name.ends_with(".zip") || is_zip(bytes) {
+        return read_zip_archive(bytes, ArchiveLimits { max_extracted_bytes: MAX_WELL_KNOWN_UNPACKED_BYTES, max_entries: MAX_WELL_KNOWN_FILES })?
+    }
+    let is_gzip_type = content_type.contains("application/gzip") || content_type.contains("application/x-gzip")
+    if is_gzip_type || name.ends_with(".tar.gz") || name.ends_with(".tgz") || is_gzip(bytes) { return read_well_known_tar(bytes)? }
+    fail bskills.core.diag("SKILLS_ARCHIVE_UNSUPPORTED_FORMAT", "Unsupported archive format")
+}
+
+priv fn sha256_digest(bytes: [u8]) -> str {
+    let hasher = std.crypto.Sha256.new()
+    hasher.update(bytes)
+    "sha256:${std.enc.hex_str(hasher.finish())}"
+}
+
+priv fn digest_mismatch(skill: str, expected: str, actual: str) -> bskills.core.Diag {
+    bskills.core.diag("SKILLS_WELLKNOWN_DIGEST_MISMATCH", "Digest mismatch for skill '$skill': expected $expected, received $actual.")
+}
+
+priv fn file_fetch_failed(skill: str, path: str, status: Option<u16>) -> bskills.core.Diag {
+    let reason = match status {
+        .Some(code) => " (HTTP $code).",
+        .None => ".",
+    }
+    bskills.core.diag("SKILLS_WELLKNOWN_FILE_FETCH_FAILED", "Failed to download \"${bskills.skills.sanitize_metadata(path)}\" for skill \"${bskills.skills.sanitize_metadata(skill)}\"$reason The skill cannot be installed without all listed files.")
+}

@@ -16,8 +16,7 @@ pub fn global_config_dir() -> str needs { std.sys.Env } {
 }
 
 priv fn trimmed_env(name: str) -> str needs { std.sys.Env } {
-    let value = std.sys.Env.var(name) ?? ""
-    std.text.trim(value).clone()
+    (std.sys.Env.var(name) ?? "").trim()
 }
 
 pub fn global_config_path() -> str needs { std.sys.Env } { std.path.join(global_config_dir(), GLOBAL_CONFIG_FILE) }
@@ -26,7 +25,7 @@ pub fn local_config_path(cwd: str) -> str { std.path.join(cwd, LOCAL_CONFIG_FILE
 
 /// The same file name with `.yml`, or `.None` when `path` does not end in `.yaml`.
 pub fn yml_alias_path(path: str) -> Option<str> {
-    if path.ends_with(".yaml") { .Some("${path[0..path.len() - 5]}.yml") } else { .None }
+    if path.ends_with(".yaml") { .Some("${path[..path.len() - 5]}.yml") } else { .None }
 }
 
 /// A config file, and a warning when a second one beside it is ignored.

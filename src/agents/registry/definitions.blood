@@ -1,0 +1,249 @@
+/// The agents that skills can be installed for: what each one is, and queries over the table.
+namespace bskills.agents
+
+/// The project folder that universal agents share, relative to the project.
+pub const UNIVERSAL_SKILLS_DIR: str = ".agents/skills"
+
+/// The agent id that stands for any agent that reads `.agents/skills`.
+pub const UNIVERSAL_AGENT_ID: str = "universal"
+
+/// Agents that a prompt selects when none is detected and no earlier choice is stored.
+pub const DEFAULT_SELECTED_AGENTS: [str; 4] = ["claude-code", "opencode", "codex", "grok"]
+
+/// Where Eve keeps its subagents, relative to the project.
+pub const EVE_SUBAGENTS_DIR: str = "agent/subagents"
+
+/// What the prompt for Eve's root agent and subagents asks.
+pub const EVE_SUBAGENT_PROMPT: str = "Where should Eve skills be installed?"
+
+/// How to tell that an agent is installed.
+@derive(Eq, Show)
+pub enum Detect {
+    /// Any of these places exists.
+    AnyOf(Vec<Place>),
+    /// `ASTRBOT_ROOT` is set, or AstrBot's home or project folders exist.
+    AstrBot,
+    /// The project has an `agent` folder and depends on the `eve` package.
+    EveProject,
+    Never,
+}
+
+/// One agent.
+@derive(Eq, Show)
+pub struct AgentSpec {
+    pub id: str,
+    pub display_name: str,
+    /// The project skills folder, relative to the project.
+    pub skills_dir: str = UNIVERSAL_SKILLS_DIR,
+    /// The global skills folder, or `None` for project-only agents.
+    pub global_skills_dir: Option<Place> = .Some(.Home(UNIVERSAL_SKILLS_DIR)),
+    /// Former project folders. Discovery still reads them, and `migrate` moves them.
+    pub legacy_skills_dirs: Vec<str> = [],
+    /// Former global folders, for `migrate`.
+    pub legacy_global_skills_dirs: Vec<Place> = [],
+    pub detect: Detect,
+    pub show_in_universal_list: bool = true,
+    pub show_in_universal_prompt: bool = true,
+    /// False when a universal agent reads only its own global folder.
+    pub global_reads_canonical: bool = true,
+    /// Lets a non-interactive project install create a missing skills folder.
+    pub create_project_skills_dir_by_default: bool = false,
+    /// The program that `bskills use --agent <id>` starts.
+    pub use_command: Option<str> = .None,
+    /// Skips the one-time offer to install `find-skills`.
+    pub exclude_from_find_skills: bool = false,
+    /// Keeps the canonical copy in the agent's own folder instead of `.agents/skills`.
+    pub owns_canonical_dir: bool = false,
+    /// Installed `SKILL.md` files keep only the frontmatter that Eve accepts.
+    pub rewrites_skill_md: bool = false,
+    /// Installs a skill without `SKILL.md` as one `<name>.md` file.
+    pub supports_flat_markdown_skill: bool = false,
+    /// Skills can go to Eve's subagents.
+    pub has_subagents: bool = false,
+    /// Offered as the only project target instead of in the general picker.
+    pub project_exclusive: bool = false,
+}
+
+/// An agent and one of its skills folders.
+@derive(Eq, Show)
+pub struct AgentDir {
+    pub agent: str,
+    pub dir: str,
+}
+
+/// The agent called `id`.
+pub fn get_agent(id: str) -> Option<AgentSpec> {
+    for spec in AGENT_SPECS {
+        if spec.id == id { return .Some(spec.clone()) }
+    }
+    .None
+}
+
+/// The ids of the agents that `keep` accepts, in table order.
+priv fn agent_ids_where(keep: AgentSpec -> bool) -> Vec<str> {
+    [spec.id.clone() for spec in AGENT_SPECS if keep(spec)]
+}
+
+/// Every agent id, in table order.
+pub fn get_agent_ids() -> Vec<str> { agent_ids_where({ _ => true }) }
+
+/// Whether the agent reads `.agents/skills` in a project.
+pub fn AgentSpec.is_universal(spec: AgentSpec) -> bool { spec.skills_dir == UNIVERSAL_SKILLS_DIR }
+
+/// Whether the agent reads `~/.agents/skills`.
+pub fn AgentSpec.reads_canonical_globally(spec: AgentSpec) -> bool {
+    if !spec.global_reads_canonical { return false }
+    match spec.global_skills_dir {
+        .None => false,
+        .Some(.Home(dir)) => spec.is_universal() || dir == UNIVERSAL_SKILLS_DIR,
+        .Some(_) => spec.is_universal(),
+    }
+}
+
+pub fn AgentSpec.supports_global_install(spec: AgentSpec) -> bool { spec.global_skills_dir is .Some(_) }
+
+/// The agent's own global skills folder on `host`, or `None` for project-only agents.
+pub fn AgentSpec.global_dir(spec: AgentSpec, host: Host) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(place) = spec.global_skills_dir else { return .None }
+    place.path(host)
+}
+
+/// Whether the agent is installed on `host`.
+pub fn AgentSpec.is_installed(spec: AgentSpec, host: Host) -> bool needs { std.sys.Env, std.sys.Fs } {
+    match spec.detect {
+        .AnyOf(places) => places.any({ place => place.exists(host) }),
+        .AstrBot => env_nonblank("ASTRBOT_ROOT") is .Some(_)
+            || path_exists(join_path(host.home, ".astrbot"))
+            || is_astrbot_project(host.cwd),
+        .EveProject => is_eve_project(host.cwd),
+        .Never => false,
+    }
+}
+
+/// Whether the project in `cwd` uses the agent: its own check, or the first folder of `skills_dir`.
+pub fn AgentSpec.is_in_project(spec: AgentSpec, cwd: str) -> bool needs { std.sys.Fs } {
+    match spec.detect {
+        .AstrBot => is_astrbot_project(cwd),
+        .EveProject => is_eve_project(cwd),
+        .AnyOf(_) | .Never => path_exists(join_path(cwd, spec.skills_dir.split("/")[0])),
+    }
+}
+
+/// Explicit AstrBot folders only: a bare `data` folder is too common to count.
+priv fn is_astrbot_project(cwd: str) -> bool needs { std.sys.Fs } {
+    path_exists(join_path(cwd, "astrbot")) || path_exists(join_path(cwd, "data/plugins"))
+}
+
+priv fn is_eve_project(cwd: str) -> bool needs { std.sys.Fs } {
+    path_exists(join_path(cwd, "agent")) && package_json_has_dependency(join_path(cwd, "package.json"), "eve")
+}
+
+/// Whether the manifest lists `name` with a truthy value. An unreadable manifest lists nothing.
+priv fn package_json_has_dependency(manifest: str, name: str) -> bool needs { std.sys.Fs } {
+    let package = std.json.Value.parse(std.sys.Fs.read_text(manifest) ?? return false) ?? return false
+    for field in ["dependencies", "devDependencies"] {
+        if package.get_view(field) is .Some(listed) && listed.get_view(name) is .Some(version) && !bskills.skills.is_falsy(version) { return true }
+    }
+    false
+}
+
+/// The ids of the agents installed on `host`, in table order.
+pub fn detect_installed_agents(host: Host) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    [spec.id.clone() for spec in AGENT_SPECS if spec.is_installed(host)]
+}
+
+/// The universal agents that lists show.
+pub fn get_universal_agents() -> Vec<str> {
+    agent_ids_where({ spec => spec.is_universal() && spec.show_in_universal_list })
+}
+
+/// The universal agents that the prompt's locked section shows. The others install all the same.
+pub fn get_visible_universal_agents() -> Vec<str> {
+    agent_ids_where({ spec => spec.is_universal() && spec.show_in_universal_list && spec.show_in_universal_prompt })
+}
+
+pub fn get_non_universal_agents() -> Vec<str> { agent_ids_where({ spec => !spec.is_universal() }) }
+
+pub fn get_subagent_agents() -> Vec<str> { agent_ids_where({ spec => spec.has_subagents }) }
+
+pub fn get_own_canonical_agents() -> Vec<str> { agent_ids_where({ spec => spec.owns_canonical_dir }) }
+
+/// The agents that `bskills use --agent` can start.
+pub fn get_use_supported_agents() -> Vec<str> { agent_ids_where({ spec => spec.use_command is .Some(_) }) }
+
+/// Each agent's own skills folder. Project-only agents are left out of the global list.
+pub fn agent_skills_dirs(global: bool, host: Host) -> Vec<AgentDir> needs { std.sys.Env, std.sys.Fs } {
+    let dirs: Vec<AgentDir> = []
+    for spec in AGENT_SPECS {
+        if !global {
+            dirs.push(AgentDir { agent: spec.id.clone(), dir: join_path(host.cwd, spec.skills_dir) })
+        } else if spec.global_dir(host) is .Some(dir) {
+            dirs.push(AgentDir { agent: spec.id.clone(), dir })
+        }
+    }
+    dirs
+}
+
+/// The project folders that discovery scans for skills, sorted. The root `skills` is not among them.
+pub fn agent_project_skill_dirs() -> Vec<str> {
+    let dirs: Vec<str> = []
+    for spec in AGENT_SPECS {
+        push_unique(mut dirs, spec.skills_dir)
+        for dir in spec.legacy_skills_dirs { push_unique(mut dirs, dir) }
+    }
+    dirs.retain({ dir => dir != "skills" })
+    dirs.sort()
+    dirs
+}
+
+/// The former skills folders that `migrate` may empty, sorted. A folder that some agent still
+/// uses is never among them.
+pub fn migratable_legacy_skills_dirs(global: bool, host: Host) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let active: Vec<str> = [host.resolve(get_canonical_skills_dir(global, host))]
+    let legacy: Vec<str> = []
+    for spec in AGENT_SPECS {
+        if global {
+            if !spec.reads_canonical_globally() && spec.global_dir(host) is .Some(dir) { active.push(host.resolve(dir)) }
+            for place in spec.legacy_global_skills_dirs {
+                if place.path(host) is .Some(dir) { push_unique(mut legacy, host.resolve(dir)) }
+            }
+        } else {
+            active.push(host.resolve(join_path(host.cwd, spec.skills_dir)))
+            for dir in spec.legacy_skills_dirs {
+                if dir != "skills" { push_unique(mut legacy, host.resolve(join_path(host.cwd, dir))) }
+            }
+        }
+    }
+    legacy.retain({ dir => !active.contains(dir) })
+    legacy.sort()
+    legacy
+}
+
+priv fn push_unique(mut items: Vec<str>, item: str) {
+    if !items.contains(item) { items.push(item.clone()) }
+}
+
+/// The names of Eve's subagents in `cwd`, sorted. A project without them has none.
+pub fn get_eve_subagents(cwd: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(join_path(cwd, EVE_SUBAGENTS_DIR)) ?? []
+    let names = [entry.name.clone() for entry in entries if entry.kind == .Dir]
+    names.sort()
+    names
+}
+
+/// The skills folder of an Eve subagent. The name is sanitized, so it cannot leave the project.
+pub fn get_eve_subagent_skills_dir(subagent: str, cwd: str) -> str {
+    join_path(cwd, "$EVE_SUBAGENTS_DIR/${bskills.skills.sanitize_name(subagent)}/skills")
+}
+
+/// Every existing subagent skills folder in `cwd`, with the agent it belongs to.
+pub fn get_all_subagent_skills_dirs(cwd: str) -> Vec<AgentDir> needs { std.sys.Fs } {
+    let subagents = get_eve_subagents(cwd)
+    let dirs: Vec<AgentDir> = []
+    for agent in get_subagent_agents() {
+        for subagent in subagents {
+            dirs.push(AgentDir { agent: agent.clone(), dir: get_eve_subagent_skills_dir(subagent, cwd) })
+        }
+    }
+    dirs
+}

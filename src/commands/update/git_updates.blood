@@ -28,7 +28,7 @@ pub fn UpdateRun.source_key(run: UpdateRun, skill: LockedSkill) -> str {
 
 /// The group, with how its GitHub skills are compared. A commit policy needs a clone to check.
 priv fn GitGroup.with_checks(group: GitGroup, asks_github: bool, has_policy: bool) -> GitGroup {
-    let is_github = asks_github && group.items[0].source.source_type == "github"
+    let is_github = asks_github && group.items[0].source.source_type is .Github
     let has_content_item = group.items.any({ item => is_content_hash(item.hash) })
     let has_content_lock = group.locked.any({ item => is_content_hash(item.hash) })
     GitGroup { uses_tree_api: is_github && !has_policy && !has_content_item, has_content_hashes: is_github && has_content_lock, ..group.clone() }
@@ -145,7 +145,7 @@ pub fn Context.compare_global_skill(ctx: Context, run: UpdateRun, state: UpdateS
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bskills.core.Diag, std.sys.IoError } {
     let path_changed = skill_path != item.source.skill_path
     // GitHub paths that differ only in letter case are the same skill.
-    let relocated = path_changed && (item.source.source_type != "github" || bskills.utils.to_lowercase(skill_path) != bskills.utils.to_lowercase(normalize_skill_path(item.source.skill_path)))
+    let relocated = path_changed && (item.source.source_type != .Github || bskills.utils.to_lowercase(skill_path) != bskills.utils.to_lowercase(normalize_skill_path(item.source.skill_path)))
     if !relocated && (latest ?? "") == "" { return }
     let changed = relocated || latest != .Some(item.hash.clone())
     if changed || !state.on_disk.contains(item.name) {
@@ -191,7 +191,7 @@ pub fn Context.compare_with_clone(mut ctx: Context, mut run: UpdateRun, mut stat
 /// The current hash of a global skill, of the same kind as the locked one.
 priv fn latest_clone_hash(dir: str, item: LockedSkill, skill_path: str) -> Option<str>
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
-    let uses_tree_hash = item.source.source_type == "github" && (item.hash == "" || bskills.sources.is_commit_sha(item.hash))
+    let uses_tree_hash = item.source.source_type is .Github && (item.hash == "" || bskills.sources.is_commit_sha(item.hash))
     if !uses_tree_hash {
         let (folder, _) = split_skill_path(dir, skill_path)
         return .Some(bskills.skills.compute_skill_folder_hash(folder, bskills.sources.CloneRoots.new())?)
@@ -305,8 +305,8 @@ pub fn Context.apply_global_updates(mut ctx: Context, mut run: UpdateRun, lock: 
 }
 
 /// A locked GitHub skill is always on github.com, whatever `GH_HOST` says.
-priv fn parse_update_source(address: str, source_type: str) -> bskills.core.ParsedSource needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
-    let host: Option<str> = if source_type == "github" { .Some("github.com") } else { .None }
+priv fn parse_update_source(address: str, source_type: bskills.lock.LockedSourceType) -> bskills.core.ParsedSource needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
+    let host: Option<str> = if source_type is .Github { .Some("github.com") } else { .None }
     bskills.sources.parse_source(address, bskills.sources.ParseOptions { github_host: host })?
 }
 

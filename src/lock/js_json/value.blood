@@ -1,0 +1,184 @@
+/// JSON as JavaScript reads and writes it. Lock files are shared with the upstream CLI, so the
+/// bytes must match `JSON.stringify(value, sortKeys, 2)`, and fields this program does not know
+/// must survive a rewrite. Values therefore stay dynamic.
+namespace bskills.lock
+
+/// The largest array index in JavaScript. Object keys that spell one are listed before all others.
+priv const MAX_ARRAY_INDEX: u64 = 4_294_967_294
+
+/// How deep a lock file may nest. Real ones reach five levels.
+priv const MAX_JSON_DEPTH: u64 = 128
+
+/// Reads `text` as `JSON.parse` does: when an object repeats a key, the last value wins.
+pub fn parse_js_json(text: str) -> std.json.Value fails { std.json.Bad } {
+    without_repeated_keys(std.json.decode_value_bytes(text, MAX_JSON_DEPTH)?)
+}
+
+priv fn without_repeated_keys(value: std.json.Value) -> std.json.Value {
+    match value {
+        .Object { keys, values } => {
+            let object = empty_object()
+            for i in 0..keys.len() { set_member(mut object, keys[i], without_repeated_keys(values[i])) }
+            object
+        },
+        .List { items } => json_list([without_repeated_keys(item) for item in items.view_of()]),
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => value.clone(),
+    }
+}
+
+/// `{}`.
+pub fn empty_object() -> std.json.Value { std.json.object().finish() }
+
+/// A JSON string.
+pub fn json_text(text: str) -> std.json.Value { .Str(text.clone()) }
+
+/// A JSON array.
+priv fn json_list(move items: Vec<std.json.Value>) -> std.json.Value {
+    let std.Vec { items: storage } = move items
+    .List(move storage)
+}
+
+/// A copy of the object member `key`, or `.None` when `object` has none or is not an object.
+/// `object.get_view(key)` reads it without the copy.
+pub fn member(object: std.json.Value, key: str) -> Option<std.json.Value> { (try object.get(key)).ok() }
+
+/// The text of the member `key`, or `.None` when it is missing or not a string.
+pub fn text_member(object: std.json.Value, key: str) -> Option<str> {
+    let .Some(value) = object.get_view(key) else { return .None }
+    value.as_str()
+}
+
+/// The keys of `object` in file order; empty when it is not an object.
+pub fn member_names(object: std.json.Value) -> Vec<str> {
+    let .Object { keys, .. } = object else { return [] }
+    [key.clone() for key in keys.view_of()]
+}
+
+/// Sets the member `key`, in place when it is there. Does nothing when `object` is not an object.
+pub fn set_member(mut object: std.json.Value, key: str, move value: std.json.Value) {
+    let _ = replace_member(mut object, key, move value)
+}
+
+/// As `set_member`, and answers the value that was there before.
+priv fn replace_member(mut object: std.json.Value, key: str, move value: std.json.Value) -> Option<std.json.Value> {
+    if !object.is_object() { return .None }
+    let .Object { keys, values } = std.mem.replace(mut object, .Null) else { return .None }
+    let before: Option<std.json.Value> = .None
+    if keys.view_of().find_index({ known => known == key }) is .Some(at) {
+        before = .Some(std.mem.replace(mut values[at], move value))
+    } else {
+        keys.push(key.clone())
+        values.push(move value)
+    }
+    object = .Object { keys: move keys, values: move values }
+    before
+}
+
+/// `object` without the member `key`.
+pub fn without_member(object: std.json.Value, key: str) -> std.json.Value {
+    let .Object { keys, values } = object else { return object.clone() }
+    let kept = std.json.object()
+    for i in 0..keys.len() {
+        if keys[i] != key { kept.push(keys[i], values[i]) }
+    }
+    kept.finish()
+}
+
+/// Whether `value` is a JSON object.
+pub fn is_object(value: std.json.Value) -> bool { value.is_object() }
+
+/// `value` with two-space indentation and every object's keys sorted, byte for byte what
+/// upstream's `stringifyLock` returns. There is no trailing newline.
+pub fn stringify_lock(value: std.json.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    push_value(mut out, value, 0)
+    // Every part pushed is UTF-8, so nothing is replaced here.
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn push_value(mut out: std.bytes.Bytes, value: std.json.Value, depth: u64) {
+    match value {
+        .Null => out.push_str("null"),
+        .Bool { value: flag } => out.push_str(if flag { "true" } else { "false" }),
+        .Number { value: number } => out.push_str(js_number_text(number.text)),
+        .Str { value: text } => std.json.push_str(mut out, text),
+        .List { items } => {
+            if items.len() == 0 {
+                out.push_str("[]")
+                return
+            }
+            out.push_str("[")
+            for i in 0..items.len() {
+                push_line_start(mut out, i, depth + 1)
+                push_value(mut out, items[i], depth + 1)
+            }
+            push_line_end(mut out, depth)
+            out.push_str("]")
+        },
+        .Object { keys, values } => {
+            if keys.len() == 0 {
+                out.push_str("{}")
+                return
+            }
+            let order: Vec<u64> = [i for i in 0..keys.len()]
+            order.sort_by { a, b => compare_js_keys(keys[a], keys[b]) }
+            out.push_str("{")
+            for at in 0..order.len() {
+                push_line_start(mut out, at, depth + 1)
+                std.json.push_str(mut out, keys[order[at]])
+                out.push_str(": ")
+                push_value(mut out, values[order[at]], depth + 1)
+            }
+            push_line_end(mut out, depth)
+            out.push_str("}")
+        },
+    }
+}
+
+priv fn push_line_start(mut out: std.bytes.Bytes, index: u64, depth: u64) {
+    if index > 0 { out.push_str(",") }
+    push_line_end(mut out, depth)
+}
+
+priv fn push_line_end(mut out: std.bytes.Bytes, depth: u64) {
+    out.push_str("\n")
+    for _ in 0..depth { out.push_str("  ") }
+}
+
+/// The order JavaScript lists sorted keys in: array indexes by value, then the others by UTF-16
+/// code units.
+priv fn compare_js_keys(a: str, b: str) -> std.Ordering {
+    match (array_index(a), array_index(b)) {
+        (.Some(x), .Some(y)) => x.cmp(y),
+        (.Some(_), .None) => .Less,
+        (.None, .Some(_)) => .Greater,
+        (.None, .None) => compare_utf16(a, b),
+    }
+}
+
+/// The number `key` spells when JavaScript treats it as an array index (`"7"`, not `"07"`).
+priv fn array_index(key: str) -> Option<u64> {
+    if key.len == 0 || key.len > 10 || (key.len > 1 && key.byte(0) == '0') { return .None }
+    let index: u64 = 0
+    for i in 0..key.len {
+        let digit = key.byte(i)
+        if digit < '0' || digit > '9' { return .None }
+        index = index * 10 + (digit - '0').to_u64()
+    }
+    if index <= MAX_ARRAY_INDEX { .Some(index) } else { .None }
+}
+
+/// Compares by UTF-16 code units. UTF-8 bytes give the same order, except that a character
+/// outside the basic plane (first byte 0xF0 or more) sorts before U+E000 to U+FFFF (0xEE, 0xEF).
+priv fn compare_utf16(a: str, b: str) -> std.Ordering {
+    let shared = std.num.min(a.len(), b.len())
+    for i in 0..shared {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        if x != y {
+            let astral_against_private = (x >= 0xf0 && y >= 0xee) || (y >= 0xf0 && x >= 0xee)
+            return if astral_against_private && (x < 0xf0 || y < 0xf0) { y.cmp(x) } else { x.cmp(y) }
+        }
+    }
+    a.len.cmp(b.len)
+}

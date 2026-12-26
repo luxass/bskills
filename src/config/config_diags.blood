@@ -9,7 +9,7 @@ priv fn invalid_yaml(path: str, detail: str, position: str = "") -> bskills.core
     }
 }
 
-priv fn unknown_key(path: str, key: str, valid: Vec<str>) -> bskills.core.Diag {
+priv fn unknown_key(path: str, key: str, valid: [str]) -> bskills.core.Diag {
     bskills.core.Diag {
         code: "SKILLS_CONFIG_UNKNOWN_KEY",
         why: "Unknown config key \"${key}\" in ${path} (ignored)",
@@ -46,7 +46,7 @@ pub fn invalid_agents(invalid: Vec<str>, valid: Vec<str>) -> bskills.core.Diag {
     }
 }
 
-priv fn hint_line(wrong: Vec<str>, valid: Vec<str>) -> str {
+priv fn hint_line(wrong: [str], valid: [str]) -> str {
     let hint = bskills.utils.did_you_mean(wrong, valid)
     if hint == "" { "" } else { "${hint}\n" }
 }
@@ -67,8 +67,9 @@ priv fn key_is_global_only(key: str) -> bskills.core.Diag {
     }
 }
 
+/// For a key path that is no `ConfigKey`.
 priv fn unknown_set_key(key: str) -> bskills.core.Diag {
-    let valid = config_key_paths()
+    let valid = [known.path() for known in ConfigKey.all()]
     bskills.core.Diag {
         code: "SKILLS_CONFIG_UNKNOWN_SET_KEY",
         why: "Unknown config key: ${key}",

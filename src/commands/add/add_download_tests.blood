@@ -188,6 +188,7 @@ priv fn archive_site(install_url: str, name: str, archive_url: str) -> http.Clie
 test "reports the canonical discovery url separately from its archive artifact" {
     let url = "https://registry.example.com/publishers/acme/skills/archive-skill"
     provide { std.sys.MemFs, std.sys.Env.Fixed(add_env(telemetry_on())?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(archive_site(url, "archive-skill", "https://cdn.example.net/artifacts/archive-skill.tar.gz?version=1.2.5")?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        opt_into_telemetry()?
         std.sys.Fs.make_dir_all("/project")?
         assert run_cli(["add", url.clone(), "-y", "-a", "codex", "--copy"])?.status == 0
         let sent = [text.clone() for text in urls_from(TELEMETRY) if text.contains("event=install")]

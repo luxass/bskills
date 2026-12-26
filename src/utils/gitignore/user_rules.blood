@@ -1,0 +1,74 @@
+/// Answers whether the user's own `.gitignore` rules cover a path, as git decides it.
+namespace bskills.utils
+
+/// A sibling name that no real skill has, to ask whether a folder ignores all its entries.
+priv const PROBE_NAME: str = "x7f3a9c2e"
+
+/// The rules from the repository's root down to the folder of a path. The managed block does not
+/// count.
+pub struct UserGitignoreChecker {
+    priv top_dir: str,
+    priv cwd: str,
+    /// The rules of each folder that was asked about.
+    priv rules: Map<str, Vec<GitignoreRule>>,
+}
+
+/// `cwd_content` is the text of the `.gitignore` in `cwd`, both absolute folders.
+pub fn UserGitignoreChecker.new(cwd: str, git_root: Option<str>, cwd_content: Option<str>) -> UserGitignoreChecker {
+    let checker = UserGitignoreChecker { top_dir: std.path.normalize(git_root ?? cwd), cwd: std.path.normalize(cwd), rules: Map.new() }
+    checker.rules.insert(checker.cwd.clone(), parse_gitignore_rules(strip_managed_block(cwd_content ?? "")))
+    checker
+}
+
+/// Whether the user's rules already decide about `rel_path`: they ignore it, or they make it an
+/// exception in a folder where they ignore the rest.
+pub fn UserGitignoreChecker.is_covered_by_user_rules(mut c: UserGitignoreChecker, rel_path: str, is_dir: bool) -> bool needs { std.sys.Fs } {
+    match user_rule_verdict(mut c, rel_path, is_dir) {
+        .Ignored => true,
+        .Unmatched => false,
+        .Negated => {
+            let parent = std.path.parent(rel_path) ?? ""
+            parent != "" && parent != "." && user_rule_verdict(mut c, std.path.join(parent, PROBE_NAME), is_dir) is .Ignored
+        }
+    }
+}
+
+@derive(Eq, Show, Copy)
+priv enum RuleVerdict { Ignored, Negated, Unmatched }
+
+/// What the rules say about `rel_path`. As in git, an ignored parent folder decides for everything
+/// inside it.
+priv fn user_rule_verdict(mut c: UserGitignoreChecker, rel_path: str, is_dir: bool) -> RuleVerdict needs { std.sys.Fs } {
+    let target = std.path.normalize(std.path.join(c.cwd, rel_path))
+    let .Some(inside) = relative_inside(c.top_dir, target) else { return .Unmatched }
+    let parent = c.top_dir.clone()
+    for part in inside.split("/") {
+        parent = std.path.join(parent, part)
+        if parent != target && c.last_match(parent, true) is .Ignored { return .Ignored }
+    }
+    c.last_match(target, is_dir)
+}
+
+/// The verdict of the last rule that matches `target`, whose parent folders are not ignored.
+priv fn UserGitignoreChecker.last_match(mut c: UserGitignoreChecker, target: str, is_dir: bool) -> RuleVerdict needs { std.sys.Fs } {
+    let verdict: RuleVerdict = .Unmatched
+    let dir = c.top_dir.clone()
+    for part in (relative_inside(c.top_dir, target) ?? "").split("/") {
+        c.load(dir)
+        let rel = std.path.relative(dir, target)
+        if c.rules.get_view(dir) is .Some(rules) {
+            for rule in rules.view_of() {
+                if (!rule.dir_only || is_dir) && rule.matches(rel) { verdict = if rule.negated { .Negated } else { .Ignored } }
+            }
+        }
+        dir = std.path.join(dir, part)
+    }
+    verdict
+}
+
+/// Reads the rules of `dir` once.
+priv fn UserGitignoreChecker.load(mut c: UserGitignoreChecker, dir: str) needs { std.sys.Fs } {
+    if c.rules.contains(dir) { return }
+    let file = read_regular_file(std.path.join(dir, ".gitignore")) catch { std.sys.IoError { .. } => .Missing }
+    c.rules.insert(dir.clone(), if file is .Text { content } { parse_gitignore_rules(content) } else { [] })
+}

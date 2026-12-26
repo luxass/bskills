@@ -113,7 +113,7 @@ pub fn run_config(mut ctx: Context, args: Vec<str>) -> u8 needs { CommandService
             0
         },
         "validate" | "check" => ctx.config_validate(config_target(parsed)?, json)?,
-        _ => fail bskills.config.invalid_option("config ${command}", "one of: list, get, set, unset, edit, path, init, validate (or a valid key with get/set: ${std.text.join(bskills.config.config_key_paths(), ", ")})"),
+        _ => fail bskills.config.invalid_option("config ${command}", "one of: list, get, set, unset, edit, path, init, validate (or a valid key with get/set: ${std.text.join([key.path() for key in bskills.config.ConfigKey.all()], ", ")})"),
     }
 }
 
@@ -136,7 +136,7 @@ priv fn Context.config_set(ctx: Context, parsed: ParsedArgs, words: Vec<str>) ->
     let target = config_target(parsed)?
     let path = target.path(ctx.host.cwd)?
     let values: Vec<str> = [words[i].clone() for i in 1..words.len()]
-    let value = bskills.config.set_config_value(path, key, values, target.scope(), bskills.agents.get_agent_ids())?
+    let value = bskills.config.set_config_value(path, bskills.config.ConfigKey.parse(key)?, values, target.scope(), bskills.agents.get_agent_ids())?
     let palette = ctx.console.palette
     ctx.console.print_result("${palette.green("Set")} ${palette.start_bold()}${key}${palette.reset()} = ${config_value_line(value)} ${palette.start_dim()}(${path})${palette.reset()}")?
     if key != "git.minimumAge" && key != "git.verifiedOnly" { return 0 }
@@ -158,7 +158,7 @@ priv fn Context.config_unset(ctx: Context, parsed: ParsedArgs, words: Vec<str>) 
     let palette = ctx.console.palette
     let dim = palette.start_dim()
     let reset = palette.reset()
-    ctx.console.print_result(if bskills.config.unset_config_value(path, key, target.scope())? {
+    ctx.console.print_result(if bskills.config.unset_config_value(path, bskills.config.ConfigKey.parse(key)?, target.scope())? {
         "${palette.green("Unset")} ${palette.start_bold()}${key}${reset} ${dim}(${path})${reset}"
     } else {
         "${dim}${key} is not set in ${path}${reset}"

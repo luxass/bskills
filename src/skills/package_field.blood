@@ -1,4 +1,4 @@
-/// The `skills` field of a `package.json`. Mirrors upstream's `src/skills/package-field.ts`.
+/// The `skills` field of a `package.json`.
 namespace bskills.skills
 
 /// Skills from an npm dependency. No `skills` means all of them.
@@ -30,9 +30,9 @@ priv struct SkillsFieldEntry {
 }
 
 priv fn skills_field_entry(raw: std.json.Value) -> Option<SkillsFieldEntry> {
-    if raw is .Str { value } { return .Some(SkillsFieldEntry { source: value.clone(), skills: [], git_ref: .None }) }
+    if raw is .Str(source) { return .Some(SkillsFieldEntry { source: source.clone(), skills: [], git_ref: .None }) }
     let .Some(source) = bskills.lock.text_member(raw, "source") else { return .None }
-    let skills: Vec<str> = match bskills.lock.member(raw, "skills") {
+    let skills: Vec<str> = match raw.get_view("skills") {
         .None => [],
         .Some(value) => {
             let texts = text_list(raw, "skills")
@@ -41,7 +41,7 @@ priv fn skills_field_entry(raw: std.json.Value) -> Option<SkillsFieldEntry> {
         },
     }
     let git_ref = bskills.lock.text_member(raw, "ref")
-    if git_ref is .None && bskills.lock.member(raw, "ref") is .Some(_) { return .None }
+    if git_ref is .None && raw.get_view("ref") is .Some(_) { return .None }
     .Some(SkillsFieldEntry { source, skills, git_ref })
 }
 

@@ -1,0 +1,86 @@
+/// Matches one path part against a glob with `*`, `?`, `[..]` and the extended groups, as Node.js
+/// does in `matchesGlob`.
+///
+/// Node builds a regular expression. Here the same expression is a list of `GlobNode`, and a match
+/// walks the set of offsets that the nodes so far can reach. So the time grows with the length of
+/// the pattern times that of the text, where a regular expression could need exponential time.
+namespace bskills.utils
+
+/// A compiled glob for one path part.
+@derive(Eq)
+priv struct GlobSegment {
+    nodes: Vec<GlobNode>,
+}
+
+priv fn compile_glob_segment(pattern: str) -> GlobSegment {
+    let parts = append_rest_to_negations(flatten_parts(parse_glob_parts(pattern)), [])
+    GlobSegment { nodes: compile_glob_parts(parts, GlobPlace { at_start: true, at_end: true, in_negation: false, allow_dot: false }) }
+}
+
+priv fn matches_glob_segment(segment: GlobSegment, text: str) -> bool {
+    let chars = scalars_of(text)
+    walk_glob_nodes(segment.nodes, chars, only_offset(0, chars.len()))[chars.len()]
+}
+
+/// The set of offsets in a text of length `len` that holds only `at`.
+priv fn only_offset(at: u64, len: u64) -> Vec<bool> { [i == at for i in 0..len + 1] }
+
+/// The offsets that `nodes` can reach from those in `from`.
+priv fn walk_glob_nodes(nodes: [GlobNode], text: [u32], from: [bool]) -> Vec<bool> {
+    let reached: Vec<bool> = from.to_vec()
+    for node in nodes {
+        if !reached.contains(true) { return reached }
+        reached = walk_glob_node(node, text, reached)
+    }
+    reached
+}
+
+priv fn walk_glob_options(options: [Vec<GlobNode>], text: [u32], from: [bool]) -> Vec<bool> {
+    let to: Vec<bool> = [false for _ in 0..from.len()]
+    for option in options {
+        let ends = walk_glob_nodes(option, text, from)
+        for i in 0..to.len() { if ends[i] { to[i] = true } }
+    }
+    to
+}
+
+priv fn walk_glob_node(node: GlobNode, text: [u32], from: [bool]) -> Vec<bool> {
+    let len = text.len()
+    match node {
+        .Char { value } => [i > 0 && from[i - 1] && text[i - 1] == value for i in 0..len + 1],
+        .Any => [i > 0 && from[i - 1] for i in 0..len + 1],
+        .Class { class } => [i > 0 && from[i - 1] && glob_class_holds(class, text[i - 1]) for i in 0..len + 1],
+        .Never => [false for _ in 0..len + 1],
+        .NoDot => [from[i] && !(i < len && text[i] == '.') for i in 0..len + 1],
+        .NoDotDirs => {
+            let is_dots = (len == 1 || len == 2) && text.all({ c => c == '.' })
+            [from[i] && !(i == 0 && is_dots) for i in 0..len + 1]
+        }
+        .End => [from[i] && i == len for i in 0..len + 1],
+        .Star { at_least_one } => {
+            let first = len + 1
+            for i in 0..len + 1 { if from[len - i] { first = len - i } }
+            [i > first || (i == first && !at_least_one) for i in 0..len + 1]
+        }
+        .One { options } => walk_glob_options(options, text, from),
+        .Many { options } => {
+            let reached: Vec<bool> = from.to_vec()
+            let fresh: Vec<bool> = from.to_vec()
+            while fresh.contains(true) {
+                let ends = walk_glob_options(options, text, fresh)
+                for i in 0..len + 1 {
+                    fresh[i] = ends[i] && !reached[i]
+                    if ends[i] { reached[i] = true }
+                }
+            }
+            reached
+        }
+        .NotAhead { options } => {
+            let to: Vec<bool> = from.to_vec()
+            for at in 0..len + 1 {
+                if from[at] && walk_glob_options(options, text, only_offset(at, len)).contains(true) { to[at] = false }
+            }
+            to
+        }
+    }
+}

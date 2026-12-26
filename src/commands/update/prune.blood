@@ -110,7 +110,7 @@ pub fn Context.prune_skip_reason(ctx: Context, name: str, is_global: bool, lock:
     let no_hash: Option<str> = .Some("no trusted installed-content hash is available")
     let .Some(entry) = lock.local_entry(name) else { return no_hash }
     if entry.computed_hash == "" { return no_hash }
-    if entry.source_type == "local" || entry.source_type == "node_modules" { return .Some("the skill comes from a local source") }
+    if entry.source_type is .Local | .NodeModules { return .Some("the skill comes from a local source") }
     let skill_path = entry.skill_path ?? ""
     let commit = std.text.ascii_lower_str(entry.commit ?? "")
     if entry.source == "" || skill_path == "" || !bskills.sources.is_commit_sha(commit) {

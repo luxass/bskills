@@ -1,0 +1,62 @@
+/// The size limit for a well-known site's `index.json`, as a config file writes it.
+namespace bskills.config
+
+/// The limit when the config sets none.
+pub const DEFAULT_MAX_INDEX_BYTES: u64 = 1_048_576
+
+/// The largest limit a config may set.
+pub const MAX_WELLKNOWN_INDEX_BYTES: u64 = 67_108_864
+
+priv const MAX_INDEX_SIZE_EXPECTED: str = "a positive byte size up to 64MiB (e.g. 8MiB, 512KiB, or 2097152)"
+
+/// The bytes that `value` stands for: a whole number, or a text such as `8MiB`. `.None` when it is
+/// neither, not positive, or above `MAX_WELLKNOWN_INDEX_BYTES`.
+pub fn parse_well_known_max_index_bytes(value: std.json.Value) -> Option<u64> {
+    match value {
+        .Number(number) => index_bytes(std.num.parse_f64(number.text) ?? 0.0, true),
+        .Str(text) => {
+            let size = text.trim()
+            let split = number_length(size)
+            if split == 0 { return .None }
+            let amount = std.num.parse_f64(size[..split]) ?? 0.0
+            let unit = std.text.ascii_lower_str(size[split..].trim())
+            let .Some(scale) = unit_bytes(unit) else { return .None }
+            index_bytes(amount * scale, scale == 1.0)
+        },
+        _ => .None,
+    }
+}
+
+/// The length of the digits, with an optional fraction, that `text` starts with.
+priv fn number_length(text: str) -> u64 {
+    let whole = digits_from(text, 0)
+    if whole == 0 || whole >= text.len() || text.byte(whole) != '.' { return whole }
+    let end = digits_from(text, whole + 1)
+    if end == whole + 1 { 0 } else { end }
+}
+
+priv fn digits_from(text: str, start: u64) -> u64 {
+    let at = start
+    while at < text.len() && std.text.is_ascii_digit(text.byte(at)) { at += 1 }
+    at
+}
+
+priv fn unit_bytes(unit: str) -> Option<f64> {
+    match unit {
+        "" | "b" => .Some(1.0),
+        "kb" => .Some(1000.0),
+        "kib" => .Some(1024.0),
+        "mb" => .Some(1_000_000.0),
+        "mib" => .Some(1_048_576.0),
+        "gb" => .Some(1_000_000_000.0),
+        "gib" => .Some(1_073_741_824.0),
+        _ => .None,
+    }
+}
+
+priv fn index_bytes(bytes: f64, whole: bool) -> Option<u64> {
+    if !(bytes > 0.0 && bytes <= MAX_WELLKNOWN_INDEX_BYTES.to_f64()) { return .None }
+    let floor = bytes.to_u64()
+    if floor == 0 || (whole && floor.to_f64() != bytes) { return .None }
+    .Some(floor)
+}

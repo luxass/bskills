@@ -9,6 +9,11 @@ priv const PUBLIC_REPO: str = r#"{"private":false,"full_name":"owner/repo"}"#
 /// The environment of a person who allows telemetry.
 priv fn telemetry_on() -> Vec<(str, str)> { [("DISABLE_TELEMETRY", "")] }
 
+/// Turns the `telemetry` setting on in the global config of the test home. Events are sent only then.
+priv fn opt_into_telemetry() needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_file("/home/u/.config/skills/config.yaml", "telemetry: true\n")?
+}
+
 /// The repository `owner/repo` with the skills `alpha` and `gamma`.
 priv fn two_skills() -> Vec<(str, str)> {
     [("repo/skills/alpha/SKILL.md", skill_text("alpha")), ("repo/skills/gamma/SKILL.md", skill_text("gamma"))]
@@ -60,6 +65,7 @@ test "skips GitHub visibility lookups and isPrivate awaits in trackSourceInstall
         ([("DISABLE_TELEMETRY", ""), ("DO_NOT_TRACK", "1")], .None),
         (telemetry_on(), .Some(false)),
         (telemetry_on(), .None),
+        (telemetry_on(), .Some(true)),
     ]
     for at in 0..modes.len() {
         provide { std.sys.MemFs, std.sys.Env.Fixed(add_env(modes[at].0)?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone([]), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web([])?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
@@ -70,8 +76,8 @@ test "skips GitHub visibility lookups and isPrivate awaits in trackSourceInstall
             let skill = SourceSkill { skill: bskills.core.Skill { name: "private-skill", description: "d", path: "/x" }, content: .Folder }
             ctx.track_source_install(fetched, [skill], InstallReport { agents: ["codex"], global: false })
             // Only the last mode has telemetry, so only that one asks GitHub.
-            assert (urls_from("https://api.github.com/repos/acme/public-skills").len() > 0) == (at == 3)
-            assert (http.ClientStubCtrl.requests().len() > 0) == (at == 3)
+            assert (urls_from("https://api.github.com/repos/acme/public-skills").len() > 0) == (at == 4)
+            assert (http.ClientStubCtrl.requests().len() > 0) == (at == 4)
         }
     }
 }
@@ -89,6 +95,7 @@ test "skips GitHub visibility lookup on skills.sh pack pointer installs when tel
             (TELEMETRY, ""),
         ]
         provide { std.sys.MemFs, std.sys.Env.Fixed(add_env(modes[at].0)?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone([("public-skills/SKILL.md", text.clone())]), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(web(routes)?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        if at > 0 { opt_into_telemetry()? }
         for dir in ["/project", "/tmp"] { std.sys.Fs.make_dir_all(dir)? }
             let args: Vec<str> = ["add", "https://skills.sh/p/demo", "-y", "-a", "codex", "--copy"]
             for flag in modes[at].1 { args.push(flag.clone()) }
@@ -110,6 +117,7 @@ test "skips GitHub visibility lookup on skills.sh pack pointer installs when tel
 
 test "sends the source name on add and remove" {
     provide { std.sys.MemFs, std.sys.Env.Fixed(add_env(telemetry_on())?), std.sys.Clock.Fixed, std.sys.Process.Test, FakeClone(two_skills()), std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(audited("{}")?), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        opt_into_telemetry()?
         for dir in ["/project", "/tmp"] { std.sys.Fs.make_dir_all(dir)? }
         assert run_cli(["add", "owner/repo", "-y", "-a", "codex", "--skill", "alpha", "--rename", "secret-alias"])?.status == 0
         let entry = bskills.lock.read_local_lock("/project")?.raw_entry("secret-alias") ?? fail std.NotFound {}

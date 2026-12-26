@@ -1,0 +1,108 @@
+/// The block of entries between two marker lines in the text of a `.gitignore`. Text outside the
+/// markers stays as it is.
+namespace bskills.utils
+
+pub const GITIGNORE_START_MARKER: str = "# skills:start"
+pub const GITIGNORE_END_MARKER: str = "# skills:end"
+
+/// `existing` with `entries` as its managed block, or `.None` when there is nothing to write: the
+/// block is malformed, or there is no file and no entry. No entries remove the block.
+pub fn update_managed_block(existing: Option<str>, entries: [str]) -> Option<str> {
+    let block = block_lines(entries)
+    let .Some(content) = existing else {
+        return if block.len() == 0 { .None } else { .Some("${std.text.join(block, "\n")}\n") }
+    }
+    let text = split_lines(content)
+    let before: Vec<str> = []
+    let after: Vec<str> = []
+    match find_managed_block(text.lines) {
+        .Malformed => return .None,
+        .Missing => {
+            if block.len() == 0 { return .Some(content.clone()) }
+            before = text.lines.clone()
+            trim_blank_end(mut before)
+            if before.len() > 0 { before.push("") }
+        }
+        .Found { start, end, .. } => {
+            before = text.lines[..start].to_vec()
+            after = text.lines[end + 1..].to_vec()
+            if block.len() == 0 { close_gap(mut before, mut after) }
+        }
+    }
+    let lines = move before
+    lines.append_move(move block)
+    lines.append_move(move after)
+    if lines.len() == 0 { .Some("") } else { .Some("${std.text.join(lines, text.eol)}${text.eol}") }
+}
+
+/// The lines of a block with `entries`, sorted and without repeats; none when there is no entry.
+priv fn block_lines(entries: [str]) -> Vec<str> {
+    if entries.len() == 0 { return [] }
+    let lines: Vec<str> = [GITIGNORE_START_MARKER]
+    lines.append_move(sorted_unique(entries))
+    lines.push(GITIGNORE_END_MARKER.clone())
+    lines
+}
+
+priv fn sorted_unique(entries: [str]) -> Vec<str> {
+    let sorted = entries.to_vec()
+    sorted.sort()
+    sorted.dedup()
+    sorted
+}
+
+/// Leaves no blank lines at the ends of the file, nor two in a row, where the block was.
+priv fn close_gap(mut before: Vec<str>, mut after: Vec<str>) {
+    let blank_start = std.slice.find_index(after, { line => !is_blank(line) }) ?? after.len()
+    if blank_start == after.len() { trim_blank_end(mut before) }
+    if blank_start == after.len() || before.all({ line => is_blank(line) }) {
+        after.drop_front(blank_start)
+        if before.all({ line => is_blank(line) }) { before.clear() }
+    } else if blank_start > 0 && is_blank(before[before.len() - 1]) {
+        after.drop_front(1)
+    }
+}
+
+priv fn is_blank(line: str) -> bool { trim_js(line) == "" }
+
+priv fn trim_blank_end(mut lines: Vec<str>) {
+    while lines.len() > 0 && is_blank(lines[lines.len() - 1]) { lines.truncate(lines.len() - 1) }
+}
+
+/// The text without its managed block.
+priv fn strip_managed_block(content: str) -> str {
+    let text = split_lines(content)
+    let .Found { start, end, .. } = find_managed_block(text.lines) else { return content.clone() }
+    std.text.join([text.lines[i].clone() for i in 0..text.lines.len() if i < start || i > end], text.eol)
+}
+
+/// Where the managed block is in the lines of a file.
+@derive(Eq, Show)
+priv enum BlockSearch {
+    Missing,
+    /// The start marker has no end marker.
+    Malformed,
+    Found { start: u64, end: u64, entries: Vec<str> },
+}
+
+priv fn find_managed_block(lines: [str]) -> BlockSearch {
+    let .Some(start) = std.slice.find_index(lines, { line => trim_js(line) == GITIGNORE_START_MARKER }) else { return .Missing }
+    let entries: Vec<str> = []
+    for i in start + 1..lines.len() {
+        let line = trim_js(lines[i])
+        if line == GITIGNORE_END_MARKER { return .Found { start, end: i, entries } }
+        if line != "" && !line.starts_with("#") { entries.push(move line) }
+    }
+    .Malformed
+}
+
+priv struct TextLines {
+    lines: Vec<str>,
+    eol: str,
+}
+
+priv fn split_lines(content: str) -> TextLines {
+    let lines = content.replace("\r\n", "\n").split("\n")
+    if lines.len() > 0 && lines[lines.len() - 1] == "" { lines.truncate(lines.len() - 1) }
+    TextLines { lines, eol: if content.contains("\r\n") { "\r\n" } else { "\n" } }
+}

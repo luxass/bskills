@@ -7,7 +7,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | --- | ---: | ---: | --- | --- |
 | `cli-preview/preview.test.ts` | 4 | 0 | n/a | preview image tooling |
 | `e2e/api.e2e.ts` | 9 | 7 | ported | run by `tools/live-tests.mjs` through the CLI; the interop case (CLI and library on one project) and the type declarations are n/a, as the JavaScript API has no port |
-| `e2e/blob.e2e.ts` | 2 | 2 | ported | run by `tools/live-tests.mjs`, with `tools/skill-server.mjs` in place of skills.sh; not run yet on this port, since raw.githubusercontent.com was out of reach |
+| `e2e/blob.e2e.ts` | 2 | 2 | ported | run by `tools/live-tests.mjs`, with `tools/skill-server.mjs` in place of skills.sh; they pass in the nightly CI run |
 | `e2e/github.e2e.ts` | 7 | 7 | ported | run by `tools/live-tests.mjs` |
 | `e2e/notion.e2e.ts` | 7 | 7 | ported | run by `tools/live-tests.mjs` with a stand-in for `ntn`, as upstream does |
 | `e2e/npm.e2e.ts` | 3 | 3 | ported | run by `tools/live-tests.mjs` with a prepared `node_modules` in place of `npm install` |
@@ -46,7 +46,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `src/utils/test-utils.test.ts` | 7 | 0 | n/a | tests upstream's vitest helpers |
 | `tests/agent-profile-paths.test.ts` | 2 | 2 | ported | tested with the commands `add` and `remove`; the Node API is not ported |
 | `tests/antigravity-global-install.test.ts` | 14 | 14 | ported |  |
-| `tests/api.test.ts` | 34 | 29 | ported | the behavior that the CLI shares is in `src/commands/library_behavior_tests.blood`, for clone errors in `src/sources/git_tests.blood`, and for colliding names in `src/commands/add/add_option_tests.blood`. Five cases are n/a without the JavaScript API: `isDiagnostic`, cancellation in `install:start`, `dispose` during an install, a renamed duplicate with `duplicates: error`, and silence on a GitHub rate limit (the CLI warns, tested in `add_snapshot_tests`). The symlink case is ported too, but not counted, since it is a `unixOnly(` call. The CLI ignores `duplicates: error` and `symlinks: reject`, as upstream's CLI does |
+| `tests/api.test.ts` | 34 | 29 | ported | the behavior that the CLI shares is in `src/commands/library_behavior_tests.blood`, for clone errors in `src/sources/git/clone_tests.blood`, and for colliding names in `src/commands/add/add_option_tests.blood`. Five cases are n/a without the JavaScript API: `isDiagnostic`, cancellation in `install:start`, `dispose` during an install, a renamed duplicate with `duplicates: error`, and silence on a GitHub rate limit (the CLI warns, tested in `add_snapshot_tests`). The symlink case is ported too, but not counted, since it is a `unixOnly(` call. The CLI ignores `duplicates: error` and `symlinks: reject`, as upstream's CLI does |
 | `tests/blob-fallback-output.test.ts` | 5 | 5 | ported |  |
 | `tests/blob-fallback-reason.test.ts` | 1 | 1 | ported |  |
 | `tests/blob-fetch-tree-auth.test.ts` | 16 | 16 | ported | the two private-repository 404 cases have the same title and share one test |
@@ -80,7 +80,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `tests/remove-telemetry-source.test.ts` | 4 | 4 | ported | in `src/commands/remove/remove_telemetry_tests.blood` |
 | `tests/rename-telemetry.test.ts` | 9 | 9 | ported |  |
 | `tests/rename.test.ts` | 3 | 3 | ported |  |
-| `tests/sanitize-terminal.test.ts` | 9 | 9 | ported | the archive path case is in `src/sources/archive_tests.blood`, without its time limit |
+| `tests/sanitize-terminal.test.ts` | 9 | 9 | ported | the archive path case is in `src/sources/archive/limits_tests.blood`, without its time limit |
 | `tests/skill-discovery.test.ts` | 13 | 13 | ported |  |
 | `tests/skill-hash.test.ts` | 4 | 4 | ported |  |
 | `tests/skill-matching.test.ts` | 4 | 4 | ported |  |
@@ -101,3 +101,36 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `tests/wellknown-eve.test.ts` | 5 | 5 | ported |  |
 | `tests/wellknown-provider.test.ts` | 33 | 33 | ported | the limit is an option; the case for the global setter is tested through `wellKnown.maxIndexSize` |
 | `tests/wellknown-update.test.ts` | 9 | 9 | ported |  |
+
+## Differences on purpose
+
+Files, flags, exit codes, `--json` output and `SKILLS_*` codes are the same. These are not:
+
+**Telemetry**
+
+- Usage events go to skills.sh only when `telemetry` is set to `true`. Upstream sends them unless you opt out. `DISABLE_TELEMETRY`, `DO_NOT_TRACK` and `--no-telemetry` work as in upstream.
+- Security audits run by default, and stop when you refuse telemetry, as in upstream.
+
+**What you see**
+
+- The output has its own compact layout, a red logo, and names `bskills` in hints.
+- Errors start with `Error: `. Parser errors for JSON and YAML, system errors and an invalid search response have other wording.
+- The version is that of bskills, not upstream's.
+- The notice about updates of other skills is checked after the install, for at most 1.5 seconds.
+
+**Safer where upstream is loose**
+
+- `update` does not overwrite a skill folder that is read-only: it fails and keeps the old copy.
+- `update --prune` keeps the shared copy and the lock entry of a skill whose agent copy it could not remove, and fails.
+- An install is skipped when the agent folder reaches the source through a linked parent folder.
+- A `migrate` copy that fails halfway is removed.
+- Errors of `git clone` are shown without credentials and terminal escapes.
+- A `config` edit changes only the lines of its key. An edit that would damage the layout of the file fails with `SKILLS_CONFIG_PARSE_ERROR`.
+
+**Limits**
+
+- Notion packs are downloaded one after another.
+- A missing home folder fails with `SKILLS_HOME_NOT_FOUND`. A missing editor for `config edit` gives a short error.
+- File names that are not Unicode cannot be copied.
+- Entries of a version 1 lock with non-ASCII paths migrate as unverified, and `migrate` sorts non-ASCII names by code point.
+- Glob classes such as `[:alpha:]` match ASCII only.

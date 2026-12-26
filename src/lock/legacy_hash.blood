@@ -30,10 +30,7 @@ priv fn collect_legacy_files(dir: str, prefix: str, mut paths: Vec<str>) needs {
 }
 
 priv fn is_printable_ascii(text: str) -> bool {
-    for i in 0..text.len {
-        if text.byte(i) < 0x20 || text.byte(i) > 0x7e { return false }
-    }
-    true
+    text.find_byte_from(0, { b => b < 0x20 || b > 0x7e }) is .None
 }
 
 /// Sorts `names` as JavaScript's `localeCompare` does. By code point when one is not ASCII.
@@ -47,7 +44,7 @@ priv const COLLATION_ORDER: str = " _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$0123456789
 /// Compares printable ASCII as `localeCompare` does in English: letters without regard to case
 /// first; when all are equal, the first difference in case decides, lower before upper.
 priv fn compare_ascii_locale(a: str, b: str) -> std.Ordering {
-    let shared = if a.len < b.len { a.len } else { b.len }
+    let shared = std.num.min(a.len(), b.len())
     for i in 0..shared {
         let order = collation_weight(a.byte(i)).cmp(collation_weight(b.byte(i)))
         if !(order is .Equal) { return order }
@@ -60,8 +57,5 @@ priv fn compare_ascii_locale(a: str, b: str) -> std.Ordering {
 priv fn collation_weight(c: u8) -> u64 {
     if c >= 'a' && c <= 'z' { return 100 + (c - 'a').to_u64() }
     if c >= 'A' && c <= 'Z' { return 100 + (c - 'A').to_u64() }
-    for i in 0..COLLATION_ORDER.len {
-        if COLLATION_ORDER.byte(i) == c { return i }
-    }
-    0
+    COLLATION_ORDER.find_byte_from(0, { b => b == c }) ?? 0
 }

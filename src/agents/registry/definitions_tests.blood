@@ -1,0 +1,305 @@
+namespace bskills.agents
+
+priv fn test_host() -> Host { Host { cwd: "/tmp/project", home: "/tmp/home", config_home: "/tmp/home/.config" } }
+
+priv fn spec_of(id: str) -> AgentSpec fails { std.NotFound } {
+    match get_agent(id) {
+        .Some(spec) => spec,
+        .None => fail std.NotFound {},
+    }
+}
+
+priv fn is_valid_agent_id(id: str) -> bool { get_agent(id) is .Some(_) }
+
+/// Reads the table without `needs`, so the compiler proves that it touches no file or variable.
+priv fn openclaw_line() -> str {
+    match get_agent("openclaw") {
+        .Some(spec) => "${spec.display_name} ${spec.skills_dir}",
+        .None => "",
+    }
+}
+
+/// Whether `id` counts as installed when only `path` exists.
+priv fn installed_with(id: str, path: str) -> bool needs { std.sys.Env } fails { std.NotFound, std.sys.IoError } {
+    let spec = spec_of(id)?
+    provide { std.sys.MemFs } {
+        if path != "" { std.sys.Fs.make_dir_all(path)? }
+        spec.is_installed(test_host())
+    }
+}
+
+test "performs zero filesystem I/O, homedir(), or platform() calls at module import time" {
+    assert openclaw_line() == "OpenClaw .agents/skills"
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        assert spec_of("openclaw")?.global_dir(test_host()) == .Some("/tmp/home/.openclaw/skills")
+    }
+}
+
+test "supports standard object reflection and caches AgentConfig instances per id" {
+    let ids = get_agent_ids()
+    assert ids.len() == AGENT_SPECS.len()
+    for id in ids { assert spec_of(id)?.id == id }
+    assert is_valid_agent_id("claude-code")
+    assert !is_valid_agent_id("nonexistent-agent")
+    assert get_agent("nonexistent-agent") is .None
+}
+
+test "resolves environment-dependent globalSkillsDir dynamically without re-importing" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/tmp/home")
+        let claude = spec_of("claude-code")?
+        for dir in ["/tmp/dynamic-claude-1", "/tmp/dynamic-claude-2"] {
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", dir)
+            assert claude.global_dir(Host.from_env("/tmp/project")?) == .Some("$dir/skills")
+        }
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/tmp/dynamic-xdg")
+        assert spec_of("universal")?.global_dir(Host.from_env("/tmp/project")?) == .Some("/tmp/dynamic-xdg/agents/skills")
+    }
+}
+
+test "a missing home folder is an error, not a path in the project" {
+    provide { std.sys.Env.Test } {
+        let code = try { Host.from_env("/tmp/project")?.home } catch { bskills.core.Diag { code, .. } => code }
+        assert code == "SKILLS_HOME_NOT_FOUND"
+    }
+}
+
+test "resolves OpenClaw global skills dir in fallback order (~/.openclaw -> ~/.clawdbot -> ~/.moltbot)" {
+    let openclaw = spec_of("openclaw")?
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        assert openclaw.global_dir(test_host()) == .Some("/tmp/home/.openclaw/skills")
+        for name in [".moltbot", ".clawdbot", ".openclaw"] {
+            std.sys.Fs.make_dir_all("/tmp/home/$name")?
+            assert openclaw.global_dir(test_host()) == .Some("/tmp/home/$name/skills")
+        }
+    }
+}
+
+test "detects ZCode, Kimchi, MiniMax Code, and Posit Assistant from documented paths and fallbacks" {
+    provide { std.sys.Env.Test } {
+        let cases: Vec<(str, Vec<str>)> = [
+            ("zcode", ["/tmp/home/.zcode", "/Applications/ZCode.app"]),
+            ("kimchi", ["/tmp/home/.config/kimchi"]),
+            ("minimax-code", ["/tmp/home/.minimax", "/Applications/MiniMax Code.app"]),
+            ("posit-assistant", ["/tmp/home/.posit/assistant", "/tmp/home/.positai"]),
+        ]
+        for case in cases {
+            assert spec_of(case.0)?.skills_dir == ".agents/skills"
+            assert !installed_with(case.0, "")?
+            for path in case.1 { assert installed_with(case.0, path)? }
+        }
+    }
+}
+
+test "detects Sarvam Code, Grok Build, and Rovo Dev from their home directories" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SARVAM_HOME", "/tmp/sarvam")
+        std.sys.Env.Test.set("GROK_HOME", "/tmp/grok")
+        assert installed_with("sarvam-code", "/tmp/sarvam")?
+        assert !installed_with("sarvam-code", "/tmp/home/.sarvam")?
+        assert installed_with("grok", "/tmp/grok")?
+        assert !installed_with("grok", "/tmp/home/.grok")?
+        assert !installed_with("rovodev", "/tmp/home")?
+        assert installed_with("rovodev", "/tmp/home/.rovo")?
+        assert installed_with("rovodev", "/tmp/home/.rovodev")?
+    }
+}
+
+test "tightens AstrBot global and project-local detection to explicit AstrBot markers" {
+    let astrbot = spec_of("astrbot")?
+    provide { std.sys.Env.Test } {
+        assert !installed_with("astrbot", "/tmp/project/data")?
+        assert !installed_with("astrbot", "/tmp/project/data/skills")?
+        std.sys.Env.Test.set("ASTRBOT_ROOT", "   ")
+        assert !installed_with("astrbot", "")?
+        assert installed_with("astrbot", "/tmp/home/.astrbot")?
+        assert installed_with("astrbot", "/tmp/project/astrbot")?
+        assert installed_with("astrbot", "/tmp/project/data/plugins")?
+        std.sys.Env.Test.set("ASTRBOT_ROOT", "/opt/astrbot")
+        assert installed_with("astrbot", "")?
+    }
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/tmp/project/data")?
+        std.sys.Fs.make_dir_all("/tmp/home/.astrbot")?
+        assert !astrbot.is_in_project("/tmp/project")
+        std.sys.Fs.make_dir_all("/tmp/project/data/plugins")?
+        assert astrbot.is_in_project("/tmp/project")
+    }
+}
+
+/// The global folder of `id` with `env` set.
+priv fn dir_with(id: str, windows: bool, env: Vec<(str, str)>) -> str fails { std.NotFound } {
+    let host = Host { windows, ..test_host() }
+    let spec = spec_of(id)?
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        for pair in env { std.sys.Env.Test.set(pair.0, pair.1) }
+        spec.global_dir(host) ?? ""
+    }
+}
+
+test "resolves OpenClaw OPENCLAW_STATE_DIR and OPENCLAW_HOME overrides" {
+    assert dir_with("openclaw", false, [("OPENCLAW_STATE_DIR", "/tmp/home/work")])? == "/tmp/home/work/skills"
+    assert dir_with("openclaw", false, [("OPENCLAW_HOME", "/tmp/home/alternate"), ("OPENCLAW_STATE_DIR", " ~/work ")])?
+        == "/tmp/home/alternate/work/skills"
+    assert dir_with("openclaw", false, [("OPENCLAW_STATE_DIR", "./work")])? == "/tmp/project/work/skills"
+    assert dir_with("openclaw", false, [("OPENCLAW_HOME", "~/alternate")])? == "/tmp/home/alternate/.openclaw/skills"
+    for ignored in [" ", "undefined", "null"] {
+        assert dir_with("openclaw", false, [("OPENCLAW_HOME", ignored.clone())])? == "/tmp/home/.openclaw/skills"
+    }
+}
+
+test "resolves Hermes home on POSIX and Windows with expansion and prototype safety" {
+    assert dir_with("hermes-agent", false, [])? == "/tmp/home/.hermes/skills"
+    assert dir_with("hermes-agent", false, [("HERMES_DATA_DIR_SUFFIX", "-work")])? == "/tmp/home/.hermes-work/skills"
+    assert dir_with("hermes-agent", false, [("HERMES_HOME", "$$ROOT/$${P}"), ("ROOT", "~/profiles"), ("P", "work")])?
+        == "/tmp/home/profiles/work/skills"
+    assert dir_with("hermes-agent", false, [("HERMES_HOME", "$$UNSET/work")])? == "$$UNSET/work/skills"
+    assert dir_with("hermes-agent", false, [("HERMES_HOME", "$${toString}/work")])? == "$${toString}/work/skills"
+    assert dir_with("hermes-agent", false, [("HERMES_HOME", "./work")])? == "work/skills"
+    assert dir_with("hermes-agent", false, [("HERMES_HOME", "%P%/work"), ("P", "other")])? == "%P%/work/skills"
+
+    assert dir_with("hermes-agent", true, [("LOCALAPPDATA", "/tmp/home/Local"), ("HERMES_DATA_DIR_SUFFIX", "-work")])?
+        == "/tmp/home/Local/hermes-work/skills"
+    assert dir_with("hermes-agent", true, [("LOCALAPPDATA", " ")])? == "/tmp/home/AppData/Local/hermes/skills"
+    assert dir_with("hermes-agent", true, [("HERMES_HOME", " /tmp/home/profile "), ("HERMES_DATA_DIR_SUFFIX", "-work")])?
+        == "/tmp/home/profile/skills"
+    assert dir_with("hermes-agent", true, [("HERMES_HOME", "%LOCALAPPDATA%/work"), ("LOCALAPPDATA", "/tmp/home")])?
+        == "/tmp/home/work/skills"
+    assert dir_with("hermes-agent", true, [("HERMES_HOME", "%toString%/work")])? == "%toString%/work/skills"
+}
+
+test "resolves Qwen Code QWEN_HOME without trimming or env expansion" {
+    let cases = [
+        ("", "/tmp/home/.qwen"),
+        (" ", "/tmp/project/ "),
+        ("~", "/tmp/home"),
+        ("~/work", "/tmp/home/work"),
+        ("~\\work", "/tmp/home/work"),
+        ("~other-user", "/tmp/project/~other-user"),
+        ("./work", "/tmp/project/work"),
+        ("$$P/work", "/tmp/project/$$P/work"),
+    ]
+    for case in cases {
+        provide { std.sys.MemFs, std.sys.Env.Test } {
+            std.sys.Env.Test.set("QWEN_HOME", case.0)
+            std.sys.Env.Test.set("P", "other")
+            assert spec_of("qwen-code")?.global_dir(test_host()) == .Some("/tmp/home/.agents/skills")
+            let want = "${case.1}/skills"
+            assert migratable_legacy_skills_dirs(true, test_host()).contains(want)
+        }
+    }
+}
+
+test "$$agent detects only the active profile directory" {
+    let cases = [
+        ("openclaw", "OPENCLAW_STATE_DIR", ".openclaw"),
+        ("hermes-agent", "HERMES_HOME", ".hermes"),
+        ("qwen-code", "QWEN_HOME", ".qwen"),
+    ]
+    for case in cases {
+        let spec = spec_of(case.0)?
+        provide { std.sys.MemFs, std.sys.Env.Test } {
+            std.sys.Env.Test.set(case.1, "/tmp/active")
+            std.sys.Fs.make_dir_all("/tmp/home/${case.2}")?
+            if spec.reads_canonical_globally() {
+                assert spec.global_dir(test_host()) == .Some("/tmp/home/.agents/skills")
+                assert migratable_legacy_skills_dirs(true, test_host()).contains("/tmp/active/skills")
+            } else {
+                assert spec.global_dir(test_host()) == .Some("/tmp/active/skills")
+            }
+            assert !spec.is_installed(test_host())
+            std.sys.Fs.make_dir_all("/tmp/active")?
+            assert spec.is_installed(test_host())
+        }
+    }
+}
+
+test "detects an Eve project from agent/ and the eve package dependency" {
+    let eve = spec_of("eve")?
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/tmp/project/agent")?
+        assert !eve.is_installed(test_host())
+        let cases = [
+            ("{\"dependencies\":{\"eve\":\"^0.11.5\"}}", true),
+            ("{\"devDependencies\":{\"eve\":\"^0.11.5\"}}", true),
+            ("{\"dependencies\":{\"eve\":\"\"}}", false),
+            ("{\"dependencies\":{\"other\":\"1\"}}", false),
+            ("not json", false),
+        ]
+        for case in cases {
+            std.sys.Fs.write("/tmp/project/package.json", std.slice.to_vec(std.bytes.of_str(case.0).view_of()))?
+            assert detect_installed_agents(test_host()).contains("eve") == case.1
+            assert eve.is_in_project("/tmp/project") == case.1
+        }
+    }
+}
+
+test "a broken symlink does not make an agent detected" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/tmp/home")?
+        std.sys.Fs.symlink("/nowhere", "/tmp/home/.cursor")?
+        assert !detect_installed_agents(test_host()).contains("cursor")
+    }
+}
+
+test "exposes declarative agent capability helpers cleanly" {
+    assert spec_of("claude-code")?.supports_global_install()
+    assert !spec_of("eve")?.supports_global_install() && !spec_of("promptscript")?.supports_global_install()
+    assert get_subagent_agents() == ["eve"] && get_own_canonical_agents() == ["eve"]
+    assert get_use_supported_agents() == ["claude-code", "codex", "sarvam-code"]
+    assert spec_of("claude-code")?.use_command == .Some("claude")
+    assert spec_of("replit")?.exclude_from_find_skills
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let dirs = agent_skills_dirs(true, test_host())
+        assert dirs.contains(AgentDir { agent: "claude-code", dir: "/tmp/home/.claude/skills" })
+        assert !dirs.any({ entry => entry.agent == "eve" })
+        std.sys.Fs.make_dir_all("/tmp/project/agent/subagents/helper")?
+        assert get_all_subagent_skills_dirs("/tmp/project")
+            == [AgentDir { agent: "eve", dir: "/tmp/project/agent/subagents/helper/skills" }]
+    }
+}
+
+test "registers universal and XDG-backed agents with expected global and discovery paths" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let host = test_host()
+        let shared = "/tmp/home/.agents/skills"
+        for id in ["fx", "zencoder", "pi", "sarvam-code", "goose", "qoder-cn"] {
+            let spec = spec_of(id)?
+            assert spec.skills_dir == ".agents/skills" && spec.global_dir(host) == .Some(shared.clone())
+            assert spec.is_universal() && spec.reads_canonical_globally()
+        }
+        assert get_visible_universal_agents().contains("fx") && !get_visible_universal_agents().contains("qoder-cn")
+        assert get_universal_agents().contains("fx") && !get_non_universal_agents().contains("fx")
+        assert !is_valid_agent_id("kimi-cli")
+        for id in ["kimi-code-cli", "cline", "cursor", "antigravity-cli"] {
+            assert spec_of(id)?.global_dir(host) == .Some(shared.clone())
+        }
+        assert spec_of("antigravity")?.global_dir(host) == .Some("/tmp/home/.gemini/config/skills")
+        assert spec_of("universal")?.global_dir(host) == .Some("/tmp/home/.config/agents/skills")
+
+        for (id, project_dir) in [("forgecode", ".forge/skills"), ("jazz", ".jazz/skills")] {
+            let spec = spec_of(id)?
+            assert !spec.is_universal() && spec.reads_canonical_globally()
+            assert spec.base_dir(true, host) == shared && spec.base_dir(false, host) == "/tmp/project/$project_dir"
+        }
+        for id in ["cortex", "hermes-agent", "ona", "openclaw"] {
+            assert spec_of(id)?.is_universal() && !spec_of(id)?.reads_canonical_globally()
+        }
+        assert !spec_of("replit")?.supports_global_install() && !spec_of("replit")?.reads_canonical_globally()
+    }
+    let known = agent_project_skill_dirs()
+    for name in [
+        "augment", "autohand", "codestudio", "commandcode", "cortex", "crush", "devin", "goose", "grok", "hermes",
+        "junie", "kimchi", "kiro", "mcpjam", "minimax", "mux", "ona", "openhands", "pochi", "posit/assistant",
+        "qoder", "qwen", "reasonix", "roo", "rovodev", "tabnine/agent", "vibe", "windsurf", "zcode", "zencoder",
+    ] { assert known.contains(".$name/skills") }
+}
+
+test "does not read the canonical directory globally for standalone Antigravity IDE" {
+    assert !spec_of("antigravity")?.reads_canonical_globally()
+    for id in ["antigravity-cli", "codex", "github-copilot"] { assert spec_of(id)?.reads_canonical_globally() }
+}
+
+test "fixture agents still differ in global support" {
+    assert spec_of("claude-code")?.supports_global_install() && !spec_of("promptscript")?.supports_global_install()
+}

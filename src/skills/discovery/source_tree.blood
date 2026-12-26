@@ -1,0 +1,98 @@
+/// A source folder that is not trusted, and the only way that discovery reads it.
+///
+/// A `SKILL.md` counts only when its real path is inside the real source folder, so a symlink in a
+/// source cannot read other files of this machine.
+namespace bskills.skills
+
+/// A source folder and the folder listings read from it.
+pub struct SourceTree {
+    priv base: str,
+    /// `.None` when `base` does not exist, or when links need no check.
+    priv real_base: Option<str>,
+    priv listings: Map<str, Vec<std.sys.DirEntry>> = Map.new(),
+}
+
+/// A `SKILL.md` that is inside its source.
+priv struct SkillMdPath {
+    path: str,
+    real_path: str,
+}
+
+/// The source in the absolute folder `base`.
+pub fn SourceTree.new(base: str) -> SourceTree needs { std.sys.Fs } {
+    SourceTree { base: base.clone(), real_base: (try bskills.utils.real_path(base)).ok() }
+}
+
+/// As `new`, but `real_case` neither checks links nor needs the folders to exist. No path counts as
+/// contained.
+pub fn SourceTree.unchecked(base: str) -> SourceTree { SourceTree { base: base.clone(), real_base: .None } }
+
+/// The real path of `path` when it exists inside the source.
+pub fn SourceTree.contained_real_path(tree: SourceTree, path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(base) = tree.real_base else { return .None }
+    (try bskills.utils.real_path(path)).ok().filter { real => bskills.utils.is_path_within(real, base) }
+}
+
+/// The entries of `dir`; none when it cannot be read. Each folder is read once.
+pub fn SourceTree.entries(mut tree: SourceTree, dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    tree.listings.get_or_insert_with(std.path.normalize(dir), { => std.sys.Fs.list(std.path.normalize(dir)) ?? [] })
+}
+
+/// The `SKILL.md` in `dir` whose real path is a file inside the source.
+pub fn SourceTree.contained_skill_md(mut tree: SourceTree, dir: str) -> Option<SkillMdPath> needs { std.sys.Fs } {
+    if tree.real_base is .None { return .None }
+    for name in skill_md_names(tree.entries(dir)) {
+        let path = std.path.normalize(std.path.join(dir, name))
+        if tree.contained_real_path(path) is .Some(real) && is_file(real) { return .Some(SkillMdPath { path, real_path: real }) }
+    }
+    .None
+}
+
+/// The absolute path of the `SKILL.md` at `path` below the source, when it is a file inside it.
+pub fn SourceTree.skill_file_at(tree: SourceTree, path: str) -> Option<str> needs { std.sys.Fs } {
+    if !is_subpath_safe(tree.base, path) { return .None }
+    let file = std.path.normalize(if path.starts_with("/") { path.clone() } else { std.path.join(tree.base, path) })
+    if !is_skill_md_name(std.path.file_name(file) ?? "") { return .None }
+    if tree.contained_real_path(std.path.parent(file) ?? "") is .None { return .None }
+    if tree.contained_real_path(file) is .Some(real) && is_file(real) { .Some(file) } else { .None }
+}
+
+/// `path` below `base` with the letter case that the folders have on disk. `.None` when a folder is
+/// missing or a link leaves the source; without a real base the rest of the path is kept instead.
+pub fn SourceTree.real_case(mut tree: SourceTree, base: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    let is_checked = tree.real_base is .Some(_)
+    let current = base.clone()
+    let is_known = true
+    for segment in path.replace("\\", "/").split("/") {
+        if segment == "" || segment == "." { continue }
+        let found: Option<std.sys.DirEntry> = if is_known { folder_entry(tree.entries(current), segment) } else { .None }
+        let .Some(entry) = found else {
+            if is_checked { return .None }
+            is_known = false
+            current = std.path.join(current, segment)
+            continue
+        }
+        current = std.path.join(current, entry.name)
+        if entry.kind == .Symlink {
+            if !is_checked { is_known = false } else if tree.contained_real_path(current) is .None { return .None }
+        }
+    }
+    .Some(current)
+}
+
+/// The folder or link called `name`: exactly, or else in another letter case.
+priv fn folder_entry(entries: [std.sys.DirEntry], name: str) -> Option<std.sys.DirEntry> {
+    let lower = bskills.utils.to_lowercase(name)
+    let other: Option<std.sys.DirEntry> = .None
+    for entry in entries {
+        if entry.kind != .Dir && entry.kind != .Symlink { continue }
+        if entry.name == name { return .Some(entry.clone()) }
+        if other is .None && bskills.utils.to_lowercase(entry.name) == lower { other = .Some(entry.clone()) }
+    }
+    other
+}
+
+/// Whether `subpath` stays inside `base`. Compares the text only.
+pub fn is_subpath_safe(base: str, subpath: str) -> bool {
+    bskills.utils.is_path_within(std.path.join(base, "./${subpath}"), base)
+}

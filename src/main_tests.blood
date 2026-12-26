@@ -67,6 +67,7 @@ test "sends telemetry also when the command fails" {
     provide { std.sys.MemFs, std.sys.Env.Fixed(person_env()?), std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
         for wanted in [0u8, 1] {
             let ctx = bskills.commands.new_context(["find"], "/project", VERSION)?
+            ctx.telemetry.configured = .Some(true)
             let status = run_and_flush(mut ctx) { mut ctx =>
                 ctx.telemetry.track(.Find { query: "x", result_count: 0, interactive: false })
                 wanted
