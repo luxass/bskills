@@ -34,7 +34,7 @@ priv fn migration_json(plan: MigrationPlan, result: MigrationResult, dry_run: bo
         failed.push(row)
     }
     let all = bskills.lock.empty_object()
-    bskills.lock.set_member(mut all, "scope", bskills.lock.json_text(if plan.global { "global" } else { "project" }))
+    bskills.lock.set_member(mut all, "scope", bskills.lock.json_text(scope_id(plan.global)))
     bskills.lock.set_member(mut all, "dryRun", .Bool { value: dry_run })
     bskills.lock.set_member(mut all, "canonicalDir", bskills.lock.json_text(plan.canonical_dir))
     bskills.lock.set_member(mut all, "actions", actions_json(plan.actions))
@@ -44,70 +44,92 @@ priv fn migration_json(plan: MigrationPlan, result: MigrationResult, dry_run: bo
     std.json.encode_pretty(all)
 }
 
-pub fn MigrationPlan.skipped_for(plan: MigrationPlan, reason: MigrateSkipReason) -> Vec<MigrateSkipped> {
-    [item.clone() for item in plan.skipped if item.reason == reason]
-}
+pub fn MigrationPlan.has_skipped(plan: MigrationPlan, reason: MigrateSkipReason) -> bool { plan.skipped.any({ item => item.reason == reason }) }
+
+priv fn count_skipped(plan: MigrationPlan, reason: MigrateSkipReason) -> u64 { plan.skipped.count({ item => item.reason == reason }) }
 
 /// `path` as messages show it.
-pub fn Context.shown_path(ctx: Context, path: str) -> str needs { std.sys.Env } {
-    bskills.skills.sanitize_metadata(bskills.ui.shorten_path(path, ctx.host.cwd))
+priv fn shown_path(path: str, cwd: str) -> str needs { std.sys.Env } {
+    bskills.skills.sanitize_metadata(bskills.ui.shorten_path(path, cwd))
 }
 
-pub fn Context.print_dim(ctx: Context, text: str) needs { std.sys.Stdio } {
-    let palette = ctx.console.palette
-    ctx.console.print_line("${palette.start_dim()}${text}${palette.reset()}")
+priv fn print_dim(console: bskills.ui.Console, text: str) needs { std.sys.Stdio } {
+    console.print_line("${console.palette.start_dim()}${text}${console.palette.reset()}")
 }
 
-priv fn Context.print_skipped_paths(ctx: Context, items: Vec<MigrateSkipped>) needs { std.sys.Env, std.sys.Stdio } {
-    let palette = ctx.console.palette
-    for item in items { ctx.console.print_line("  ${palette.start_dim()}•${palette.reset()} ${ctx.shown_path(item.from)}") }
+/// Prints the paths of the entries that were skipped for `reason`.
+priv fn print_skipped_paths(console: bskills.ui.Console, cwd: str, plan: MigrationPlan, reason: MigrateSkipReason) needs { std.sys.Env, std.sys.Stdio } {
+    let palette = console.palette
+    for item in plan.skipped {
+        if item.reason == reason { console.print_line("  ${palette.start_dim()}•${palette.reset()} ${shown_path(item.from, cwd)}") }
+    }
+}
+
+/// Says that the shared folder `target` cannot be written to safely, so nothing is migrated.
+priv fn print_unsafe_destination(palette: bskills.ui.Palette, plan: MigrationPlan, target: str) needs { std.sys.Stdio } {
+    let scope = scope_id(plan.global)
+    std.sys.Stdio.eprintln("${palette.start_yellow()}Skipped migration: ${bskills.skills.sanitize_metadata(target)} contains a symlink or resolves outside the ${scope} directory.${palette.reset()}")
 }
 
 /// Prints what will change and what stays as it is.
-pub fn Context.print_plan(ctx: Context, plan: MigrationPlan, target: str) needs { std.sys.Env, std.sys.Stdio } {
-    let palette = ctx.console.palette
-    let scope = if plan.global { "global" } else { "project" }
+priv fn print_migration_plan(console: bskills.ui.Console, cwd: str, plan: MigrationPlan, target: str) needs { std.sys.Env, std.sys.Stdio } {
+    let palette = console.palette
+    let scope = scope_id(plan.global)
     let has_actions = plan.actions.len() > 0
     if has_actions {
-        ctx.console.print_line()
-        ctx.console.print_line("${palette.start_bold()}Planned ${scope} migration to ${palette.start_cyan()}${target}${palette.reset()}${palette.start_bold()}:${palette.reset()}")
-        ctx.console.print_line()
+        console.print_line()
+        console.print_line("${palette.start_bold()}Planned ${scope} migration to ${palette.start_cyan()}${target}${palette.reset()}${palette.start_bold()}:${palette.reset()}")
+        console.print_line()
         for action in plan.actions {
-            let from = ctx.shown_path(action.from)
-            ctx.console.print_line(match action.kind {
-                .Copy => "  ${palette.start_cyan()}copy${palette.reset()}   ${from} ${palette.start_dim()}→${palette.reset()} ${ctx.shown_path(action.to)}",
+            let from = shown_path(action.from, cwd)
+            console.print_line(match action.kind {
+                .Copy => "  ${palette.start_cyan()}copy${palette.reset()}   ${from} ${palette.start_dim()}→${palette.reset()} ${shown_path(action.to, cwd)}",
                 .UnlinkSymlink => "  ${palette.start_dim()}unlink${palette.reset()} ${from} ${palette.start_dim()}(redundant canonical symlink)${palette.reset()}",
             })
         }
     } else {
-        ctx.print_dim("No ${scope} legacy skills to migrate into ${target}.")
+        print_dim(console, "No ${scope} legacy skills to migrate into ${target}.")
     }
 
-    let duplicates = plan.skipped_for(.Duplicate)
-    if duplicates.len() > 0 {
-        ctx.console.print_line()
-        ctx.print_dim("${bskills.ui.pluralize(duplicates.len(), "legacy copy", "legacy copies")} already match ${target} (left in place; safe to remove manually):")
-        ctx.print_skipped_paths(duplicates)
+    let duplicates = count_skipped(plan, .Duplicate)
+    if duplicates > 0 {
+        console.print_line()
+        print_dim(console, "${bskills.ui.pluralize(duplicates, "legacy copy", "legacy copies")} already match ${target} (left in place; safe to remove manually):")
+        print_skipped_paths(console, cwd, plan, .Duplicate)
     }
-    let conflicts = plan.skipped_for(.Conflict)
-    if conflicts.len() > 0 {
-        ctx.console.print_line()
+    let conflicts = count_skipped(plan, .Conflict)
+    if conflicts > 0 {
+        console.print_line()
         let problem = if has_actions { "canonical differs" } else { "different content already exists in $target" }
-        ctx.console.print_line("${palette.start_yellow()}Skipped ${bskills.ui.pluralize(conflicts.len(), "conflict")} (${problem}):${palette.reset()}")
-        ctx.print_skipped_paths(conflicts)
+        console.print_line("${palette.start_yellow()}Skipped ${bskills.ui.pluralize(conflicts, "conflict")} (${problem}):${palette.reset()}")
+        print_skipped_paths(console, cwd, plan, .Conflict)
     }
-    let untracked = plan.skipped_for(.Untracked).len()
+    let untracked = count_skipped(plan, .Untracked)
     if !has_actions {
         if untracked > 0 {
-            ctx.console.print_line()
-            ctx.print_dim("${bskills.ui.pluralize(untracked, "untracked legacy skill")} left untouched. Pass --all to include them.")
+            console.print_line()
+            print_dim(console, "${bskills.ui.pluralize(untracked, "untracked legacy skill")} left untouched. Pass --all to include them.")
         }
         return
     }
-    let external = plan.skipped_for(.ExternalSymlink).len()
-    if external > 0 { ctx.print_dim("Skipped ${bskills.ui.pluralize(external, "symlink")} not pointing to ${target}.") }
-    let categories = plan.skipped_for(.CategoryDir).len()
-    if categories > 0 { ctx.print_dim("Skipped ${bskills.ui.pluralize(categories, "category directory", "category directories")} containing nested skills.") }
-    if untracked > 0 { ctx.print_dim("Skipped ${bskills.ui.pluralize(untracked, "untracked skill")} (pass --all to include them).") }
-    ctx.console.print_line()
+    let external = count_skipped(plan, .ExternalSymlink)
+    if external > 0 { print_dim(console, "Skipped ${bskills.ui.pluralize(external, "symlink")} not pointing to ${target}.") }
+    let categories = count_skipped(plan, .CategoryDir)
+    if categories > 0 { print_dim(console, "Skipped ${bskills.ui.pluralize(categories, "category directory", "category directories")} containing nested skills.") }
+    if untracked > 0 { print_dim(console, "Skipped ${bskills.ui.pluralize(untracked, "untracked skill")} (pass --all to include them).") }
+    console.print_line()
+}
+
+/// Says what was migrated and what failed.
+priv fn print_migration_result(console: bskills.ui.Console, cwd: str, result: MigrationResult, target: str) needs { std.sys.Env, std.sys.Stdio } {
+    let palette = console.palette
+    if result.applied.len() > 0 {
+        console.print_line("${palette.green("✓")} Migrated ${bskills.ui.pluralize(result.applied.len(), "legacy skill entry", "legacy skill entries")} into ${target}")
+        if result.applied.any({ action => action.kind == .Copy }) {
+            print_dim(console, "Original legacy folders were kept in place and can be removed manually once verified.")
+        }
+    }
+    for failure in result.failed {
+        std.sys.Stdio.eprintln("  ${palette.start_yellow()}✗${palette.reset()} Failed ${shown_path(failure.action.from, cwd)}: ${bskills.skills.sanitize_metadata(failure.error)}")
+    }
 }

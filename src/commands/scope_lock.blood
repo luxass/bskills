@@ -21,3 +21,6 @@ pub fn read_scope_lock_unless_damaged(global: bool, cwd: str) -> Result<bskills.
 pub fn warn_damaged_lock(palette: bskills.ui.Palette, damaged: DamagedLock) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("${palette.start_yellow()}Warning: ${palette.format_diag(damaged.problem)}${palette.reset()}")
 }
+
+/// `global` or `project`, as `--json` output and messages name the scope.
+pub fn scope_id(global: bool) -> str { if global { "global" } else { "project" } }

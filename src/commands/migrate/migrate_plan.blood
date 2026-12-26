@@ -88,22 +88,6 @@ priv fn with_folder_names(names: Vec<str>) -> Vec<str> {
     all
 }
 
-/// The skills in the lock file of the scope, and the problem when it is damaged.
-priv fn locked_skill_names(global: bool, cwd: str) -> (Vec<str>, Option<bskills.core.Diag>)
-    needs { std.sys.Fs, std.sys.Env } fails { bskills.core.Diag, std.sys.IoError } {
-    try {
-        let lock = if global { bskills.lock.read_global_lock()? } else { bskills.lock.read_local_lock(cwd)? }
-        (lock.skill_names(), .None)
-    } catch {
-        bskills.core.Diag { code, why, fix } => {
-            let d = bskills.core.Diag { code, why, fix }
-            if d.code != "SKILLS_INVALID_LOCAL_LOCK" && d.code != "SKILLS_INVALID_GLOBAL_LOCK" { fail d }
-            ([], .Some(d))
-        },
-        _ => ?,
-    }
-}
-
 /// Plans what to copy into the shared folder and which symlinks to it are no longer needed.
 /// Changes nothing.
 pub fn plan_legacy_migration(host: bskills.agents.Host, options: PlanMigrationOptions) -> MigrationPlan
@@ -121,9 +105,11 @@ pub fn plan_legacy_migration(host: bskills.agents.Host, options: PlanMigrationOp
     }
     let locked: Vec<str> = []
     if !options.symlinks_only {
-        locked = if options.locked_names is .Some(names) { with_folder_names(names) } else {
-            with_folder_names(locked_skill_names(options.global, host.cwd)?.0)
-        }
+        // A damaged lock names no skill.
+        locked = with_folder_names(options.locked_names ?? match read_scope_lock_unless_damaged(options.global, host.cwd)? {
+            .Ok(lock) => lock.skill_names(),
+            .Err(_) => [],
+        })
     }
     let wanted: Option<Vec<str>> = if options.skill_names is .Some(names) { .Some(with_folder_names(names)) } else { .None }
 

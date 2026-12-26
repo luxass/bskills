@@ -1,0 +1,100 @@
+/// The listing of `bskills list` for people: the skills in groups, each with its agents and source.
+namespace bskills.commands
+
+/// Longer lines about a skill's agents and source become two.
+priv const LIST_LINE_WIDTH: u64 = 88
+
+/// Skills that are shown together, as indexes into `Listing.skills`.
+priv struct SkillGroup {
+    /// Missing when the listing has only one group.
+    title: Option<str>,
+    members: Vec<u64>,
+}
+
+/// The groups of the listing: one for each plugin, sorted by its name, then the skills of no plugin.
+priv fn skill_groups(listing: Listing) -> Vec<SkillGroup> {
+    let plugins: Vec<str> = []
+    let plugin_of: Vec<Option<str>> = []
+    for skill in listing.skills {
+        let plugin: Option<str> = if listing.state.lock_entry(skill.name) is .Some(entry) && entry.plugin_name != .Some("") { entry.plugin_name.clone() } else { .None }
+        if plugin is .Some(name) { add_name(mut plugins, name) }
+        plugin_of.push(plugin)
+    }
+    plugins.sort()
+    let ungrouped: Vec<u64> = [i for i in 0..plugin_of.len() if plugin_of[i] is .None]
+    if plugins.len() == 0 { return [SkillGroup { title: .None, members: ungrouped }] }
+    let groups: Vec<SkillGroup> = [
+        SkillGroup { title: .Some(bskills.ui.kebab_to_title(plugin)), members: [i for i in 0..plugin_of.len() if plugin_of[i] == .Some(plugin.clone())] } for plugin in plugins
+    ]
+    if ungrouped.len() > 0 { groups.push(SkillGroup { title: .Some("General"), members: ungrouped }) }
+    groups
+}
+
+/// The listing, without the last line break.
+priv fn listing_text(palette: bskills.ui.Palette, host: bskills.agents.Host, listing: Listing) -> str needs { std.sys.Env } {
+    let bold = palette.start_bold()
+    let dim = palette.start_dim()
+    let reset = palette.reset()
+    if listing.skills.len() == 0 && listing.state.missing.len() == 0 {
+        let hint = if listing.global { "project skills without -g" } else { "global skills with -g" }
+        return "${dim}No ${scope_id(listing.global)} skills found.${reset}\n${dim}Try listing ${hint}${reset}"
+    }
+
+    let shared_dir = bskills.agents.get_canonical_skills_dir(listing.global, host)
+    let header = if listing.skills.any({ skill => is_in_folder(skill.path, shared_dir) }) {
+        "  ${dim}${bskills.ui.display_path(shared_dir, host.cwd)}${reset}"
+    } else { "" }
+    let lines: Vec<str> = ["${bold}${if listing.global { "Global" } else { "Project" }} Skills${reset}${header}", ""]
+    for group in skill_groups(listing) {
+        if group.title is .Some(title) { lines.push("${bold}${title}${reset}") }
+        let indent = if group.title is .Some(_) { "  " } else { "" }
+        let blocks: Vec<SkillBlock> = [skill_block(palette, host.cwd, listing, i, shared_dir, indent) for i in group.members]
+        let gap = if blocks.any({ block => block.is_wrapped }) { "\n\n" } else { "\n" }
+        lines.push(std.text.join([block.text.clone() for block in blocks], gap))
+        lines.push("")
+    }
+    if listing.state.missing.len() > 0 {
+        lines.push("${bold}Missing${reset} ${dim}(not on disk)${reset}")
+        for named in listing.state.missing {
+            lines.push("  ${palette.start_cyan()}${bskills.skills.sanitize_metadata(named.name)}${reset}  ${dim}Source:${reset} ${source_label(palette, named.entry)}")
+        }
+        lines.push("")
+    }
+    std.text.join(lines, "\n")
+}
+
+/// The lines about one skill.
+priv struct SkillBlock {
+    text: str,
+    /// The agents and the source did not fit on one line.
+    is_wrapped: bool,
+}
+
+/// The lines about the skill at the index `i`: its name, then its agents and its source.
+priv fn skill_block(palette: bskills.ui.Palette, cwd: str, listing: Listing, i: u64, shared_dir: str, indent: str) -> SkillBlock needs { std.sys.Env } {
+    let dim = palette.start_dim()
+    let yellow = palette.start_yellow()
+    let reset = palette.reset()
+    let skill = listing.skills[i]
+    let names = if skill.agents.len() > 0 { bskills.ui.format_list(agent_names(skill.agents), 3) } else { "${yellow}not linked${reset}" }
+    let source = "${yellow}untracked${reset}"
+    if listing.state.lock_entry(skill.name) is .Some(entry) && entry.source != "" { source = source_label(palette, entry) }
+    let modified = if listing.state.statuses[i] == .Modified { "  ${yellow}modified${reset}" } else { "" }
+    let place = if is_in_folder(skill.path, shared_dir) { "" } else { "  ${dim}${bskills.ui.display_path(skill.path, cwd)}${reset}" }
+    let title = "${indent}${palette.start_cyan()}${bskills.skills.sanitize_metadata(skill.name)}${reset}${modified}${place}"
+    let agents_part = "${indent}  ${dim}Agents:${reset} ${names}"
+    let source_part = "${dim}Source:${reset} ${source}"
+    let one_line = "${agents_part}  ${dim}·${reset}  ${source_part}"
+    let is_wrapped = bskills.ui.text_width(bskills.skills.strip_terminal_escapes(one_line)) > LIST_LINE_WIDTH
+    SkillBlock { text: "${title}\n${if is_wrapped { "${agents_part}\n${indent}  ${source_part}" } else { one_line }}", is_wrapped }
+}
+
+/// The source of `entry`, and the name the skill has there when it was renamed.
+priv fn source_label(palette: bskills.ui.Palette, entry: bskills.skills.ListLockEntry) -> str {
+    let source = bskills.skills.sanitize_metadata(entry.source)
+    let original = entry.skill_name.clone() ?? ""
+    if original == "" { return source }
+    "${source} ${palette.start_dim()}(renamed from ${bskills.skills.sanitize_metadata(original)})${palette.reset()}"
+}
+
+priv fn is_in_folder(path: str, folder: str) -> bool { (std.path.parent(path) ?? "") == folder }

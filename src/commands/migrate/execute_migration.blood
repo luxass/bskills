@@ -14,6 +14,9 @@ pub struct MigrationResult {
     pub failed: Vec<MigrateFailure> = [],
 }
 
+/// The exit status: 1 when an action failed.
+pub fn MigrationResult.status(result: MigrationResult) -> u8 { if result.failed.len() > 0 { 1 } else { 0 } }
+
 /// Carries out `plan`. An action that fails does not stop the others.
 pub fn execute_migration_plan(host: bskills.agents.Host, plan: MigrationPlan) -> MigrationResult needs { std.sys.Fs } {
     let result = MigrationResult { skipped: plan.skipped.clone() }
