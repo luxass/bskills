@@ -1,0 +1,44 @@
+namespace bskills.commands
+
+test "quotes values that a POSIX shell reads back" {
+    let pasted: Vec<str> = ["owner/repo", "https://example.com/a.git#feature%2Fx", "/tmp/my team's skills", "$$(echo pwned) `id` \"x\" & ; | * ~ !", "~/skills", "代码审查"]
+    let quoted: Vec<str> = [shell_quote(value, .Posix) ?? "MISSING" for value in pasted]
+    let command = std.sys.command("sh")
+    command.args = ["-c", "printf '%s\\n' ${std.text.join(quoted, " ")}"]
+    provide { std.sys.SystemProcess } {
+        let out = std.sys.Process.run(command)?
+        assert out.stdout == "${std.text.join(pasted, "\n")}\n"
+    }
+}
+
+test "quotes safe Windows values, strips terminal escapes, and rejects unsafe cross-shell values" {
+    assert shell_quote("owner/repo", .Windows) == .Some("owner/repo")
+    assert shell_quote("C:\\my skills", .Windows) == .Some("\"C:\\my skills\"")
+    assert shell_quote("/tmp/my team's skills", .Windows) == .Some("\"/tmp/my team's skills\"")
+    assert shell_quote("代码审查", .Windows) == .Some("\"代码审查\"")
+    assert shell_quote("\u{1b}[2Jalpha", .Windows) == .Some("alpha")
+    for text in ["it's $$(whoami)", "skill$$x&calc", "a&calc", "a|calc", "%COMSPEC%", "!PATH!", "a^&calc", "a\" & calc", "a`n calc", "a;calc", "a<in>out", "a\u{201d};calc", "C:\\skills\\", "a\ncalc", "a\rcalc", "\u{1b}[2J"] {
+        assert shell_quote(text, .Windows) == .None
+    }
+    assert shell_quote("a\ncalc", .Posix) == .None
+    assert shell_quote("a\rcalc", .Posix) == .None
+}
+
+priv fn renamed(name: str, original: str) -> ReinstallSkill { ReinstallSkill { name: name.clone(), skill_name: .Some(original.clone()) } }
+
+test "omits Windows reinstall commands when source, skill name, or rename is unsafe" {
+    let alpha = ReinstallSkill { name: "alpha" }
+    assert build_reinstall_commands("owner/repo$$x&calc", [alpha.clone()], false, .Windows) == ReinstallCommands { omitted: [alpha.clone()] }
+
+    let bad: Vec<ReinstallSkill> = [ReinstallSkill { name: "evil$$x&calc" }, renamed("safe-local", "evil%COMSPEC%"), renamed("evil\" & calc", "upstream"), renamed("evil`id`", "upstream")]
+    let skills: Vec<ReinstallSkill> = [alpha.clone()]
+    for skill in bad { skills.push(skill.clone()) }
+    assert build_reinstall_commands("owner/repo", skills, true, .Windows) == ReinstallCommands { commands: ["bskills add owner/repo --skill alpha -g -y"], omitted: bad }
+
+    // On every system, no name may read as an option or as all skills.
+    assert build_reinstall_commands("--no-config", [alpha.clone()], true, .Posix) == ReinstallCommands { omitted: [alpha.clone()] }
+    let options: Vec<ReinstallSkill> = [ReinstallSkill { name: "--no-config" }, ReinstallSkill { name: "\u{1b}[31m--all" }, ReinstallSkill { name: "*" }, renamed("safe-local", "--all"), renamed("--no-config", "upstream")]
+    let mixed: Vec<ReinstallSkill> = [alpha.clone()]
+    for skill in options { mixed.push(skill.clone()) }
+    assert build_reinstall_commands("owner/repo", mixed, true, .Posix) == ReinstallCommands { commands: ["bskills add owner/repo --skill alpha -g -y"], omitted: options }
+}

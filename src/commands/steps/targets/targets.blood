@@ -112,6 +112,15 @@ pub fn ensure_universal_agents(agents: Vec<str>) -> Vec<str> {
     union_of(agents, shared)
 }
 
+/// The mode that the `mode` setting asks for; `.None` when it leaves the choice open.
+pub fn configured_install_mode(mode: Option<bskills.config.PlacementMode>) -> Option<bskills.agents.InstallMode> {
+    match mode {
+        .Some(.Copy) => .Some(.Copy),
+        .Some(.Symlink) => .Some(.Symlink),
+        .Some(.Auto) | .None => .None,
+    }
+}
+
 /// Links only when the targets are in more than one folder; otherwise a plain copy.
 pub fn default_install_mode(targets: Vec<InstallTarget>, global: bool, host: bskills.agents.Host) -> bskills.agents.InstallMode
     needs { std.sys.Env, std.sys.Fs } {

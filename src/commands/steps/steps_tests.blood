@@ -1,197 +1,28 @@
 namespace bskills.commands
 
-/// Points the process at the folder `root` for HOME, temp folders and git config, for the tests that
-/// run the real git. Call it in a block that provides `Env.Test`.
-priv fn use_temp_home(root: str, path: str) needs { std.sys.Env.TestControl, std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all("$root/tmp")?
-    std.sys.Fs.make_dir_all("$root/project")?
-    std.sys.Fs.write("$root/global.gitconfig", std.bytes.of_str("[url \"file://$root/repos/\"]\n  insteadOf = https://git.example.com/\n[protocol \"file\"]\n  allow = always\n"))?
-    for (name, value) in [
-        ("PATH", path.clone()), ("HOME", root.clone()), ("TMPDIR", "$root/tmp"), ("DISABLE_TELEMETRY", "1"),
-        ("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", "$root/global.gitconfig"),
-        ("GIT_AUTHOR_NAME", "t"), ("GIT_AUTHOR_EMAIL", "t@example.com"), ("GIT_COMMITTER_NAME", "t"), ("GIT_COMMITTER_EMAIL", "t@example.com"),
-    ] { std.sys.Env.Test.set(name, value) }
-}
-
-/// Runs the real git with the environment of the test, which a child does not get on its own.
-priv fn test_git(dir: str, args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.NotFound, std.sys.IoError } {
-    let cmd = std.sys.command("git")
-    cmd.args = ["-C", dir.clone()]
-    for arg in args { cmd.args.push(arg.clone()) }
-    let env = bskills.sources.git_env_for_other_repo()
-    cmd.env = .Some(["${name}=${env.lookup(name) ?? ""}" for name in env.keys()])
-    if std.sys.Process.run_status(cmd)?.status != (std.sys.Exit.Code { code: 0 }) { fail std.NotFound {} }
-}
-
-/// Makes the repository `https://git.example.com/<name>` with one commit of `files`.
-priv fn make_repo(root: str, name: str, files: Vec<(str, str)>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.NotFound, std.sys.IoError } {
-    let dir = "$root/repos/$name"
-    std.sys.Fs.make_dir_all(dir)?
-    test_git(dir, ["init", "-q", "-b", "main"])?
-    for (path, text) in files { write_file("$dir/$path", text)? }
-    test_git(dir, ["add", "-A"])?
-    test_git(dir, ["commit", "-qm", "fixture"])?
-}
-
-priv fn skill_text(name: str) -> str { "---\nname: ${name}\ndescription: ${name} skill\n---\n" }
-
-priv fn git_request(name: str, skills: Vec<str>) -> SourceRequest {
-    SourceRequest { parsed: bskills.core.ParsedSource { kind: .Git, url: "https://git.example.com/$name" }, skills: skills.clone() }
-}
-
-/// Fetches `request` with what `ctx` holds.
-priv fn fetch_for(mut ctx: Context, request: SourceRequest) -> FetchedSource needs { FetchServices } fails { bskills.core.Diag } {
-    fetch_source(ctx.console, ctx.github, ctx.policy, mut ctx.checkouts, request)?
-}
-
-/// All skills of a source that needs no temporary folder.
-priv fn fetch_skills(mut ctx: Context, request: SourceRequest) -> Vec<SourceSkill> needs { FetchServices } fails { bskills.core.Diag } {
-    let fetched = fetch_for(mut ctx, request)?
+/// The example of `AGENTS.md`, section "Commands". Change both together.
+priv fn install_all(mut ctx: Context, source: str, agents: Vec<str>) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
+    let request = SourceRequest { parsed: bskills.sources.parse_source(source)? }
+    let fetched = fetch_source(ctx.console, ctx.github, ctx.policy, mut ctx.checkouts, request)?
     defer ctx.checkouts.release(move fetched)
-    fetched.select_skills([])?
+    let skills = fetched.select_skills([])?
+    let results = install_to_targets(ctx.console, ctx.host, ctx.checkouts.roots, skills, project_placement(agents, .Symlink, []))?
+    let installed = collect_installed(ctx.checkouts.roots, skills, results)?
+    let failures = record_project_lock(ctx.console, ctx.host.cwd, fetched.origin, installed, LockNotes { })
+    report_lock_write_failures(ctx.console, failures, "skills-lock.json")
 }
 
-/// Fetches `request` and installs its skills `names` in the project, as `sync` does.
-priv fn install_request(mut ctx: Context, request: SourceRequest, names: Vec<str>, options: SourceInstallOptions) -> SourceInstallResult
-    needs { CommandServices } fails { bskills.core.Diag } {
-    let fetched = fetch_for(mut ctx, request)?
-    let selected: Result<Vec<SourceSkill>, bskills.core.Diag> = try fetched.select_skills(names)
-    match selected {
-        .Ok(skills) => install_from_source(ctx.console, ctx.host, mut ctx.checkouts, move fetched, skills, options),
-        .Err(error) => {
-            ctx.checkouts.release(move fetched)
-            fail error.clone()
-        },
-    }
-}
-
-priv fn local_source(dir: str) -> bskills.core.ParsedSource { bskills.core.ParsedSource { kind: .Local, url: dir.clone(), local_path: .Some(dir.clone()) } }
-
-test "preserves gitlab.com HTTPS URLs for lock files" {
-    assert lock_source_of("https://gitlab.com/acme/skills.git", .Some("acme/skills")) == .Some("https://gitlab.com/acme/skills.git")
-    assert lock_source_of("https://github.com/acme/skills.git", .Some("acme/skills")) == .Some("acme/skills")
-    assert lock_source_of("git@github.com:acme/skills.git", .Some("acme/skills")) == .Some("git@github.com:acme/skills.git")
-}
-
-test "records sourceUrl for GitLab sources installed into project locks" {
-    let url = "https://gitlab.com/acme/skills.git"
-    let item = InstalledSource { source: SourceSkill { skill: bskills.core.Skill { name: "a", description: "", path: "/x/a" } }, hash: "h" }
-    let entry = project_lock_entry(SourceOrigin { parsed: bskills.core.ParsedSource { kind: .Gitlab, url: url.clone() } }, item)
-    assert entry.source_url == .Some(url.clone())
-    assert entry.source_type == .Gitlab
-}
-
-test "does not send a well-known URL that carries credentials or a query string" {
-    for url in [
-        "https://user:pw@skills.example.com/x", "https://skills.example.com/x?token=abc", "https://localhost/x", "https://intranet.internal/x",
-        "https://192.168.1.5/x", "https://10.0.0.1/", "https://172.20.0.1/", "https://169.254.1.1/", "https://2130706433/", "https://[::1]/", "ftp://a.com/",
-    ] { assert sanitize_telemetry_url(url) == .None }
-    assert sanitize_telemetry_url("https://skills.example.com/a/b#frag") == .Some("https://skills.example.com/a/b")
-}
-
-test "treats GitHub alias hosts as GitHub and no other host" {
-    for url in ["ssh://git@ssh.github.com:443/a/b.git", "https://github.com./a/b.git", "https://www.github.com/a/b.git", "git@github.com:a/b.git"] {
-        assert is_github_com_source(bskills.core.ParsedSource { kind: .Git, url: url.clone() })
-    }
-    for url in ["git@gitlab.com:a/b.git", "https://notgithub.com/a/b.git", "https://github.com.evil.org/a/b"] {
-        assert !is_github_com_source(bskills.core.ParsedSource { kind: .Git, url: url.clone() })
-    }
-}
-
-test "installs from a local folder, records the lock, and refuses a changed skill when the lock is frozen" {
+test "the steps run one after the other as AGENTS.md shows them" {
     provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
         add_test_skill("/src/skills", "demo")?
         std.sys.Fs.make_dir_all("/work")?
         let ctx = new_context([], "/work", "1.0.0")?
-        let request = SourceRequest { parsed: local_source("/src") }
-        let options = SourceInstallOptions { agents: ["codex", "claude-code"], via: Map.new() }
-        let first = install_request(mut ctx, request, ["demo"], options)?
-        assert first.error is .None
-        assert first.installed == ["demo"]
-        assert first.failed.len() == 0
-        assert std.sys.Fs.read_text("/work/.agents/skills/demo/SKILL.md")?.contains("name: demo")
+        assert install_all(mut ctx, "/src", ["codex", "claude-code"])? == 0
         assert std.sys.Fs.read_link("/work/.claude/skills/demo")? == "../../.agents/skills/demo"
-        let lock = bskills.lock.read_local_lock("/work")?
-        assert lock.skill_names() == ["demo"]
-
-        write_file("/src/skills/demo/SKILL.md", skill_text("demo"))?
-        let frozen = install_request(mut ctx, request, [], SourceInstallOptions { frozen_lock: .Some(lock), ..options })?
-        assert frozen.error is .Some(_)
-        assert frozen.installed.len() == 0
-        assert std.sys.Fs.read_text("/work/.agents/skills/demo/SKILL.md")?.contains("A skill")
-    }
-}
-
-test "installs a renamed skill under its new name" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
-        add_test_skill("/src/skills", "demo")?
-        std.sys.Fs.make_dir_all("/work")?
-        let ctx = new_context([], "/work", "1.0.0")?
-        let request = SourceRequest { parsed: local_source("/src") }
-        let renamed = apply_rename(fetch_skills(mut ctx, request)?, .Some("other"))?
-        let fetched = fetch_for(mut ctx, request)?
-        let done = install_from_source(ctx.console, ctx.host, mut ctx.checkouts, move fetched, renamed, SourceInstallOptions { agents: ["codex"], via: Map.new() })
-        assert done.installed == ["other"]
-        assert std.sys.Fs.read_text("/work/.agents/skills/other/SKILL.md")?.contains("name: other")
-        assert std.sys.Fs.read_text("/src/skills/demo/SKILL.md")?.contains("name: demo")
-        let text = std.sys.Fs.read_text("/work/skills-lock.json")?
-        assert text.contains("\"skillName\": \"demo\"")
-        // The lock holds the hash of the installed files.
-        assert text.contains(bskills.skills.compute_skill_folder_hash("/work/.agents/skills/other", ctx.checkouts.roots)?)
-    }
-}
-
-test "clones a repository once for all requests and removes the clone after the last release" {
-    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
-        let td = std.r#test.TempDir.with_prefix("bskills-add-")?
-        defer { std.r#test.TempDir.close_quiet(move td) }
-        let root = td.path().clone()
-        use_temp_home(root, path)?
-        make_repo(root, "acme/both.git", [("skills/alpha/SKILL.md", skill_text("alpha")), ("skills/beta/SKILL.md", skill_text("beta"))])?
-        make_repo(root, "acme/other.git", [("SKILL.md", skill_text("gamma"))])?
-        let ctx = new_context([], "$root/project", "1.0.0")?
-        let fetched = fetch_sources(ctx.console, ctx.github, ctx.policy, mut ctx.checkouts, [
-            git_request("acme/both.git", ["alpha"]), git_request("acme/missing.git", []), git_request("acme/other.git", []), git_request("acme/both.git", ["beta"]),
-        ])
-        // What each request gave: its folder, whether it has a commit, and how many skills.
-        let seen: Vec<(str, bool, u64)> = [match source {
-            .Ok(held) => (held.origin.temp_dir.clone() ?? "", held.origin.commit is .Some(_), held.skills.len()),
-            .Err(_) => ("", false, 0),
-        } for source in fetched]
-        // Whether the shared clone is still there after each release, in the order of the requests.
-        let shared_after: Vec<bool> = []
-        for source in move fetched {
-            if move source is .Ok(held) { ctx.checkouts.release(move held) }
-            shared_after.push(path_exists(seen[0].0))
-        }
-        assert seen[1] == ("", false, 0)
-        assert seen[0].0 != "" && seen[0].0 == seen[3].0
-        assert seen[0].1
-        assert seen[2].2 == 1
-        assert shared_after == [true, true, true, false]
-        assert std.sys.Fs.list("$root/tmp")?.len() == 0
-    }
-}
-
-test "installs a skill that lies in a submodule" {
-    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.PoolTasks } {
-        let td = std.r#test.TempDir.with_prefix("bskills-add-")?
-        defer { std.r#test.TempDir.close_quiet(move td) }
-        let root = td.path().clone()
-        use_temp_home(root, path)?
-        make_repo(root, "acme/sub.git", [("SKILL.md", skill_text("inner"))])?
-        make_repo(root, "acme/outer.git", [("README.md", "outer")])?
-        let outer = "$root/repos/acme/outer.git"
-        // A submodule may use a local repository only when the user asks for it.
-        for (name, value) in [("GIT_CONFIG_COUNT", "1"), ("GIT_CONFIG_KEY_0", "protocol.file.allow"), ("GIT_CONFIG_VALUE_0", "always")] { std.sys.Env.Test.set(name, value) }
-        test_git(outer, ["submodule", "add", "-q", "https://git.example.com/acme/sub.git", "skills/inner"])?
-        test_git(outer, ["commit", "-qm", "submodule"])?
-        let ctx = new_context([], "$root/project", "1.0.0")?
-        let done = install_request(mut ctx, git_request("acme/outer.git", ["inner"]), ["inner"], SourceInstallOptions { agents: ["codex"], via: Map.new() })?
-        assert done.installed == ["inner"]
-        assert std.sys.Fs.read_text("$root/project/.agents/skills/inner/SKILL.md")?.contains("name: inner")
-        assert std.sys.Fs.read_text("$root/project/skills-lock.json")?.contains("\"skillPath\": \"skills/inner/SKILL.md\"")
+        assert bskills.lock.read_local_lock("/work")?.skill_names() == ["demo"]
+        // A source without skills fails at the selection; the `defer` still gives the source back.
+        std.sys.Fs.make_dir_all("/empty")?
+        let nothing: Option<u8> = try install_all(mut ctx, "/empty", ["codex"])
+        assert nothing is .None
     }
 }

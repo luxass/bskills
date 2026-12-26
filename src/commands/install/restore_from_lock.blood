@@ -22,12 +22,7 @@ priv fn Context.skill_count_text(ctx: Context, count: u64) -> str {
 
 /// The mode that `--copy` or the config sets for all skills, or `.None` for the locked one.
 priv fn Context.restore_mode(ctx: Context, copy: bool) -> Option<bskills.agents.InstallMode> {
-    if copy { return .Some(.Copy) }
-    match ctx.config.mode {
-        .Some(.Copy) => .Some(.Copy),
-        .Some(.Symlink) => .Some(.Symlink),
-        _ => .None,
-    }
+    if copy { .Some(.Copy) } else { configured_install_mode(ctx.config.mode) }
 }
 
 /// What a restore will do.

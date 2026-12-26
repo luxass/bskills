@@ -157,7 +157,7 @@ pub fn Context.choose_add_targets(mut ctx: Context, mut run: AddRun, names: Vec<
     }
     bskills.agents.check_install_names(names, locked)?
     let requested: Option<bskills.agents.InstallMode> = if options.copy { .Some(.Copy) } else if options.symlink { .Some(.Symlink) } else { .None }
-    let resolved = resolve_install_mode(mut ctx.console, ctx.host, ctx.config, final_targets, requested, options.yes)?
+    let resolved = resolve_install_mode(mut ctx.console, ctx.host, final_targets, requested, ctx.config.mode, options.yes)?
     AddTargets { final_targets, explicit: chosen.explicit, mode: resolved.mode, lock_as_copied: resolved.lock_as_copied }
 }
 

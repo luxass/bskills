@@ -1,0 +1,44 @@
+namespace bskills.commands
+
+test "installs from a local folder, records the lock, and refuses a changed skill when the lock is frozen" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        add_test_skill("/src/skills", "demo")?
+        std.sys.Fs.make_dir_all("/work")?
+        let ctx = new_context([], "/work", "1.0.0")?
+        let request = SourceRequest { parsed: local_source("/src") }
+        let options = SourceInstallOptions { agents: ["codex", "claude-code"], via: Map.new() }
+        let first = install_request(mut ctx, request, ["demo"], options)?
+        assert first.error is .None
+        assert first.installed == ["demo"]
+        assert first.failed.len() == 0
+        assert std.sys.Fs.read_text("/work/.agents/skills/demo/SKILL.md")?.contains("name: demo")
+        assert std.sys.Fs.read_link("/work/.claude/skills/demo")? == "../../.agents/skills/demo"
+        let lock = bskills.lock.read_local_lock("/work")?
+        assert lock.skill_names() == ["demo"]
+
+        write_file("/src/skills/demo/SKILL.md", skill_text("demo"))?
+        let frozen = install_request(mut ctx, request, [], SourceInstallOptions { frozen_lock: .Some(lock), ..options })?
+        assert frozen.error is .Some(_)
+        assert frozen.installed.len() == 0
+        assert std.sys.Fs.read_text("/work/.agents/skills/demo/SKILL.md")?.contains("A skill")
+    }
+}
+
+test "installs a renamed skill under its new name" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bskills.ui.FixedTty(80, 24), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        add_test_skill("/src/skills", "demo")?
+        std.sys.Fs.make_dir_all("/work")?
+        let ctx = new_context([], "/work", "1.0.0")?
+        let request = SourceRequest { parsed: local_source("/src") }
+        let renamed = apply_rename(fetch_skills(mut ctx, request)?, .Some("other"))?
+        let fetched = fetch_for(mut ctx, request)?
+        let done = install_from_source(ctx.console, ctx.host, mut ctx.checkouts, move fetched, renamed, SourceInstallOptions { agents: ["codex"], via: Map.new() })
+        assert done.installed == ["other"]
+        assert std.sys.Fs.read_text("/work/.agents/skills/other/SKILL.md")?.contains("name: other")
+        assert std.sys.Fs.read_text("/src/skills/demo/SKILL.md")?.contains("name: demo")
+        let text = std.sys.Fs.read_text("/work/skills-lock.json")?
+        assert text.contains("\"skillName\": \"demo\"")
+        // The lock holds the hash of the installed files.
+        assert text.contains(bskills.skills.compute_skill_folder_hash("/work/.agents/skills/other", ctx.checkouts.roots)?)
+    }
+}

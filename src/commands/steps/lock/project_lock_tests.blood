@@ -51,3 +51,11 @@ test "adds what the command knows to each lock entry: the package, the copy mode
     assert entries[1].entry.skill_name == .Some("b")
     assert entries[1].entry.subagents == .Some(["", "research"])
 }
+
+test "records sourceUrl for GitLab sources installed into project locks" {
+    let url = "https://gitlab.com/acme/skills.git"
+    let item = InstalledSource { source: SourceSkill { skill: bskills.core.Skill { name: "a", description: "", path: "/x/a" } }, hash: "h" }
+    let entry = project_lock_entry(SourceOrigin { parsed: bskills.core.ParsedSource { kind: .Gitlab, url: url.clone() } }, item)
+    assert entry.source_url == .Some(url.clone())
+    assert entry.source_type == .Gitlab
+}
