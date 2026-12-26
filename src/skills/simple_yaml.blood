@@ -1,0 +1,123 @@
+/// The YAML that nearly every `SKILL.md` has: `key: scalar` lines with at most one nested level.
+///
+/// This reader accepts control characters, which upstream's parser allows and the `yaml` package
+/// refuses. It gives up on anything that YAML could read in another way.
+namespace bskills.skills
+
+/// Longer lines go to the YAML parser.
+priv const MAX_SIMPLE_LINE_BYTES: u64 = 8192
+
+/// The object that `body` spells, or `.None` when only the YAML parser can tell.
+priv fn parse_simple_yaml(body: str) -> Option<std.json.Value> {
+    let entries = simple_entries(body)?
+    let result = std.json.object()
+    let at: u64 = 0
+    while at < entries.len() {
+        let entry = entries[at]
+        at += 1
+        if entry.indent != 0 || has_key(result, entry.key) { return .None }
+        if entry.value is .Some(value) {
+            result.push(entry.key, value)
+            continue
+        }
+        // Without a value, lines with one deeper indent must follow.
+        let nested = std.json.object()
+        let first = at
+        while at < entries.len() && entries[at].indent > 0 {
+            let child = entries[at]
+            let .Some(value) = child.value else { return .None }
+            if child.indent != entries[first].indent || has_key(nested, child.key) { return .None }
+            nested.push(child.key, value)
+            at += 1
+        }
+        if at == first { return .None }
+        result.push(entry.key, nested.finish())
+    }
+    .Some(result.finish())
+}
+
+priv fn has_key(object: std.json.ObjectBuilder, key: str) -> bool {
+    object.keys.view_of().any({ known => known == key })
+}
+
+/// A `key: value` line. No value means that a nested block must follow.
+priv struct SimpleEntry {
+    indent: u64,
+    key: str,
+    value: Option<std.json.Value>,
+}
+
+/// The entries on the lines of `body` that are not blank.
+priv fn simple_entries(body: str) -> Option<Vec<SimpleEntry>> {
+    if body.contains("\t") { return .None }
+    let entries: Vec<SimpleEntry> = []
+    for raw_line in body.split("\n") {
+        // Only a line feed ends the last line, so its carriage return is data the parser must judge.
+        let line = raw_line.strip_suffix("\r") ?? raw_line.clone()
+        if line.len() > MAX_SIMPLE_LINE_BYTES { return .None }
+        for other_break in ["\r", "\u{85}", "\u{2028}", "\u{2029}"] {
+            if line.contains(other_break) { return .None }
+        }
+        if bskills.utils.trim_js(line) != "" { entries.push(simple_entry(line)?) }
+    }
+    .Some(entries)
+}
+
+/// The entry on `line`, or `.None` when only the YAML parser can read it.
+priv fn simple_entry(line: str) -> Option<SimpleEntry> {
+    let indent = line.skip_bytes(0, is_plain_space)
+    let colon = line.find(":") ?? return .None
+    if colon < indent || !is_simple_key(line[indent..colon]) { return .None }
+    let key = line[indent..colon].clone()
+    let rest = line[colon + 1..]
+    if rest != "" && !rest.starts_with(" ") { return .None }
+    if bskills.utils.trim_js(rest) == "" { return .Some(SimpleEntry { indent, key, value: .None }) }
+    let start = rest.skip_bytes(0, is_plain_space)
+    let value = simple_scalar(bskills.utils.trim_js_end(rest[start..]))?
+    .Some(SimpleEntry { indent, key, value: .Some(value) })
+}
+
+/// Only plain spaces indent a line or separate a value from its key.
+priv fn is_plain_space(b: u8) -> bool { b == ' ' }
+
+priv fn is_simple_key(key: str) -> bool {
+    key != "" && (std.text.is_ascii_alpha(key.byte(0)) || key.byte(0) == '_')
+        && key.find_byte_from(0, { b => !std.text.is_ascii_alnum(b) && b != '_' && b != '.' && b != '-' }) is .None
+}
+
+/// Words, in lowercase, that some YAML version reads as a boolean or null.
+priv const YAML_KEYWORDS: [str; 8] = ["true", "false", "null", "~", "yes", "no", "on", "off"]
+
+/// The scalar `text`, or `.None` when only the YAML parser can read it.
+priv fn simple_scalar(text: str) -> Option<std.json.Value> {
+    let first = text.byte(0)
+    if first == '"' || first == '\'' { return simple_quoted(text, first) }
+    if starts_with_yaml_indicator(text) || first == '-' || first == '?' || first == ':'
+        || text.contains(": ") || text.contains(" #") || text.ends_with(":") || text == "..." { return .None }
+    if text == "true" { return .Some(.Bool(true)) }
+    if text == "false" { return .Some(.Bool(false)) }
+    let lower = text.ascii_lower_str()
+    if YAML_KEYWORDS.any({ word => word == lower }) || looks_like_number(lower) { return .None }
+    .Some(.Str(text.clone()))
+}
+
+/// The text between two `quote`s, when nothing in it is escaped.
+priv fn simple_quoted(text: str, quote: u8) -> Option<std.json.Value> {
+    if text.len() < 2 || text.byte(text.len() - 1) != quote { return .None }
+    let inner = text[1..text.len() - 1]
+    if inner.find_byte_from(0, { b => b == quote || (b == '\\' && quote == '"') }) is .Some(_) { return .None }
+    .Some(.Str(inner.clone()))
+}
+
+/// Whether some YAML version may read `lower`, a text in lowercase, as a number.
+priv fn looks_like_number(lower: str) -> bool {
+    let unsigned = lower.strip_prefix("+") ?? lower.clone()
+    if unsigned.starts_with(".inf") || unsigned.starts_with(".nan") { return true }
+    let digit_at: u64 = if unsigned.starts_with(".") { 1 } else { 0 }
+    digit_at < unsigned.len() && std.text.is_ascii_digit(unsigned.byte(digit_at))
+}
+
+/// Whether `text` starts with a character that YAML never allows at the start of a plain scalar.
+priv fn starts_with_yaml_indicator(text: str) -> bool {
+    text != "" && std.bytes.find_byte_opt(",[]{}#&*!|>'\"%@`", text.byte(0)) is .Some(_)
+}

@@ -1,0 +1,261 @@
+/// Changes the `name` in the frontmatter of a `SKILL.md` and nothing else. The YAML is scanned and
+/// not parsed and printed again, because comments, quotes and order belong to the author.
+namespace bskills.skills
+
+/// `raw` with its frontmatter's `name` set to `name`. Everything else keeps its bytes. A document
+/// without frontmatter comes back unchanged.
+pub fn set_frontmatter_name(raw: str, name: str) -> str {
+    let .Some(span) = find_frontmatter(raw) else { return raw.clone() }
+    let value = quote_yaml_text(name)
+    let .Some(old) = find_name_value(raw[span.body_start..span.body_end]) else {
+        let line_break = raw[span.open + 3..span.body_start]
+        return "${raw[..span.body_start]}name: ${value}${line_break}${raw[span.body_start..]}"
+    }
+    let gap = if old.start == old.end { " " } else { "" }
+    "${raw[..span.body_start + old.start]}${gap}${value}${raw[span.body_start + old.end..]}"
+}
+
+/// The bytes of a value in the YAML text. When empty, the entry has no value and both are where its
+/// key and properties end.
+@derive(Copy)
+priv struct ValueSpan {
+    start: u64,
+    end: u64,
+}
+
+/// Where the value of the top-level `name` key is in `text`.
+priv fn find_name_value(text: str) -> Option<ValueSpan> {
+    let first = skip_blank(text, 0)
+    if first >= text.len() { return .None }
+    if text.byte(first) == '{' { return find_flow_name(text, first) }
+    let root = column(text, first)
+    let i = first
+    while i < text.len() {
+        if name_key_end(text, i) is .Some(after) { return .Some(block_value(text, after, root)) }
+        i = next_entry(text, i, root)
+    }
+    .None
+}
+
+/// The offset after the `:` when the key at `at` is `name`, else `.None`.
+priv fn name_key_end(text: str, at: u64) -> Option<u64> {
+    let key_at = skip_properties(text, at).node
+    for key in ["name", "\"name\"", "'name'"] {
+        if !text.matches_at(key_at, key) { continue }
+        let colon = skip_spaces(text, key_at + key.len())
+        if !text.matches_at(colon, ":") { continue }
+        let after = colon + 1
+        let is_quoted = key != "name"
+        if is_quoted || after == text.len() || std.bytes.find_byte_opt(" \t\r\n,}", text.byte(after)) is .Some(_) { return .Some(after) }
+    }
+    .None
+}
+
+/// The value after a block mapping's `:` at `after`, for a mapping at column `root`.
+priv fn block_value(text: str, after: u64, root: u64) -> ValueSpan {
+    let properties = skip_properties(text, after)
+    let start = skip_blank(text, properties.node)
+    let on_key_line = start < line_end(text, after)
+    let is_dash = is_list_dash(text, start)
+    let is_nested = start < text.len() && (column(text, start) > root || (is_dash && column(text, start) == root))
+    if !on_key_line && !is_nested { return ValueSpan { start: properties.end, end: properties.end } }
+    let first = text.byte(start)
+    if first == '"' || first == '\'' { return ValueSpan { start, end: quoted_end(text, start) } }
+    if first == '[' || first == '{' { return ValueSpan { start, end: flow_end(text, start) } }
+    let end = next_entry(text, start, root)
+    while !on_key_line && is_dash && text.matches_at(end, "-") { end = next_entry(text, end, root) }
+    let is_block_scalar = first == '|' || first == '>'
+    if !is_block_scalar { end = first_comment(text, start + 1, end) }
+    ValueSpan { start, end: trimmed_end(text, start, end) }
+}
+
+/// The value of `name` in the flow mapping `{ .. }` that starts at `open`.
+priv fn find_flow_name(text: str, open: u64) -> Option<ValueSpan> {
+    let i = open + 1
+    while i < text.len() && text.byte(i) != '}' {
+        i = skip_blank(text, i)
+        if name_key_end(text, i) is .Some(after) {
+            let start = skip_blank(text, skip_properties(text, after).node)
+            let end = flow_item_end(text, start)
+            if start == end { return .Some(ValueSpan { start: after, end: after }) }
+            return .Some(ValueSpan { start, end: trimmed_end(text, start, end) })
+        }
+        let end = flow_item_end(text, i)
+        i = if text.matches_at(end, ",") { end + 1 } else { end }
+    }
+    .None
+}
+
+/// Where a node starts after its anchor and tag, and where the last of these ends.
+@derive(Copy)
+priv struct NodeProperties {
+    end: u64,
+    node: u64,
+}
+
+/// Skips the anchor and tag before a node.
+priv fn skip_properties(text: str, at: u64) -> NodeProperties {
+    let end = at
+    let node = skip_spaces(text, at)
+    while text.matches_at(node, "&") || text.matches_at(node, "!") {
+        end = text.skip_bytes(node, { b => !is_yaml_blank(b) })
+        node = skip_spaces(text, end)
+    }
+    NodeProperties { end, node }
+}
+
+/// The next line start at or left of column `root` that is not blank or a comment, after `at`.
+priv fn next_entry(text: str, at: u64, root: u64) -> u64 {
+    let line = next_line(text, at)
+    while line < text.len() {
+        let i = skip_spaces(text, line)
+        let is_empty = i >= text.len() || is_yaml_blank(text.byte(i)) || text.byte(i) == '#'
+        if !is_empty && i - line <= root { return i }
+        line = next_line(text, i)
+    }
+    text.len()
+}
+
+/// The end of the quoted scalar that starts at `at`.
+priv fn quoted_end(text: str, at: u64) -> u64 {
+    let quote = text.byte(at)
+    let i = at + 1
+    while i < text.len() {
+        let b = text.byte(i)
+        let is_escape = if quote == '"' { b == '\\' } else { text.matches_at(i, "''") }
+        if is_escape { i += 2 } else if b == quote { return i + 1 } else { i += 1 }
+    }
+    text.len()
+}
+
+/// The end of the flow collection that starts at `at`.
+priv fn flow_end(text: str, at: u64) -> u64 {
+    let depth: u64 = 0
+    let i = at
+    while i < text.len() {
+        let b = text.byte(i)
+        if (b == '"' || b == '\'') && !follows_plain_byte(text, i) {
+            i = quoted_end(text, i)
+            continue
+        }
+        if b == '#' && is_yaml_space(text.byte(i - 1)) {
+            i = next_line(text, i)
+            continue
+        }
+        if b == '[' || b == '{' { depth += 1 }
+        if b == ']' || b == '}' {
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        }
+        i += 1
+    }
+    text.len()
+}
+
+/// The first `,` or `}` at or after `at` that is outside quotes and nested collections.
+priv fn flow_item_end(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == ',' || b == '}' { return i }
+        if b == '[' || b == '{' {
+            i = flow_end(text, i)
+        } else if (b == '"' || b == '\'') && (i == at || !follows_plain_byte(text, i)) {
+            i = quoted_end(text, i)
+        } else {
+            i += 1
+        }
+    }
+    text.len()
+}
+
+/// Whether the byte before `i` belongs to a plain scalar, so that a quote at `i` does too.
+priv fn follows_plain_byte(text: str, i: u64) -> bool {
+    i > 0 && std.bytes.find_byte_opt(" \t\n\r,[]{}:", text.byte(i - 1)) is .None
+}
+
+/// Whether a list item's `-` is at `at`.
+priv fn is_list_dash(text: str, at: u64) -> bool {
+    text.matches_at(at, "-") && (at + 1 == text.len() || is_yaml_space(text.byte(at + 1)))
+}
+
+/// Whether a comment starts at `at`: a `#` that follows no text.
+priv fn is_comment(text: str, at: u64) -> bool {
+    text.matches_at(at, "#") && (at == 0 || is_yaml_space(text.byte(at - 1)) || text.byte(at - 1) == '\n')
+}
+
+/// The start of the first comment in `from..to`, or `to`.
+priv fn first_comment(text: str, from: u64, to: u64) -> u64 {
+    for i in from..to { if is_comment(text, i) { return i } }
+    to
+}
+
+/// The first byte at or after `at` on the same line that is not a space or tab.
+priv fn skip_spaces(text: str, at: u64) -> u64 { text.skip_bytes(at, is_yaml_space) }
+
+/// The first byte at or after `at` that is not space, a line break or part of a comment.
+priv fn skip_blank(text: str, at: u64) -> u64 {
+    let i = text.skip_bytes(at, is_yaml_blank)
+    while is_comment(text, i) { i = text.skip_bytes(next_line(text, i), is_yaml_blank) }
+    i
+}
+
+/// The end of the line that holds `at`, before its line break.
+priv fn line_end(text: str, at: u64) -> u64 {
+    let end = text.find_byte_in(at, text.len(), '\n')
+    if end > at && end < text.len() && text.byte(end - 1) == '\r' { end - 1 } else { end }
+}
+
+/// The start of the line after the one that holds `at`.
+priv fn next_line(text: str, at: u64) -> u64 {
+    std.num.min(text.find_byte_in(at, text.len(), '\n') + 1, text.len())
+}
+
+/// The column of `at` in its line.
+priv fn column(text: str, at: u64) -> u64 { at - text.rskip_bytes(at, { b => b != '\n' }) }
+
+/// `end` moved back over space and line breaks, but not before `start`.
+priv fn trimmed_end(text: str, start: u64, end: u64) -> u64 { std.num.max(start, text.rskip_bytes(end, is_yaml_blank)) }
+
+/// `text` as a YAML scalar on one line that reads back as the same string.
+priv fn quote_yaml_text(text: str) -> str {
+    let bytes: [u8] = text
+    let has_control = false
+    let needs_quotes = text == "" || starts_with_yaml_indicator(text) || text.starts_with("---") || text.starts_with("...")
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let before_space = i + 1 == bytes.len() || is_yaml_space(bytes[i + 1])
+        if b < 0x20 && b != '\t' || b == 0x7f || (b == 0xc2 && bytes[i + 1] < 0xa0) { has_control = true }
+        if b == ':' && before_space { needs_quotes = true }
+        if i == 0 && (b == '-' || b == '?') && before_space { needs_quotes = true }
+        if is_yaml_space(b) && (i == 0 || i + 1 == bytes.len() || bytes[i + 1] == '#') { needs_quotes = true }
+    }
+    // YAML must read it as a string and not as a number, boolean or null.
+    if !has_control && !needs_quotes && (parse_yaml(text) ?? .Null).is_str() { return text.clone() }
+    if !has_control && text.contains("\"") && !text.contains("'") { return "'${text}'" }
+    let out = "\""
+    for c in text.chars() {
+        if c == '"' {
+            out.push("\\\"")
+        } else if c == '\\' {
+            out.push("\\\\")
+        } else if c < 0x20 {
+            out.push(match c {
+                0 => "\\0",
+                7 => "\\a",
+                8 => "\\b",
+                9 => "\\t",
+                10 => "\\n",
+                11 => "\\v",
+                12 => "\\f",
+                13 => "\\r",
+                27 => "\\e",
+                _ => "\\x${std.text.fmt_hex_u64(c.to_u64(), 2)}",
+            })
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out.push("\"")
+    out
+}
