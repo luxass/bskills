@@ -58,7 +58,7 @@ test "finds the skills in the project folders of agents" {
     // Discovery finds the same ones in a clone.
     provide { std.sys.MemFs, std.sys.Env.Empty } {
         for path in paths {
-            let folder: str = skill_folder(path)
+            let folder: str = parent_dir(path)
             std.sys.Fs.make_dir_all("/repo/$folder")?
             std.sys.Fs.write("/repo/$path", std.bytes.of_str(skill_doc(file_name(folder))))?
         }

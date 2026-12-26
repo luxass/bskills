@@ -89,7 +89,7 @@ priv fn repository_at_tree(
     kind: bskills.core.SourceType, url: str, tree: [str],
 ) -> bskills.core.ParsedSource fails { bskills.core.Diag } {
     let source = bskills.core.ParsedSource { kind, url: url.clone() }
-    if tree.len() == 0 { return source }
+    if tree.is_empty() { return source }
     source.git_ref = .Some(decode_percent_encoded(tree[0]))
     let folders = [decode_percent_encoded(part) for part in tree[1..]]
     source.subpath = non_empty(checked_subpath(std.text.join(folders, "/"))?)

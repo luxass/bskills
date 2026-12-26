@@ -42,7 +42,7 @@ pub fn clone_repo(mut clones: GitClones, url: str, options: CloneOptions = Clone
     if options.git_ref is .Some(git_ref) { check_git_arg(git_ref, "ref", url)? }
 
     let dir = make_clone_dir() catch { GitFailure { message, .. } => fail clone_failed(url, message) }
-    errdefer remove_dir_quietly(dir)
+    errdefer remove_temp_dir(dir)
     let job = CloneJob { url: url.clone(), git_ref: options.git_ref.clone(), dir: dir.clone(), env: [] }
     try { job.run(options.subpath)? } catch {
         GitFailure { message, .. } => fail clone_failed(url, message),
@@ -96,9 +96,6 @@ priv fn new_private_dir(dir: str) needs { std.sys.Fs } fails { GitFailure } {
     }
 }
 
-/// A leftover temp folder is not worth hiding the failure that led here.
-priv fn remove_dir_quietly(dir: str) needs { std.sys.Fs } { std.sys.Fs.remove_tree(dir) ?? () }
-
 /// One repository to clone. When a login fails, `url` and `env` move on to the next way in, so
 /// afterwards they say how to fetch more from it.
 priv struct CloneJob {
@@ -142,7 +139,7 @@ priv fn CloneJob.run(mut job: CloneJob, subpath: Option<str>) needs { std.sys.En
 
 /// Empties the folder of the clone after a failed attempt.
 priv fn CloneJob.reset_dir(job: CloneJob) needs { std.sys.Fs } fails { GitFailure } {
-    remove_dir_quietly(job.dir)
+    remove_temp_dir(job.dir)
     new_private_dir(job.dir)?
 }
 

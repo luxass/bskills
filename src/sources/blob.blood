@@ -72,7 +72,7 @@ pub struct BlobInstall {
 /// `name` as skills.sh writes it in URLs.
 pub fn to_skill_slug(name: str) -> str {
     let out = ""
-    for c in std.text.chars(std.text.lower(name)) {
+    for c in name.lower().chars() {
         let is_separator = c == '-' || c == '_' || std.text.is_whitespace(c)
         if is_separator {
             if out != "" && !out.ends_with("-") { out.push("-") }
@@ -80,7 +80,7 @@ pub fn to_skill_slug(name: str) -> str {
             out.push_char(c)
         }
     }
-    if out.ends_with("-") { out[0..out.len - 1].clone() } else { out }
+    out.strip_suffix("-") ?? out
 }
 
 /// The skills of `owner_repo` on GitHub.com. Nothing about it reaches skills.sh here, and a `SKILL.md`
@@ -94,8 +94,8 @@ pub fn GitHubApi.find_blob_skills(mut api: GitHubApi, owner_repo: str, options: 
     let filter_slug = to_skill_slug(options.skill_filter ?? "")
     let paths = find_skill_md_paths(tree, options.subpath, listed_containers(owner_repo, tree, options.subpath))
     if filter_slug != "" {
-        let by_folder = [path.clone() for path in paths if to_skill_slug(file_name(skill_folder(path))) == filter_slug]
-        if by_folder.len() > 0 { paths = by_folder }
+        let by_folder = [path.clone() for path in paths if to_skill_slug(file_name(parent_dir(path))) == filter_slug]
+        if !by_folder.is_empty() { paths = by_folder }
     }
     let contents = bskills.utils.map_concurrent(paths, bskills.utils.http_concurrency(), { path: str => fetch_raw_content(owner_repo, tree.branch, path) })
 
@@ -108,14 +108,13 @@ pub fn GitHubApi.find_blob_skills(mut api: GitHubApi, owner_repo: str, options: 
         if contents[i] is .None || hashes.lookup(paths[i]) != .Some(git_blob_sha(content)) { is_complete = false }
         if blob_candidate(content, paths[i], options.include_internal) is .Some(candidate) { candidates.push(candidate) }
     }
-    if candidates.len() == 0 { fail BlobUnavailable {} }
+    if candidates.is_empty() { fail BlobUnavailable {} }
     BlobSource { candidates, tree, is_complete, owner_repo: owner_repo.clone(), filter_slug }
 }
 
 /// The folders that the `skills.sh.json` of the repository lists.
 priv fn listed_containers(owner_repo: str, tree: RepoTree, subpath: str) -> Vec<str> needs { http.Client } {
-    let base = subpath.clone()
-    while base.ends_with("/") { base = without_final_slash(base) }
+    let base = without_final_slashes(subpath)
     let config_path = if base == "" { SKILLS_SH_CONFIG_FILE } else { "$base/$SKILLS_SH_CONFIG_FILE" }
     if !(tree.entries.any({ entry => entry.kind is .Blob && entry.path == config_path })) { return [] }
     parse_skills_sh_paths(fetch_raw_content(owner_repo, tree.branch, config_path) ?? return [])
@@ -145,7 +144,7 @@ priv fn blob_candidate(content: str, repo_path: str, include_internal: bool) -> 
 /// The places of the skills with the name that the user asked for, or of all of them when none has it.
 pub fn BlobSource.default_choice(source: BlobSource) -> Vec<u64> {
     let named = [i for i in 0..source.candidates.len() if source.filter_slug != "" && source.candidates[i].slug == source.filter_slug]
-    if named.len() > 0 { named } else { [i for i in 0..source.candidates.len()] }
+    if !named.is_empty() { named } else { [i for i in 0..source.candidates.len()] }
 }
 
 @derive(std.Json)
@@ -170,30 +169,30 @@ priv fn snapshot_url(download_base: str, source: str, slug: str) -> str {
 priv fn fetch_snapshot(url: str) -> Option<Vec<bskills.agents.SkillFile>> needs { http.Client } {
     let response = fetch_url(url, [], GITHUB_FETCH_TIMEOUT_MS, MAX_SNAPSHOT_BYTES) ?? return .None
     if !response.is_ok() { return .None }
-    let snapshot = std.json.decode_bytes<SnapshotResponse>(response.body.view_of()) ?? return .None
+    let snapshot = std.json.decode_bytes<SnapshotResponse>(response.body) ?? return .None
     .Some([bskills.agents.SkillFile { path: file.path.clone(), contents: std.bytes.of_str(file.contents) } for file in snapshot.files])
 }
 
 /// The files of the skill at `repo_path` from its snapshot, or `None` when they are not exactly the
 /// files in `tree`. A skill at the root is only its `SKILL.md`.
 priv fn verified_files(tree: RepoTree, repo_path: str, snapshot: [bskills.agents.SkillFile]) -> Option<Vec<bskills.agents.SkillFile>> {
-    let folder = skill_folder(repo_path)
+    let folder = parent_dir(repo_path)
     let prefix = if folder == "" { "" } else { "$folder/" }
-    let files = [file.clone() for file in snapshot if folder != "" || std.text.ascii_lower_str(file.path) == "skill.md"]
+    let files = [file.clone() for file in snapshot if folder != "" || is_root_skill_md(file.path)]
     let provided: Map<str, bool> = Map.new()
     for file in files { provided.insert(file.path.clone(), true) }
 
     let blobs: Map<str, RepoTreeEntry> = Map.new()
     for entry in tree.entries {
         if !(entry.kind is .Blob) || !entry.path.starts_with(prefix) { continue }
-        let path = entry.path[prefix.len..entry.path.len].clone()
+        let path = entry.path[prefix.len()..].clone()
         let is_required = if folder == "" { path == repo_path } else { !bskills.skills.is_excluded_path(path) }
         if is_required && !provided.contains(path) { return .None }
         blobs.insert(path, entry.clone())
     }
     for i in 0..files.len() {
         let entry = blobs.lookup(files[i].path) ?? return .None
-        if entry.sha != git_blob_sha(std.text.from_utf8_lossy(files[i].contents.view_of())) { return .None }
+        if entry.sha != git_blob_sha(std.text.from_utf8_lossy(files[i].contents)) { return .None }
         // Snapshots do not say which files are programs.
         files[i].executable = entry.mode == "100755"
     }
@@ -205,7 +204,7 @@ priv fn verified_files(tree: RepoTree, repo_path: str, snapshot: [bskills.agents
 pub fn GitHubApi.download_blob_skills(mut api: GitHubApi, source: BlobSource, chosen: [u64]) -> BlobInstall needs { http.Client, std.sys.Env, std.sys.Process, std.tasks.Tasks } fails { BlobUnavailable } {
     let configured = std.sys.Env.var("SKILLS_DOWNLOAD_URL") ?? ""
     let download_base = if configured == "" { DEFAULT_DOWNLOAD_URL } else { configured }
-    let repo = std.text.lower(source.owner_repo)
+    let repo = source.owner_repo.lower()
     let urls = [snapshot_url(download_base, repo, source.candidates[i].slug) for i in chosen]
     let snapshots = bskills.utils.map_concurrent(urls, bskills.utils.http_concurrency(), { url: str => fetch_snapshot(url) })
 

@@ -221,7 +221,7 @@ priv fn is_version_pin(value: str) -> bool {
 priv fn is_version_suffix(suffix: str, mark: str) -> bool {
     if suffix == "" { return true }
     let label: [u8] = suffix.strip_prefix(mark) ?? return false
-    label.len() > 0 && label.all({ b => std.text.is_ascii_alnum(b) || b == '.' || b == '-' })
+    !label.is_empty() && label.all({ b => std.text.is_ascii_alnum(b) || b == '.' || b == '-' })
 }
 
 /// Whether `url` is a raw file or an archive that GitHub or GitLab hosts.

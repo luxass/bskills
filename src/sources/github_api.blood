@@ -124,7 +124,7 @@ priv fn run_gh_api(mut api: GitHubApi, host: str, endpoint: str) -> Option<Vec<u
             return .None
         },
     }
-    if output.status != (std.sys.Exit.Code { code: 0 }) || output.stdout.len > MAX_GH_OUTPUT_BYTES { return .None }
+    if output.status != (std.sys.Exit.Code { code: 0 }) || output.stdout.len() > MAX_GH_OUTPUT_BYTES { return .None }
     .Some(std.bytes.of_str(output.stdout))
 }
 
@@ -136,7 +136,7 @@ priv fn get_with_auth<T>(
         for i in 0..endpoints.len() {
             match send_github_request(host, endpoints[i], api.token) {
                 .Body { bytes } => {
-                    let value = parse(bytes.view_of(), i)
+                    let value = parse(bytes, i)
                     if value is .Some(_) { return value }
                 },
                 _ => (),
@@ -145,7 +145,7 @@ priv fn get_with_auth<T>(
     }
     for i in 0..endpoints.len() {
         if run_gh_api(mut api, host, endpoints[i]) is .Some(bytes) {
-            let value = parse(bytes.view_of(), i)
+            let value = parse(bytes, i)
             if value is .Some(_) { return value }
         }
     }
@@ -161,7 +161,7 @@ priv fn get_first_endpoint<T>(
         if api.is_rate_limited { break }
         match send_github_request(host, endpoints[i], .None) {
             .Body { bytes } => {
-                if parse(bytes.view_of(), i) is .Some(value) { return .Found { value } }
+                if parse(bytes, i) is .Some(value) { return .Found { value } }
             },
             .RateLimited => { api.is_rate_limited = true },
             .NeedsAuth => {
@@ -244,7 +244,7 @@ pub fn fetch_anonymous_tree(owner_repo: str, git_ref: str, host: str, timeout_ms
         .None => .None,
     }
     if !response.is_ok() { return AnonymousTree { remaining_requests, is_incomplete: response.status == 403 || response.status == 429 } }
-    let listing = std.json.decode_bytes<TreeResponse>(response.body.view_of()) ?? return AnonymousTree { remaining_requests }
+    let listing = std.json.decode_bytes<TreeResponse>(response.body) ?? return AnonymousTree { remaining_requests }
     if listing.truncated { return AnonymousTree { remaining_requests, is_incomplete: true } }
     if listing.sha == "" { return AnonymousTree { remaining_requests } }
     AnonymousTree { remaining_requests, tree: .Some(RepoTree { sha: listing.sha, branch: git_ref.clone(), entries: listing.tree }) }

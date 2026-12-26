@@ -47,7 +47,7 @@ priv fn path_prefixes(parts: Vec<str>) -> Vec<str> {
 /// The git tree SHA of the folder that holds `skill_path`. It follows fetched submodules at the
 /// commit that the parent repository names.
 pub fn git_tree_hash(repo_dir: str, skill_path: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let parts = std.text.split(std.text.replace(skill_path, "\\", "/"), "/")
+    let parts = std.text.split(skill_path.replace("\\", "/"), "/")
     let _ = parts.pop() ?? ""
     if parts.any({ part => part == "" || part == "." || part == ".." }) { return .None }
 
@@ -132,7 +132,7 @@ pub fn remote_head_commit(url: str, git_ref: Option<str>) -> Option<str> needs {
     let name = git_ref ?? ""
     if git_ref is .Some(_) {
         // `ls-remote` reads its arguments as globs.
-        if (try check_git_arg(name, "ref", url)) is .Err(_) || find_any(name, 0, "*?[]") < name.len { return .None }
+        if (try check_git_arg(name, "ref", url)) is .Err(_) || find_any(name, 0, "*?[]") < name.len() { return .None }
         for pattern in ["refs/heads/$name", "refs/tags/$name", "refs/tags/$name^{}"] { args.push(pattern.clone()) }
     } else {
         args.push("HEAD")
@@ -144,10 +144,10 @@ pub fn remote_head_commit(url: str, git_ref: Option<str>) -> Option<str> needs {
     let output = run_program("git", args, env, if limit < LS_REMOTE_TIMEOUT_MS { limit } else { LS_REMOTE_TIMEOUT_MS }) ?? return .None
 
     let commits: Map<str, str> = Map.new()
-    for line in std.text.split(output.stdout, "\n") {
-        let fields = std.text.split_whitespace(line)
+    for line in output.stdout.split("\n") {
+        let fields = line.split_whitespace()
         if fields.len() < 2 || !is_commit_sha(fields[0]) || commits.contains(fields[1]) { continue }
-        commits.insert(fields[1].clone(), std.text.lower(fields[0]))
+        commits.insert(fields[1].clone(), fields[0].lower())
     }
     if git_ref is .None { return commits.lookup("HEAD") }
     let branch = commits.lookup("refs/heads/$name")
@@ -162,7 +162,7 @@ pub fn remote_head_commit(url: str, git_ref: Option<str>) -> Option<str> needs {
 /// Whether the clone's commit has nothing at `path`. The files on disk cannot tell, because a clone
 /// can leave files out.
 pub fn is_git_path_missing(repo_dir: str, path: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let prefixes = path_prefixes(std.text.split(path, "/"))
+    let prefixes = path_prefixes(path.split("/"))
     let entries = list_tree_paths(repo_dir, "HEAD", prefixes, []) ?? return false
     !entries.any({ entry =>
         // A link or submodule above `path` may hold it.

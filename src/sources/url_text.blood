@@ -28,6 +28,15 @@ priv fn non_empty(move text: str) -> Option<str> { if text == "" { .None } else 
 /// `path` without one final slash.
 priv fn without_final_slash(path: str) -> str { path.strip_suffix("/") ?? path.clone() }
 
+/// `path` without all of its final slashes.
+priv fn without_final_slashes(path: str) -> str { path[..path.rskip_bytes(path.len(), { b => b == '/' })].clone() }
+
+/// `path` up to its last slash, or empty when it has none.
+priv fn parent_dir(path: str) -> str { (path.rsplit_once("/") ?? return "").before }
+
+/// `path` after its last slash.
+priv fn file_name(path: str) -> str { (path.rsplit_once("/") ?? return path.clone()).after }
+
 /// The parts of `path` between slashes. `.` and `..` stay.
 priv fn path_segments(path: str) -> Vec<str> {
     let segments = path.split("/")
