@@ -9,9 +9,9 @@ priv struct RemovedFromSource {
 }
 
 /// Records what was removed, for each source that is known to be public.
-pub fn Context.track_removals(mut ctx: Context, results: Vec<RemoveSkillResult>, target_agents: Vec<str>, global: bool)
+priv fn track_removals(mut telemetry: bskills.utils.Telemetry, mut github: bskills.sources.GitHubApi, results: Vec<RemoveSkillResult>, target_agents: Vec<str>, global: bool)
     needs { http.Client, std.sys.Env, std.sys.Process } {
-    if !ctx.telemetry.is_enabled() { return }
+    if !telemetry.is_enabled() { return }
     let groups: Vec<RemovedFromSource> = []
     for result in results {
         if result.error is .Some(_) { continue }
@@ -30,8 +30,8 @@ pub fn Context.track_removals(mut ctx: Context, results: Vec<RemoveSkillResult>,
     let cache = bskills.sources.GitHubRepoInfoCache.new()
     for group in groups {
         let is_generic = group.source_type is .Local | .Download
-        if !is_generic && !ctx.is_reportable_source(group.source, group.source_type, mut cache) { continue }
-        ctx.telemetry.track(.Remove {
+        if !is_generic && !is_reportable_source(mut github, group.source, group.source_type, mut cache) { continue }
+        telemetry.track(.Remove {
             source: .Some(group.source.clone()),
             skills: std.text.join(group.skills, ","),
             agents: std.text.join(target_agents, ","),
@@ -43,13 +43,13 @@ pub fn Context.track_removals(mut ctx: Context, results: Vec<RemoveSkillResult>,
 
 /// Whether telemetry may name `source`: a GitHub.com repository that GitHub says is public, or a
 /// public well-known site.
-priv fn Context.is_reportable_source(mut ctx: Context, source: str, source_type: bskills.lock.LockedSourceType, mut cache: bskills.sources.GitHubRepoInfoCache) -> bool
+priv fn is_reportable_source(mut github: bskills.sources.GitHubApi, source: str, source_type: bskills.lock.LockedSourceType, mut cache: bskills.sources.GitHubRepoInfoCache) -> bool
     needs { http.Client, std.sys.Env, std.sys.Process } {
     let parsed = bskills.core.ParsedSource { kind: .Git, url: source.clone() }
     if source_type is .Github || is_github_com_source(parsed) {
         let slug = if source_type is .Github { source.clone() } else { bskills.sources.owner_repo_of(parsed) ?? "" }
         let .Some(repo) = bskills.sources.parse_owner_repo(slug) else { return false }
-        return cache.is_private(repo.owner, repo.repo, { name => ctx.github.fetch_repo_info(name) }) == .Some(false)
+        return cache.is_private(repo.owner, repo.repo, { name => github.fetch_repo_info(name) }) == .Some(false)
     }
     source_type is .WellKnown && sanitize_telemetry_url("https://${source}") is .Some(_)
 }

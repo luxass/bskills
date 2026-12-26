@@ -1,0 +1,23 @@
+/// The lock file of a scope: `skills-lock.json` of the project, or the global one.
+namespace bskills.commands
+
+pub fn read_scope_lock(global: bool, cwd: str) -> bskills.lock.LockDocument needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag, std.sys.IoError } {
+    if global { bskills.lock.read_global_lock()? } else { bskills.lock.read_local_lock(cwd)? }
+}
+
+/// A lock file that is there but cannot be used.
+pub struct DamagedLock { pub problem: bskills.core.Diag }
+
+/// The lock of the scope, for commands that go on without a damaged one. Other errors fail.
+pub fn read_scope_lock_unless_damaged(global: bool, cwd: str) -> Result<bskills.lock.LockDocument, DamagedLock>
+    needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag, std.sys.IoError } {
+    try { .Ok(read_scope_lock(global, cwd)?) } catch {
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        d => if d.code is "SKILLS_INVALID_LOCAL_LOCK" | "SKILLS_INVALID_GLOBAL_LOCK" { .Err(DamagedLock { problem: d }) } else { fail d },
+    }
+}
+
+/// Prints the problem of a damaged lock as a warning, on standard error.
+pub fn warn_damaged_lock(palette: bskills.ui.Palette, damaged: DamagedLock) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("${palette.start_yellow()}Warning: ${palette.format_diag(damaged.problem)}${palette.reset()}")
+}

@@ -1,11 +1,11 @@
 /// What `remove` prints about its results, also as `--json`.
 namespace bskills.commands
 
-pub fn Context.print_rows(ctx: Context, rows: Vec<std.json.Value>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+priv fn print_rows(console: bskills.ui.Console, rows: Vec<std.json.Value>) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let items: buf<std.json.Value> = std.buf.new()
     for row in rows { items.push(row.clone()) }
     let all: std.json.Value = .List { items: move items }
-    ctx.console.print_result(std.json.encode_pretty(all))?
+    console.print_result(std.json.encode_pretty(all))?
 }
 
 /// A `--json` element with the texts `fields`.
@@ -16,15 +16,15 @@ priv fn text_row(fields: Vec<(str, str)>) -> std.json.Value {
 }
 
 /// Prints the error `d` and answers the exit status 1.
-pub fn Context.refuse(ctx: Context, d: bskills.core.Diag, mut rows: Vec<std.json.Value>) -> u8 needs { std.sys.Stdio } {
-    ctx.console.log_error(ctx.console.palette.format_diag(d))
+priv fn refuse(console: bskills.ui.Console, d: bskills.core.Diag, mut rows: Vec<std.json.Value>) -> u8 needs { std.sys.Stdio } {
+    console.log_error(console.palette.format_diag(d))
     rows.push(text_row([("status", "failed"), ("error", d.why.clone()), ("code", d.code.clone())]))
     1
 }
 
 /// Prints an error that has no code, as upstream does for `--json` without what it needs.
-pub fn Context.refuse_plain(ctx: Context, message: str, mut rows: Vec<std.json.Value>) -> u8 needs { std.sys.Stdio } {
-    ctx.console.log_error(message)
+priv fn refuse_plain(console: bskills.ui.Console, message: str, mut rows: Vec<std.json.Value>) -> u8 needs { std.sys.Stdio } {
+    console.log_error(message)
     rows.push(text_row([("status", "failed"), ("error", message.clone())]))
     1
 }
@@ -51,18 +51,22 @@ priv fn removal_row(result: RemoveSkillResult, before: Vec<bskills.agents.Instal
     row
 }
 
-pub fn Context.print_removals(ctx: Context, results: Vec<RemoveSkillResult>, targets: Vec<str>) needs { std.sys.Stdio } {
-    let palette = ctx.console.palette
-    let failed: Vec<RemoveSkillResult> = [result.clone() for result in results if result.error is .Some(_)]
-    let kept: Vec<RemoveSkillResult> = [result.clone() for result in results if result.kept_by_agents.len() > 0]
-    let removed = results.len() - failed.len() - kept.len()
-    if removed > 0 { ctx.console.log_success(palette.green("Removed ${bskills.ui.pluralize(removed, "skill")}")) }
-    for result in kept {
-        ctx.console.log_info("Removed ${bskills.skills.sanitize_metadata(result.skill)} from ${bskills.ui.format_list(agent_names(targets))}; kept canonical copy (still used by ${bskills.ui.format_list(result.kept_by_agents)})")
+/// Says how many skills were removed, which kept their shared copy, and which failed.
+priv fn print_removals(console: bskills.ui.Console, results: Vec<RemoveSkillResult>, targets: Vec<str>) needs { std.sys.Stdio } {
+    let palette = console.palette
+    let failed = results.count({ result => result.error is .Some(_) })
+    let kept = results.count({ result => result.kept_by_agents.len() > 0 })
+    let removed = results.len() - failed - kept
+    if removed > 0 { console.log_success(palette.green("Removed ${bskills.ui.pluralize(removed, "skill")}")) }
+    for result in results {
+        if result.kept_by_agents.len() == 0 { continue }
+        console.log_info("Removed ${bskills.skills.sanitize_metadata(result.skill)} from ${bskills.ui.format_list(agent_names(targets))}; kept canonical copy (still used by ${bskills.ui.format_list(result.kept_by_agents)})")
     }
-    if failed.len() > 0 {
-        ctx.console.log_error(palette.red("Failed to remove ${bskills.ui.pluralize(failed.len(), "skill")}"))
-        for result in failed { ctx.console.diagnostic_detail("  ${palette.red("✗")} ${result.skill}: ${result.error.clone() ?? ""}") }
+    if failed > 0 {
+        console.log_error(palette.red("Failed to remove ${bskills.ui.pluralize(failed, "skill")}"))
+        for result in results {
+            if result.error is .Some(error) { console.diagnostic_detail("  ${palette.red("✗")} ${result.skill}: ${error}") }
+        }
     }
-    ctx.console.outro(palette.green("Done!"))
+    console.outro(palette.green("Done!"))
 }

@@ -1,0 +1,160 @@
+/// Decides what removing one skill deletes. Nothing here changes a file; `remove_installed.blood`
+/// carries the plans out.
+///
+/// There are two plans, made one after the other. The entries of the target agents come first.
+/// Whether the shared copy goes is read from the disk once they are gone, because an entry that
+/// could not be removed, or the entry of another agent, keeps it.
+namespace bskills.commands
+
+/// Whom a removal is for, and what it may touch.
+pub struct RemovalScope {
+    pub global: bool,
+    /// The agents to remove the skill from.
+    pub targets: Vec<bskills.agents.AgentSpec>,
+    /// All other agents. One that still uses the shared copy keeps it.
+    pub others: Vec<bskills.agents.AgentSpec>,
+    /// The lock of the project, which tells the copies that `bskills` made from the user's folders.
+    /// `.None` for a global removal.
+    pub project_lock: Option<bskills.lock.LockDocument>,
+    /// Whether the lock entry goes with the shared copy.
+    pub drops_lock_entry: bool = true,
+    pub failed_copy: FailedCopyRule = .RemoveRest,
+}
+
+/// What happens to what stands in an agent's folder.
+@derive(Eq, Show, Copy)
+pub enum EntryVerdict {
+    /// A symlink is unlinked and never followed; a folder goes with what it holds.
+    Remove,
+    /// It is the shared copy itself, reached through a linked folder, so [[plan_shared_copy]]
+    /// decides.
+    IsSharedCopy,
+    /// A folder outside the hidden agent folders that may be the user's own work.
+    KeepUnmanaged,
+}
+
+/// One existing entry of a target agent.
+@derive(Eq, Show)
+pub struct AgentEntry {
+    /// The agent's name for messages.
+    pub agent: str,
+    pub path: str,
+    pub verdict: EntryVerdict,
+}
+
+/// The first plan: what happens in the folders of the target agents.
+@derive(Eq, Show)
+pub struct AgentEntriesPlan {
+    /// The folder of the shared copy.
+    pub canonical: str,
+    /// A target agent reads the shared folder itself.
+    pub targets_read_canonical: bool,
+    /// In the order of removal. Paths where nothing stands are left out.
+    pub entries: Vec<AgentEntry>,
+}
+
+/// Plans the entries of the target agents for `skill`.
+pub fn plan_agent_entries(skill: str, host: bskills.agents.Host, scope: RemovalScope) -> AgentEntriesPlan
+    needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
+    let global = scope.global
+    let plan = AgentEntriesPlan { canonical: bskills.agents.get_canonical_path(skill, global, host)?, targets_read_canonical: false, entries: [] }
+    let folder = bskills.skills.sanitize_name(skill)
+    for spec in scope.targets {
+        let install_path = bskills.agents.get_install_path(skill, spec, global, host)?
+        if install_path == plan.canonical { plan.targets_read_canonical = true }
+        // Agents that read the shared folder may still have an entry in their own one.
+        let paths: Vec<str> = [install_path]
+        let own_dir: Option<str> = if global { spec.global_dir(host) } else { .Some(bskills.agents.join_path(host.cwd, spec.skills_dir)) }
+        if own_dir is .Some(dir) { add_name(mut paths, bskills.agents.join_path(dir, folder)) }
+        if !global && spec.has_subagents {
+            for subagent in bskills.agents.get_eve_subagents(host.cwd) {
+                add_name(mut paths, bskills.agents.join_path(bskills.agents.get_eve_subagent_skills_dir(subagent, host.cwd), folder))
+            }
+        }
+        for path in paths {
+            // The shared copy is not an agent's entry.
+            if path == plan.canonical { continue }
+            if entry_verdict(path, plan.canonical, host, scope.project_lock, skill) is .Some(verdict) {
+                plan.entries.push(AgentEntry { agent: spec.display_name.clone(), path: path.clone(), verdict })
+            }
+        }
+    }
+    plan
+}
+
+/// What happens to the entry `path` of one agent, or `.None` when nothing stands there.
+priv fn entry_verdict(path: str, canonical: str, host: bskills.agents.Host, project_lock: Option<bskills.lock.LockDocument>, skill: str) -> Option<EntryVerdict>
+    needs { std.sys.Fs } {
+    let .Some(stat) = lstat_or_none(path) else { return .None }
+    if stat.kind == .Symlink {
+        if bskills.agents.resolve_parent_symlinks(path) == bskills.agents.resolve_parent_symlinks(canonical) { return .Some(.IsSharedCopy) }
+    } else {
+        if is_same_path(path, canonical) { return .Some(.IsSharedCopy) }
+        if project_lock is .Some(lock) && is_unmanaged_project_dir(path, host, lock.local_entry(skill)) { return .Some(.KeepUnmanaged) }
+    }
+    .Some(.Remove)
+}
+
+/// Whether the project folder `path` may be the user's own work. Agents with plain folders, such as
+/// `skills` or `data/skills`, share them with sources. Only an unchanged copy from a locked source
+/// elsewhere is ours.
+priv fn is_unmanaged_project_dir(path: str, host: bskills.agents.Host, entry: Option<bskills.lock.LocalLockEntry>) -> bool needs { std.sys.Fs } {
+    if std.path.relative(host.cwd, path).starts_with(".") { return false }
+    let .Some(locked) = entry else { return true }
+    if locked.source_type is .Local && host.paths_overlap(locked.source, path) { return true }
+    let hash = bskills.skills.compute_skill_folder_hash(path, bskills.sources.CloneRoots.new()) catch { std.sys.IoError { .. } => return true }
+    hash != locked.computed_hash
+}
+
+/// The second plan: what happens to the shared copy.
+@derive(Eq, Show)
+pub enum SharedCopyPlan {
+    /// These agents, by the names for messages, still use it. The lock entry stays too.
+    KeptBy(Vec<str>),
+    /// No agent uses it any more. It goes, and after it the lock entry when `drops_lock_entry`.
+    Remove {
+        /// Also unlink the symlinks to it in legacy agent folders, because an agent that reads
+        /// the shared folder was a target.
+        unlinks_legacy_links: bool,
+        drops_lock_entry: bool,
+    },
+}
+
+/// Plans the shared copy of `skill` from what is on the disk now, after the entries of `entries`
+/// were removed.
+pub fn plan_shared_copy(skill: str, host: bskills.agents.Host, scope: RemovalScope, entries: AgentEntriesPlan) -> SharedCopyPlan
+    needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
+    let detected = bskills.agents.detect_installed_agents(host)
+    let kept_by: Vec<str> = []
+    for spec in scope.others {
+        let path = bskills.agents.get_install_path(skill, spec, scope.global, host)?
+        let is_detected = detected.contains(spec.id)
+        // Agents that share the folder do not keep it once one of them is a target.
+        if path == entries.canonical && (entries.targets_read_canonical || !is_detected) { continue }
+        let uses = if is_detected { lstat_or_none(path) is .Some(_) } else { uses_canonical_entry(path, entries.canonical) }
+        if uses { kept_by.push(spec.display_name.clone()) }
+    }
+    if kept_by.len() > 0 { .KeptBy(kept_by) } else {
+        .Remove { unlinks_legacy_links: entries.targets_read_canonical, drops_lock_entry: scope.drops_lock_entry }
+    }
+}
+
+/// Whether the agent's `path` leads to a folder through the shared entry `canonical`. Two links to
+/// one other folder do not count.
+priv fn uses_canonical_entry(path: str, canonical: str) -> bool needs { std.sys.Fs } {
+    if !leads_to_dir(path) { return false }
+    let wanted = bskills.agents.resolve_parent_symlinks(canonical)
+    let current = bskills.agents.resolve_parent_symlinks(path)
+    let seen: Vec<str> = []
+    while current != wanted {
+        if seen.contains(current) { return false }
+        seen.push(current.clone())
+        let target = try { std.sys.Fs.read_link(current)? } catch { std.sys.IoError { .. } => return false }
+        // The text is not normalized: the system follows a symlink before it applies `..`.
+        let next = if std.path.is_abs(target) { target } else { "${std.path.parent(current) ?? "/"}/${target}" }
+        let cut = std.text.rfind(next, "/") ?? 0
+        let .Some(parent) = real_path_or_none(if cut == 0 { "/" } else { next[0..cut].clone() }) else { return false }
+        current = bskills.agents.join_path(parent, next[cut + 1..next.len()].clone())
+    }
+    true
+}

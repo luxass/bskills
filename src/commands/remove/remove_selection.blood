@@ -14,7 +14,7 @@ pub fn resolve_skills_to_remove(requested: Vec<str>, folders: Vec<str>, lock: bs
         }
         // An exact source comes before a similar folder name: `acme/tools` is not `acme-tools`.
         if !folders.contains(name) && name != "" {
-            let of_source: Vec<str> = [key.clone() for key in keys if lock_text(lock, key, "source") == name]
+            let of_source: Vec<str> = [key.clone() for key in keys if lock_entry_text(lock, key, "source") == .Some(name.clone())]
             if of_source.len() > 0 {
                 for key in of_source { add_name(mut matched, key) }
                 continue
@@ -29,9 +29,10 @@ pub fn resolve_skills_to_remove(requested: Vec<str>, folders: Vec<str>, lock: bs
     matched
 }
 
-/// The text `field` of the lock entry `name`, or "".
-priv fn lock_text(lock: bskills.lock.LockDocument, name: str, field: str) -> str {
-    if lock.raw_entry(name) is .Some(entry) { bskills.lock.text_member(entry, field) ?? "" } else { "" }
+/// The text `field` of the lock entry `name`, when it has one that is not empty.
+priv fn lock_entry_text(lock: bskills.lock.LockDocument, name: str, field: str) -> Option<str> {
+    let text = bskills.lock.text_member(lock.raw_entry(name) ?? .Null, field) ?? ""
+    if text == "" { .None } else { .Some(text) }
 }
 
 /// The skill folders that no lock key names. `remove --all` leaves them alone.
