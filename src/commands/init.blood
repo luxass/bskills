@@ -15,34 +15,34 @@ pub fn init_command() -> CommandSpec {
 pub fn run_init(mut ctx: Context, args: Vec<str>) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
     let parsed = init_command().verify(args)?
     ctx.console.print_line()
-    init_skill(ctx, if parsed.positionals.len() > 0 { parsed.positionals[0].clone() } else { "" })?
+    init_skill(ctx.console, ctx.host, parsed.positionals.get_cloned(0))?
     0
 }
 
-/// Writes a starter `SKILL.md` to the folder `name`, or to the working folder when it is empty.
-priv fn init_skill(ctx: Context, name: str)
+/// Writes a starter `SKILL.md` to the folder `name`, or to the working folder when no name is given.
+priv fn init_skill(console: bskills.ui.Console, host: bskills.agents.Host, name: Option<str>)
     needs { std.sys.Fs, std.sys.Stdio } fails { bskills.core.Diag, std.sys.IoError } {
-    let cwd = ctx.host.cwd.clone()
-    let dir = ctx.host.resolve(name)
+    let cwd = host.cwd
+    let dir = host.resolve(name ?? "")
     let skill_name = std.path.file_name(dir) catch {
         std.NotFound { .. } => fail bskills.config.invalid_option("name", "a directory path with a skill name"),
     }
     let file = bskills.agents.join_path(dir, "SKILL.md")
     let is_inside = bskills.utils.is_path_within(file, cwd)
     let shown = if is_inside { std.path.relative(cwd, file) } else { file.clone() }
-    let palette = ctx.console.palette
+    let palette = console.palette
     let dim = palette.start_dim()
     let text = palette.start_text()
     let reset = palette.reset()
     if bskills.agents.path_exists(file) {
-        ctx.console.print_result("${text}Skill already exists at ${dim}${shown}${reset}")?
+        console.print_result("${text}Skill already exists at ${dim}${shown}${reset}")?
         return
     }
-    if name != "" { std.sys.Fs.make_dir_all(dir)? }
+    if name is .Some(_) { std.sys.Fs.make_dir_all(dir)? }
     bskills.lock.write_file_atomic(file, starter_skill_md(skill_name))?
 
     let url_path = if is_inside { shown.clone() } else { "${skill_name}/SKILL.md" }
-    ctx.console.print_result("""
+    console.print_result("""
         ${text}Initialized skill: ${dim}${skill_name}${reset}
 
         ${dim}Created:${reset}
