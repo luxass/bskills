@@ -1,0 +1,29 @@
+/// Reads members of untrusted JSON whose shape is not certain. The last member counts when a key
+/// repeats, as in JavaScript.
+namespace bskills.sources
+
+/// Deeper JSON from a server is refused.
+priv const MAX_JSON_DEPTH: u64 = 64
+
+priv fn parse_json(bytes: [u8]) -> Option<std.json.Value> { (try std.json.decode_value_bytes(bytes, MAX_JSON_DEPTH)).ok() }
+
+/// The text of `key` in an object, or empty when it is missing or no text.
+priv fn text_member(value: std.json.Value, key: str) -> view str from { value } {
+    let .Some(member) = value.get_view(key) else { return "" }
+    member.as_str_view() ?? ""
+}
+
+/// `key` in an object, or `None` when it is missing or neither `true` nor `false`.
+priv fn bool_member(value: std.json.Value, key: str) -> Option<bool> {
+    let .Some(member) = value.get_view(key) else { return .None }
+    member.as_bool()
+}
+
+/// The items of the list `key` in an object, or `None` when it is missing or no list.
+priv fn list_member(value: std.json.Value, key: str) -> Option<[std.json.Value]> from { value } {
+    let .Some(member) = value.get_view(key) else { return .None }
+    match member {
+        .List { items } => .Some(items.view_of()),
+        _ => .None,
+    }
+}

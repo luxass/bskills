@@ -22,12 +22,19 @@ pub fn fetch_url(url: str, headers: [(str, str)], timeout_ms: u64, max_bytes: u6
     http.execute_with_redirects(request, http.RedirectConfig { max_redirects: MAX_REDIRECTS })?
 }
 
-/// The declared body size, or `None` when the header is missing or no number.
-priv fn declared_length(response: http.ClientResponse) -> Option<u64> {
-    match response.headers.get("content-length") {
-        .Some(text) => bskills.utils.parse_positive_integer(text.trim()),
-        .None => .None,
-    }
+/// Whether `response` has, or says that it has, a body of more than `max_bytes`.
+priv fn is_body_over(response: http.ClientResponse, max_bytes: u64) -> bool {
+    let declared = bskills.utils.parse_positive_integer((response.headers.get("content-length") ?? "").trim()) ?? 0
+    declared > max_bytes || response.body.len() > max_bytes
+}
+
+priv fn is_success_status(status: u16) -> bool { status >= 200 && status <= 299 }
+
+/// `bytes` as text without a byte order mark.
+priv fn decode_text(bytes: [u8]) -> str { std.text.from_utf8_lossy(without_byte_order_mark(bytes)) }
+
+priv fn without_byte_order_mark(bytes: [u8]) -> [u8] {
+    if bytes.len() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf { bytes[3..] } else { bytes }
 }
 
 /// Why a request failed, in words. The client's own text can repeat the whole URL, so it is left out.

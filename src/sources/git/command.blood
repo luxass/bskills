@@ -1,0 +1,101 @@
+/// Runs git, with the environment and config that keep an untrusted repository from choosing
+/// programs or transports.
+namespace bskills.sources
+
+priv const DEFAULT_CLONE_TIMEOUT_MS: u64 = 300_000
+/// A year. A longer timeout would not fit in nanoseconds.
+priv const LONGEST_WAIT_MS: u64 = 31_536_000_000
+
+priv const NETWORK_GIT_PROTOCOLS: str = "https:http:ssh:git"
+/// `file` serves local sources and `url.*.insteadOf` mirrors. It must not reach `.gitmodules`,
+/// unless the caller opted in, nor `gh`.
+priv const TOP_LEVEL_GIT_PROTOCOLS: str = "https:http:ssh:git:file"
+
+/// A program that could not run, ran out of time or reported a failure.
+@derive(Eq, Show)
+priv struct GitFailure {
+    priv message: str,
+    priv timed_out: bool = false,
+}
+
+/// The variables for one git child, and whether it gets the config that disarms repository programs.
+priv struct GitClient {
+    priv env: Map<str, str>,
+    priv config: Vec<str>,
+}
+
+/// A client for commands that may reach the network over the transports in `protocols`.
+priv fn git_client(protocols: str, extra_env: [(str, str)]) -> GitClient needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let env = env_with(git_env_for_other_repo(), [
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("GIT_ALLOW_PROTOCOL", protocols.clone()),
+        // With git-lfs installed, a checkout would download large files.
+        ("GIT_LFS_SKIP_SMUDGE", "1"),
+        // Failures are told apart by their English text.
+        ("LC_ALL", "C"),
+    ])
+    GitClient { env: env_with(env, extra_env), config: safe_git_config() }
+}
+
+/// A client that only reads the objects of a clone.
+priv fn git_reader() -> GitClient needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    GitClient {
+        env: env_with(git_env_for_other_repo(), [("GIT_OPTIONAL_LOCKS", "0"), ("GIT_TERMINAL_PROMPT", "0")]),
+        config: [],
+    }
+}
+
+/// Runs git in `dir`, or in the current folder when `dir` is empty, and returns its stdout.
+priv fn run_git(client: GitClient, dir: str, move args: Vec<str>) -> str needs { std.sys.Env, std.sys.Process } fails { GitFailure } {
+    let all = client.config.clone()
+    if dir != "" { all.append_move(["-C", dir.clone()]) }
+    all.append_move(args)
+    run_program("git", all, client.env, clone_timeout_ms())?.stdout
+}
+
+/// Runs `program` and returns what it printed. A child gets no input, so it cannot ask for any.
+priv fn run_program(program: str, move args: Vec<str>, env: Map<str, str>, timeout_ms: u64) -> std.sys.Output needs { std.sys.Process } fails { GitFailure } {
+    let command = std.sys.command(program)
+    command.args = args
+    let variables: Vec<str> = []
+    env.for_each { name, value => variables.push("$name=$value") }
+    command.env = .Some(variables)
+    std.sys.timeout(mut command, std.num.min(timeout_ms, LONGEST_WAIT_MS) * 1_000_000)
+    let output = std.sys.Process.run_status(command) catch {
+        std.sys.IoError { kind, .. } => fail match kind {
+            .TimedOut => GitFailure { message: "$program timed out", timed_out: true },
+            .NotFound => GitFailure { message: "spawn $program ENOENT" },
+            _ => GitFailure { message: "could not run $program: $kind" },
+        },
+    }
+    if output.status != (std.sys.Exit.Code { code: 0 }) {
+        let printed = output.stderr.trim()
+        if printed == "" { printed = output.stdout.trim() }
+        fail GitFailure { message: if printed == "" { "$program failed" } else { printed } }
+    }
+    output
+}
+
+/// How long one git command may take.
+priv fn clone_timeout_ms() -> u64 needs { std.sys.Env } {
+    bskills.utils.positive_integer_env("SKILLS_CLONE_TIMEOUT_MS") ?? DEFAULT_CLONE_TIMEOUT_MS
+}
+
+/// The `-c` arguments of every git command that touches a clone.
+priv fn safe_git_config() -> Vec<str> {
+    let settings: Vec<str> = [
+        // Without git-lfs its filters would fail the checkout.
+        "filter.lfs.required=false", "filter.lfs.smudge=", "filter.lfs.clean=", "filter.lfs.process=",
+        "core.longpaths=true", "submodule.recurse=false",
+    ]
+    settings.append_move(no_repo_executables())
+    let args: Vec<str> = []
+    for setting in move settings { args.append_move(["-c", setting]) }
+    args
+}
+
+/// `env` with each of `pairs` set.
+priv fn env_with(move env: Map<str, str>, pairs: [(str, str)]) -> Map<str, str> {
+    for (name, value) in pairs { env.insert(name.clone(), value.clone()) }
+    env
+}

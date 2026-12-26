@@ -1,0 +1,103 @@
+/// Finds the skills that audits flag, across several repositories.
+namespace bskills.security
+
+/// Skills to audit from the GitHub repository `repo`, `owner/repo`.
+@derive(Eq, Show)
+pub struct AuditTarget {
+    pub repo: str,
+    pub skills: Vec<bskills.core.Skill>,
+}
+
+/// The flagged skills, and a warning for each repository that could not be audited.
+@derive(Eq, Show)
+pub struct FlaggedAudits {
+    pub flagged: Vec<FlaggedSkillAudit>,
+    pub warnings: Vec<bskills.core.Diag>,
+}
+
+/// A skill that at least one provider flags.
+@derive(Eq, Show)
+pub struct FlaggedSkillAudit {
+    pub skill: bskills.core.Skill,
+    /// `owner/repo`.
+    pub source: str,
+    pub slug: str,
+    pub url: str,
+    pub findings: Vec<AuditFinding>,
+    /// The `SKILLS_AUDIT_FLAGGED` warning.
+    pub diagnostic: bskills.core.Diag,
+}
+
+/// Audits the skills of each repository that `lookup` confirms to be public. The name of a private
+/// repository, or of one that may be private, is never sent to skills.sh.
+pub fn find_flagged_audits(targets: [AuditTarget], policy: bskills.config.RuntimePolicy, telemetry: bskills.utils.Telemetry, lookup: str -> Option<bskills.sources.GitHubRepoInfo>) -> FlaggedAudits needs { http.Client, std.sys.Env, std.tasks.Tasks } {
+    let result = FlaggedAudits { flagged: [], warnings: [] }
+    if !is_audit_enabled(policy, telemetry) { return result }
+    for target in merge_targets(targets) {
+        let info = lookup(target.repo) ?? continue
+        match info.private {
+            .None => result.warnings.push(audit_skipped(target.repo)),
+            .Some(true) => {},
+            .Some(false) => result.flagged.append_move(flagged_skills(target, policy, telemetry)),
+        }
+    }
+    result
+}
+
+/// `targets` with one entry for each repository, and without those that have no skills.
+priv fn merge_targets(targets: [AuditTarget]) -> Vec<AuditTarget> {
+    let merged: Vec<AuditTarget> = []
+    for target in targets {
+        if target.skills.is_empty() { continue }
+        if merged.find_index({ known => known.repo == target.repo }) is .Some(at) {
+            merged[at].skills.append_cloned(target.skills)
+        } else {
+            merged.push(target.clone())
+        }
+    }
+    merged
+}
+
+/// The flagged skills of one public repository.
+priv fn flagged_skills(target: AuditTarget, policy: bskills.config.RuntimePolicy, telemetry: bskills.utils.Telemetry) -> Vec<FlaggedSkillAudit> needs { http.Client, std.sys.Env, std.tasks.Tasks } {
+    let slugs = [audit_skill_slug(skill) for skill in target.skills]
+    let data = fetch_audit_data(target.repo, slugs, policy, telemetry, DEFAULT_AUDIT_TIMEOUT_MS) ?? return []
+    let flagged: Vec<FlaggedSkillAudit> = []
+    for skill in target.skills {
+        let slug = audit_skill_slug(skill)
+        let .Some(audits) = data.get_view(slug) else { continue }
+        let findings = extract_skill_findings(audits, .Some(target.repo.clone()), slug)
+        if findings.is_empty() { continue }
+        let url = skill_audit_url(target.repo, slug)
+        flagged.push(FlaggedSkillAudit {
+            skill: skill.clone(),
+            source: target.repo.clone(),
+            diagnostic: audit_flagged(bskills.skills.skill_display_name(skill), findings, url),
+            slug,
+            url,
+            findings,
+        })
+    }
+    flagged
+}
+
+/// The name of `skill` on skills.sh, which does not know about `--rename`.
+priv fn audit_skill_slug(skill: bskills.core.Skill) -> str { skill.renamed_from.clone() ?? bskills.skills.skill_display_name(skill) }
+
+priv fn audit_flagged(skill: str, findings: [AuditFinding], url: str) -> bskills.core.Diag {
+    let flagged = [finding.short_summary.clone() for finding in findings]
+    bskills.core.Diag {
+        code: "SKILLS_AUDIT_FLAGGED",
+        why: "Security audits on skills.sh flag ${bskills.skills.sanitize_metadata(skill)}: ${std.text.join(flagged, ", ")}",
+        fix: "Review the findings before an agent uses it: $url",
+    }
+}
+
+/// The audits of `source` are left out, because it may be private.
+pub fn audit_skipped(source: str) -> bskills.core.Diag {
+    bskills.core.Diag {
+        code: "SKILLS_AUDIT_SKIPPED",
+        why: "Skipped security assessments for $source: GitHub did not confirm it is public, often because of a rate limit",
+        fix: "Set GITHUB_TOKEN or run gh auth login so GitHub can confirm it",
+    }
+}

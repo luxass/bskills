@@ -58,7 +58,7 @@ test "finds the skills in the project folders of agents" {
     // Discovery finds the same ones in a clone.
     provide { std.sys.MemFs, std.sys.Env.Empty } {
         for path in paths {
-            let folder: str = skill_folder(path)
+            let folder: str = parent_dir(path)
             std.sys.Fs.make_dir_all("/repo/$folder")?
             std.sys.Fs.write("/repo/$path", std.bytes.of_str(skill_doc(file_name(folder))))?
         }
@@ -89,11 +89,17 @@ test "the blob hash is the one that git gives" {
 
 priv const INTERNAL_MD: str = "---\nname: dev-copy\ndescription: D\nmetadata:\n  internal: true\n---\nBody\n"
 
+/// The frontmatter of the only candidate, a file with the hash `sha`.
+priv fn fetch_one_frontmatter(sha: str) -> Option<TreeSkillFrontmatter> needs { http.Client, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
+    let api = GitHubApi.new(.None)
+    let candidates = [TreeSkillCandidate { path: "SKILL.md", blob_sha: sha.clone() }]
+    api.fetch_tree_skill_frontmatters("vercel/skills", "main", candidates, "github.com")[0].clone()
+}
+
 test "reads the declared name and metadata from the blob at the tree commit" {
     let sha = "b".repeat(40)
-    provide { http.Client.Stub(github_stub([("https://api.github.com/repos/vercel/skills/git/blobs/$sha", blob_content_json(INTERNAL_MD))])?), std.sys.Env.Empty, GitTapeMem, TapeProcess } {
-        let api = GitHubApi.new(.None)
-        let skill = api.fetch_tree_skill_frontmatter("vercel/skills", sha, "github.com")
+    provide { http.Client.Stub(github_stub([("https://api.github.com/repos/vercel/skills/git/blobs/$sha", blob_content_json(INTERNAL_MD))])?), std.sys.Env.Empty, std.tasks.PoolTasks, GitTapeMem, TapeProcess } {
+        let skill = fetch_one_frontmatter(sha)
         assert skill is .Some(_)
         if skill is .Some(found) {
             assert found.name == "dev-copy"
@@ -105,9 +111,8 @@ test "reads the declared name and metadata from the blob at the tree commit" {
 test "returns null for an unreadable blob or a SKILL.md without a description" {
     let sha = "b".repeat(40)
     for (body, blob_sha) in [(blob_content_json("---\nname: x\n---\n"), sha.clone()), ("oops", sha.clone()), (blob_content_json(INTERNAL_MD), "not-a-sha")] {
-        provide { http.Client.Stub(github_stub([("https://api.github.com/", body.clone())])?), std.sys.Env.Empty, GitTapeMem, TapeProcess } {
-            let api = GitHubApi.new(.None)
-            assert api.fetch_tree_skill_frontmatter("vercel/skills", blob_sha, "github.com") is .None
+        provide { http.Client.Stub(github_stub([("https://api.github.com/", body.clone())])?), std.sys.Env.Empty, std.tasks.PoolTasks, GitTapeMem, TapeProcess } {
+            assert fetch_one_frontmatter(blob_sha) is .None
         }
     }
 }
