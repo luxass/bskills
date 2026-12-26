@@ -1,0 +1,38 @@
+name: Benchmark
+
+# Times bskills against upstream. A release calls this for its notes.
+on:
+  workflow_dispatch:
+  workflow_call:
+  pull_request:
+    paths:
+      - tools/bench.mjs
+      - .github/workflows/bench.yml
+      - .github/actions/build-upstream/**
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+      - uses: ./.github/actions/build-upstream
+      - run: blood build bskills.main --release -o ./bskills
+      - run: node tools/bench.mjs "$UPSTREAM_CLI" ./bskills --markdown "$RUNNER_TEMP/benchmark.md" --json "$RUNNER_TEMP/benchmark.json"
+      - name: Show the table on the run page
+        run: |
+          cat "$RUNNER_TEMP/benchmark.md" >>"$GITHUB_STEP_SUMMARY"
+          node -e 'console.log("::notice title=Benchmark::" + require("fs").readFileSync(process.argv[1], "utf8").replace(/%/g, "%25").replace(/\n/g, "%0A"))' "$RUNNER_TEMP/benchmark.md"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: benchmark
+          path: |
+            ${{ runner.temp }}/benchmark.md
+            ${{ runner.temp }}/benchmark.json
+          retention-days: 7
