@@ -3,13 +3,13 @@
 namespace bskills.commands
 
 /// Offers the find-skills skill once, after an installation at a terminal to `agents`, and installs
-/// it when the user wants it. A failure to ask does not count against the installation. `options`
-/// are those of the installation. Returns the exit status.
+/// it when the user wants it. A failure to ask does not count against the installation, and
+/// `bypass_audit` is as for that one. Returns the exit status.
 priv fn offer_find_skills(
     mut console: bskills.ui.Console, host: bskills.agents.Host, policy: bskills.config.RuntimePolicy, mut checkouts: Checkouts, mut telemetry: bskills.utils.Telemetry,
-    mut github: bskills.sources.GitHubApi, running_agent: Option<str>, options: AddOptions, agents: Vec<str>,
+    mut github: bskills.sources.GitHubApi, running_agent: Option<str>, bypass_audit: bool, agents: Vec<str>,
 ) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.sys.Random, http.Client, std.tasks.Tasks } {
-    if !std.sys.Stdio.is_tty(0) || options.yes { return 0 }
+    if !std.sys.Stdio.is_tty(0) { return 0 }
     try {
         let chosen = ask_for_find_skills(mut console, host, agents)?
         if chosen.len() == 0 { return 0 }
@@ -17,7 +17,7 @@ priv fn offer_find_skills(
         console.log_step("Installing find-skills skill…")
         // The config of the first installation, such as its exclusions, does not apply to this one.
         add_skills(mut console, host, bskills.config.SkillsConfig { }, policy, mut checkouts, mut telemetry, mut github, running_agent, .Some("vercel-labs/skills"), AddOptions {
-            skills: ["find-skills"], global: .Some(true), yes: true, explicit_yes: .Some(false), bypass_audit: options.bypass_audit, agents: chosen,
+            skills: ["find-skills"], global: .Some(true), yes: true, explicit_yes: .Some(false), bypass_audit, agents: chosen,
         })?.status
     } catch {
         bskills.core.Diag { .. } => 0,

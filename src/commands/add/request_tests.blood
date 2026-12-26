@@ -122,3 +122,9 @@ test "plan_lock_record: only what was installed, and only from a source that an 
     let notion = SourceOrigin { downloads: .Some([DownloadRoot { url: "notion://packs/p", root_dir: "/tmp/p" }]), ..origin_of_kind(.Local, "/tmp/p") }
     assert plan_lock_record(notion, true, true, selected, results, hashes) == .Global { skills: [planned_skill("alpha")] }
 }
+
+test "installed_outcome: find-skills is only offered after a run that asked the user" {
+    assert installed_outcome(0, AddRequest { }, ["codex"]).asked_for == .Some(["codex"])
+    // `--yes`, `--all` and a running AI agent all end in `yes`.
+    assert installed_outcome(1, AddRequest { yes: true }, ["codex"]).asked_for is .None
+}

@@ -252,7 +252,7 @@ test "does not silently bypass critical findings in promptForFindSkills" {
         std.sys.Stdio.Capture.feed_text("y")
         let ctx = new_context([], "/project", "1.0.0")?
         ctx.console.print_as(AddOptions { }.output(ctx.console.palette))
-        let _ = offer_find_skills(mut ctx.console, ctx.host, ctx.policy, mut ctx.checkouts, mut ctx.telemetry, mut ctx.github, ctx.running_agent, AddOptions { }, ["codex"])
+        let _ = offer_find_skills(mut ctx.console, ctx.host, ctx.policy, mut ctx.checkouts, mut ctx.telemetry, mut ctx.github, ctx.running_agent, false, ["codex"])
         assert std.sys.Stdio.Capture.stdout_text()?.contains("SKILLS_AUDIT_BLOCKED")
         assert !has_file("/home/u/.agents/skills/find-skills/SKILL.md")
     }

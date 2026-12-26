@@ -12,16 +12,22 @@ pub fn run_add(mut ctx: Context, args: Vec<str>) -> u8 needs { CommandServices }
     ctx.load_config(args, parsed.options.audit)?
     ctx.console.print_as(parsed.options.output(ctx.console.palette))
     let outcome = add_skills(mut ctx.console, ctx.host, ctx.config, ctx.policy, mut ctx.checkouts, mut ctx.telemetry, mut ctx.github, ctx.running_agent, parsed.sources.get_cloned(0), parsed.options)?
-    let .Some(agents) = outcome.agents else { return outcome.status }
-    std.num.max(outcome.status, offer_find_skills(mut ctx.console, ctx.host, ctx.policy, mut ctx.checkouts, mut ctx.telemetry, mut ctx.github, ctx.running_agent, parsed.options, agents))
+    let .Some(agents) = outcome.asked_for else { return outcome.status }
+    std.num.max(outcome.status, offer_find_skills(mut ctx.console, ctx.host, ctx.policy, mut ctx.checkouts, mut ctx.telemetry, mut ctx.github, ctx.running_agent, parsed.options.bypass_audit, agents))
 }
 
 /// What a finished run gives.
 pub struct AddOutcome {
     priv status: u8 = 0,
-    /// The agents that got skills. `.None` when nothing was installed or `--json` is on, so that
-    /// there is no offer of the find-skills skill.
-    priv agents: Option<Vec<str>> = .None,
+    /// The agents that got skills after the user answered questions about it: the user may then
+    /// be asked whether these want the find-skills skill too. `.None` when nothing was installed
+    /// or nothing was asked.
+    priv asked_for: Option<Vec<str>> = .None,
+}
+
+/// The outcome of an installation to `agents` that printed its results.
+priv fn installed_outcome(status: u8, request: AddRequest, agents: Vec<str>) -> AddOutcome {
+    AddOutcome { status, asked_for: if request.yes { .None } else { .Some(agents.clone()) } }
 }
 
 /// Installs skills from `source` as `options` and `config` say, and reports it on `console`, which

@@ -86,7 +86,7 @@ priv fn install_chosen(
         return AddOutcome { status: if has_json_failure(names, results, from.unmatched) { 1 } else { status } }
     }
     let written: Vec<str> = [source.skill.name.clone() for source in selected]
-    AddOutcome { status: std.num.max(status, finish_add(console, host.cwd, results, targets, plan, written)), agents: .Some(targets.chosen.agents.clone()) }
+    installed_outcome(std.num.max(status, finish_add(console, host.cwd, results, targets, plan, written)), request, targets.chosen.agents)
 }
 
 /// What the audits say about the selected skills.

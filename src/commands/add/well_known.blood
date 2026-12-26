@@ -125,13 +125,12 @@ priv fn add_well_known_skills(
     let plan = show_install_summary(console, host, well_known_summary_items(console.palette, loaded, names, is_pack), targets.summary_options(request, false))?
     if !request.yes { confirm_proceed(mut console, confirm_proceed_message(plan))? }
 
-    let agents = targets.chosen.agents.clone()
     if is_pack && !(sources.any({ source => source.skill.renamed_from is .Some(_) })) {
         let done = install_pack_skills(console, host, mut github, policy, mut checkouts, mut telemetry, request, loaded, names, targets, plan)?
         sources = [sources[i].clone() for i in 0..sources.len() if !done.contains(i)]
         if sources.len() == 0 {
             finish_with_notice(console, host.cwd, targets.chosen.global, names)
-            return .Some(AddOutcome { agents: .Some(agents) })
+            return .Some(installed_outcome(0, request, targets.chosen.agents))
         }
     }
 
@@ -141,7 +140,7 @@ priv fn add_well_known_skills(
     spinner.stop("Installation complete")
 
     let status = record_well_known(console, host.cwd, checkouts.roots, mut telemetry, mut github, request, url, sources, targets, results)?
-    .Some(AddOutcome { status: std.num.max(status, finish_add(console, host.cwd, results, targets, plan, names)), agents: .Some(agents) })
+    .Some(installed_outcome(std.num.max(status, finish_add(console, host.cwd, results, targets, plan, names)), request, targets.chosen.agents))
 }
 
 /// Asks the site what it offers. Empty when it offers nothing.
