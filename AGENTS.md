@@ -15,7 +15,7 @@ Three or more files about one subject go in a subfolder, such as `src/sources/gi
 namespace of its area, so moving a file changes no code. File names do not repeat the folder: `git/auth.blood`.
 
 A large command has its own folder, `src/commands/<command>/`, and a small one its own file. What
-several commands share to fetch, install and lock skills is in `src/commands/pipeline/`. `src/commands/cli/` reads the command line: each command declares its
+several commands share is in `src/commands/steps/`, one folder for each step of an installation: `fetch`, `targets`, `install`, `lock`, `report`. `src/commands/cli/` reads the command line: each command declares its
 names, options and examples once, in `<name>_command()`, and the dispatch, the option parser and every
 help text come from that. All of it
 is `namespace bskills.commands`: a `priv` function is visible in every one of these files, a `priv`

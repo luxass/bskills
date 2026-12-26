@@ -71,7 +71,7 @@ States: `pending`, `partial`, `ported`, `n/a`.
 | `tests/license-checker-execution.test.ts` | 2 | 0 | n/a | npm licence tooling |
 | `tests/list-installed.test.ts` | 7 | 7 | ported |  |
 | `tests/local-lock.test.ts` | 11 | 11 | ported | the case with separate processes is in `tools/live-tests.mjs`; the same race runs between tasks |
-| `tests/lock-commit-pin.test.ts` | 11 | 11 | ported | in `src/commands/pipeline/pin_commits_tests.blood` and `src/commands/update/update_pin_tests.blood` |
+| `tests/lock-commit-pin.test.ts` | 11 | 11 | ported | in `src/commands/steps/lock/pin_commits_tests.blood` and `src/commands/update/update_pin_tests.blood` |
 | `tests/networking-perf.test.ts` | 4 | 4 | ported |  |
 | `tests/parallel-source-fetch.test.ts` | 6 | 6 | ported |  |
 | `tests/plugin-manifest-discovery.test.ts` | 11 | 11 | ported | time limits became large inputs without a clock |
