@@ -49,6 +49,14 @@ test "GH_HOST accepts only a plain hostname" {
     }
 }
 
+/// Asks `cache` about the repository of `parsed`.
+priv fn lookup_source(
+    mut cache: GitHubRepoInfoCache, parsed: bskills.core.ParsedSource, fetch: str -> Option<GitHubRepoInfo> from {},
+) -> Option<GitHubRepoInfo> {
+    let name = parse_owner_repo(owner_repo_of(parsed) ?? "") ?? return .None
+    cache.lookup(name.owner, name.repo, fetch)
+}
+
 @derive(Copy)
 priv struct CountedAnswers {
     priv calls: u64 = 0,
@@ -63,7 +71,7 @@ test "deduplicates concurrent lookups across fetchGitHubRepoInfo, isRepoPrivate,
         let first = cache.lookup("Owner", "Repo", { _slug => counted.calls += 1; .Some(expected.clone()) })
         assert first == Option.Some(expected.clone())
         assert cache.is_private("owner", "repo", { _slug => counted.calls += 1; .None }) == Option.Some(false)
-        assert cache.lookup_source(parsed, { _slug => counted.calls += 1; .None }) == Option.Some(expected.clone())
+        assert lookup_source(mut cache, parsed, { _slug => counted.calls += 1; .None }) == Option.Some(expected.clone())
         assert counted.calls == 1
     }
 }

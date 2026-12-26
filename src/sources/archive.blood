@@ -155,11 +155,6 @@ priv fn read_central_directory(data: [u8], end: u64) -> CentralDirectory fails {
     }
 }
 
-/// Whether `path` starts with a Windows drive such as `C:`.
-priv fn has_drive_prefix(path: str) -> bool {
-    path.len >= 2 && std.text.is_ascii_alpha(path.byte(0)) && path.byte(1) == ':'
-}
-
 /// `raw` with `/` separators and without empty and `.` parts, or `None` when it could leave the
 /// archive's root. A directory keeps its final `/`.
 priv fn normalize_archive_path(raw: str) -> Option<str> {

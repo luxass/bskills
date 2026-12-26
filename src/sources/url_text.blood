@@ -1,0 +1,92 @@
+/// Small steps in reading URLs and paths that `std` has no function for.
+namespace bskills.sources
+
+/// `text` around its first `separator`. `after` is empty when there is none.
+priv fn cut(text: str, separator: str) -> std.text.Pair {
+    text.split_once(separator) ?? std.text.Pair { before: text.clone(), after: "" }
+}
+
+/// Where the first byte of `text` at or after `from` that is in `stops` sits, or the end of `text`.
+priv fn find_any(text: str, from: u64, stops: [u8]) -> u64 {
+    text.find_byte_from(from, { b => stops.any({ stop => stop == b }) }) ?? text.len()
+}
+
+/// Whether `text` holds only ASCII digits, and at least one.
+priv fn is_digits(text: str) -> bool { text != "" && digits_end(text, 0) == text.len() }
+
+/// Where the run of digits in `text` that starts at `from` ends.
+priv fn digits_end(text: str, from: u64) -> u64 { text.skip_bytes(from, { b => std.text.is_ascii_digit(b) }) }
+
+/// Whether `text` starts with `prefix`, which is in lowercase, in any case.
+priv fn starts_with_ignore_case(text: str, prefix: str) -> bool {
+    text.len() >= prefix.len() && text.is_char_boundary(prefix.len()) && text[..prefix.len()].lower() == prefix
+}
+
+/// `text`, or `None` when it is empty.
+priv fn non_empty(move text: str) -> Option<str> { if text == "" { .None } else { .Some(text) } }
+
+/// `path` without one final slash.
+priv fn without_final_slash(path: str) -> str { path.strip_suffix("/") ?? path.clone() }
+
+/// The parts of `path` between slashes. `.` and `..` stay.
+priv fn path_segments(path: str) -> Vec<str> {
+    let segments = path.split("/")
+    segments.retain { segment => segment != "" }
+    segments
+}
+
+/// Whether `path` starts with a Windows drive such as `C:`.
+priv fn has_drive_prefix(path: str) -> bool { path.len() >= 2 && std.text.is_ascii_alpha(path.byte(0)) && path.byte(1) == ':' }
+
+/// Whether `path` is absolute on a Windows drive: `C:\x` or `C:/x`.
+priv fn is_drive_path(path: str) -> bool {
+    has_drive_prefix(path) && path.len() >= 3 && (path.byte(2) == '/' || path.byte(2) == '\\')
+}
+
+/// Whether `input` starts with `https://` or `http://` in lowercase.
+priv fn is_http_url(input: str) -> bool { input.starts_with("https://") || input.starts_with("http://") }
+
+/// The host of `url` with its port, as JavaScript's `URL.host`.
+priv fn url_authority(url: std.url.Url) -> str {
+    match url.port {
+        .Some(port) => "${url.host}:$port",
+        .None => url.host.clone(),
+    }
+}
+
+/// `text` with its percent escapes decoded, or unchanged when they are not valid.
+pub fn decode_percent_encoded(text: str) -> str {
+    let decoded = ""
+    if (try std.url.decode_segment(text, mut decoded)) is .Ok(_) { decoded } else { text.clone() }
+}
+
+/// `text` for one path segment or query value.
+priv fn encoded_component(text: str) -> str {
+    let encoded = ""
+    std.url.encode_component(mut encoded, text)
+    encoded
+}
+
+/// JavaScript's `encodeURIComponent`, which leaves `!'()*` alone.
+pub fn encode_uri_component(text: str) -> str {
+    let encoded = encoded_component(text)
+    for (escape, plain) in [("%21", "!"), ("%27", "'"), ("%28", "("), ("%29", ")"), ("%2A", "*")] {
+        encoded = encoded.replace(escape, plain)
+    }
+    encoded
+}
+
+/// The first value of `name` in a URL query, or empty. An invalid escape stays as written.
+priv fn query_value(query: str, name: str) -> str {
+    for pair in query.split("&") {
+        let field = cut(pair, "=")
+        if decode_query_text(field.before) == name { return decode_query_text(field.after) }
+    }
+    ""
+}
+
+priv fn decode_query_text(text: str) -> str {
+    let decoded = ""
+    std.enc.push_percent_decode_form_lossy(mut decoded, text)
+    decoded
+}

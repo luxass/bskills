@@ -286,10 +286,6 @@ priv fn well_known_page(url: str) -> Option<WellKnownPage> {
     .Some(WellKnownPage { root_url: parsed.origin(), path, is_pack_page })
 }
 
-priv fn without_final_slash(path: str) -> str {
-    if path.ends_with("/") { path[0..path.len - 1].clone() } else { path.clone() }
-}
-
 /// A place where an index can be.
 @derive(Eq)
 priv struct IndexPlace {

@@ -1,5 +1,4 @@
-/// Reads commits, trees and refs of a clone or a remote. Holds the reading part of upstream's
-/// `src/sources/git.ts`.
+/// Reads commits, trees and refs of a clone or a remote.
 namespace bskills.sources
 
 priv const SYMLINK_MODE: str = "120000"
@@ -17,59 +16,48 @@ priv struct TreeEntry {
 
 priv fn parse_tree_entries(output: str) -> Vec<TreeEntry> {
     let entries: Vec<TreeEntry> = []
-    for line in std.text.split(output, "\u{0}") {
-        let tab: u64 = find_any(line, 0, "\t")
-        if tab == line.len { continue }
-        let fields: Vec<str> = std.text.split(line[0..tab].clone(), " ")
-        if fields.len() < 3 { continue }
-        entries.push(TreeEntry { mode: fields[0].clone(), sha: fields[2].clone(), path: line[tab + 1..line.len].clone() })
+    for line in output.split("\0") {
+        let entry = line.split_once("\t") ?? continue
+        let fields = entry.before.split(" ")
+        if fields.len() >= 3 { entries.push(TreeEntry { mode: fields[0].clone(), sha: fields[2].clone(), path: entry.after }) }
     }
     entries
 }
 
-priv fn list_tree_paths(dir: str, revision: str, paths: Vec<str>, only_folders: bool) -> Option<Vec<TreeEntry>> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+/// What `revision` has at each of `paths`. With `flags`, `git ls-tree` gets them too.
+priv fn list_tree_paths(dir: str, revision: str, move paths: Vec<str>, flags: Vec<str>) -> Option<Vec<TreeEntry>> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let args: Vec<str> = ["--literal-pathspecs", "ls-tree", "-z", "--full-tree"]
-    if only_folders { args.push("-d") }
-    args.push(revision.clone())
-    args.push("--")
-    for path in paths { args.push(path.clone()) }
-    match (try run_git(git_reader(), dir, args)) {
-        .Ok(output) => .Some(parse_tree_entries(output)),
-        .Err(_) => .None,
-    }
+    args.append_cloned(flags)
+    args.append_move([revision.clone(), "--"])
+    args.append_move(paths)
+    .Some(parse_tree_entries(run_git(git_reader(), dir, args) ?? return .None))
 }
 
 priv fn rev_parse(dir: str, revision: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    match (try run_git(git_reader(), dir, ["rev-parse", "--verify", "--end-of-options", revision.clone()])) {
-        .Ok(output) => {
-            let hash: str = std.text.lower(std.text.trim(output))
-            if is_commit_sha(hash) { .Some(hash) } else { .None }
-        },
-        .Err(_) => .None,
-    }
+    let output = run_git(git_reader(), dir, ["rev-parse", "--verify", "--end-of-options", revision.clone()]) ?? return .None
+    let hash = output.trim().lower()
+    if is_commit_sha(hash) { .Some(hash) } else { .None }
 }
 
 /// `a/b/c` as `a`, `a/b` and `a/b/c`.
 priv fn path_prefixes(parts: Vec<str>) -> Vec<str> {
-    let prefixes: Vec<str> = []
-    for i in 0..parts.len() { prefixes.push(join_segments(parts, 0, i + 1)) }
-    prefixes
+    [std.text.join(parts.slice(0, end), "/") for end in 1..parts.len() + 1]
 }
 
 /// The git tree SHA of the folder that holds `skill_path`. It follows fetched submodules at the
 /// commit that the parent repository names.
 pub fn git_tree_hash(repo_dir: str, skill_path: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let parts: Vec<str> = std.text.split(std.text.replace(skill_path, "\\", "/"), "/")
+    let parts = std.text.split(std.text.replace(skill_path, "\\", "/"), "/")
     let _ = parts.pop() ?? ""
     if parts.any({ part => part == "" || part == "." || part == ".." }) { return .None }
 
-    let dir: str = repo_dir.clone()
-    let revision: str = "HEAD"
+    let dir = repo_dir.clone()
+    let revision = "HEAD"
     for _ in 0..MAX_SUBMODULE_DEPTH + 2 {
         if parts.is_empty() { return rev_parse(dir, "$revision^{tree}") }
-        let folder: str = join_segments(parts, 0, parts.len())
+        let folder = std.text.join(parts, "/")
         // The folders above are listed too: a submodule is an entry of its parent.
-        let .Some(entries) = list_tree_paths(dir, revision, path_prefixes(parts), true) else { return .None }
+        let entries = list_tree_paths(dir, revision, path_prefixes(parts), ["-d"]) ?? return .None
         let gitlink: Option<TreeEntry> = .None
         for entry in entries {
             if entry.path == folder && entry.mode == FOLDER_MODE { return .Some(entry.sha.clone()) }
@@ -78,14 +66,11 @@ pub fn git_tree_hash(repo_dir: str, skill_path: str) -> Option<str> needs { std.
             }
         }
         let .Some(link) = gitlink else { return rev_parse(dir, "$revision:$folder") }
-        let flavor: std.path.PathFlavor = std.path.host_flavor()
-        dir = std.path.join_in(flavor, dir, link.path)
+        dir = std.path.join_in(std.path.host_flavor(), dir, link.path)
         // In a submodule that was not fetched, git would answer for the parent repository.
-        if !target_exists(std.path.join_in(flavor, dir, ".git")) || head_commit(dir) != .Some(link.sha.clone()) { return .None }
+        if !exists_in(dir, ".git") || head_commit(dir) != .Some(link.sha.clone()) { return .None }
         revision = link.sha.clone()
-        let kept: Vec<str> = []
-        for i in std.text.split(link.path, "/").len()..parts.len() { kept.push(parts[i].clone()) }
-        parts = kept
+        parts = parts.slice(link.path.split("/").len(), parts.len())
     }
     .None
 }
@@ -98,9 +83,9 @@ pub struct CloneLinks {
 }
 
 pub fn list_clone_links(repo_dir: str) -> Option<CloneLinks> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let git: GitClient = git_client(NETWORK_GIT_PROTOCOLS, [])
-    let .Ok(output) = (try run_git(git, repo_dir, ["ls-tree", "-r", "-z", "--full-tree", "HEAD"])) else { return .None }
-    let links: CloneLinks = CloneLinks {}
+    let git = git_client(NETWORK_GIT_PROTOCOLS, [])
+    let output = run_git(git, repo_dir, ["ls-tree", "-r", "-z", "--full-tree", "HEAD"]) ?? return .None
+    let links = CloneLinks {}
     for entry in parse_tree_entries(output) {
         if entry.mode == GITLINK_MODE {
             links.submodules.push(entry.path.clone())
@@ -113,24 +98,24 @@ pub fn list_clone_links(repo_dir: str) -> Option<CloneLinks> needs { std.sys.Env
 
 /// The paths of the submodules that `.gitmodules` declares.
 pub fn list_mapped_submodule_paths(repo_dir: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let git: GitClient = git_client(NETWORK_GIT_PROTOCOLS, [])
+    let git = git_client(NETWORK_GIT_PROTOCOLS, [])
     let args: Vec<str> = ["config", "--file", ".gitmodules", "--null", "--get-regexp", "^submodule\\..*\\.path$"]
-    let .Ok(output) = (try run_git(git, repo_dir, args)) else { return [] }
+    let output = run_git(git, repo_dir, args) ?? return []
     let paths: Vec<str> = []
-    for entry in std.text.split(output, "\u{0}") {
-        let newline: u64 = find_any(entry, 0, "\n")
-        if newline < entry.len { paths.push(entry[newline + 1..entry.len].clone()) }
+    for entry in output.split("\0") {
+        let setting = entry.split_once("\n") ?? continue
+        paths.push(setting.after)
     }
     paths
 }
 
 /// The checked-out commit and when it was made.
 pub fn head_metadata(repo_dir: str) -> Option<bskills.security.CommitHead> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let .Ok(output) = (try run_git(git_reader(), repo_dir, ["log", "-1", "--format=%H %ct", "HEAD"])) else { return .None }
-    let fields: Vec<str> = std.text.split(std.text.trim(output), " ")
-    if fields.len() != 2 || !is_commit_sha(fields[0]) || digits_end(fields[1], 0) != fields[1].len { return .None }
-    let seconds: u64 = std.text.parse_u64(fields[1]) ?? 9_007_199_254_741
-    if seconds > 9_007_199_254_740 { return .None }
+    let output = run_git(git_reader(), repo_dir, ["log", "-1", "--format=%H %ct", "HEAD"]) ?? return .None
+    let fields = output.trim().split(" ")
+    if fields.len() != 2 || !is_commit_sha(fields[0]) || !is_digits(fields[1]) { return .None }
+    let seconds = std.text.parse_u64(fields[1]) ?? return .None
+    if seconds > MAX_SAFE_INTEGER / 1000 { return .None }
     .Some(bskills.security.CommitHead { sha: fields[0].clone(), time_ms: (seconds * 1000).to_i64() })
 }
 
@@ -144,7 +129,7 @@ pub fn head_commit(repo_dir: str) -> Option<str> needs { std.sys.Env, std.sys.Fs
 pub fn remote_head_commit(url: str, git_ref: Option<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if starts_with_ignore_case(url, "ext::") || (try check_git_arg(url, "URL", url)) is .Err(_) { return .None }
     let args: Vec<str> = ["ls-remote", "--", url.clone()]
-    let name: str = git_ref ?? ""
+    let name = git_ref ?? ""
     if git_ref is .Some(_) {
         // `ls-remote` reads its arguments as globs.
         if (try check_git_arg(name, "ref", url)) is .Err(_) || find_any(name, 0, "*?[]") < name.len { return .None }
@@ -152,22 +137,22 @@ pub fn remote_head_commit(url: str, git_ref: Option<str>) -> Option<str> needs {
     } else {
         args.push("HEAD")
     }
-    let env: Map<str, str> = env_with(env_with(git_env_for_other_repo(), token_env(resolve_token_auth(url))), [
+    let env = env_with(env_with(git_env_for_other_repo(), token_env(resolve_token_auth(url))), [
         ("GIT_TERMINAL_PROMPT", "0"), ("GIT_ALLOW_PROTOCOL", TOP_LEVEL_GIT_PROTOCOLS), ("LC_ALL", "C"),
     ])
-    let limit: u64 = clone_timeout_ms()
-    let .Ok(output) = (try run_program("git", args, env, if limit < LS_REMOTE_TIMEOUT_MS { limit } else { LS_REMOTE_TIMEOUT_MS })) else { return .None }
+    let limit = clone_timeout_ms()
+    let output = run_program("git", args, env, if limit < LS_REMOTE_TIMEOUT_MS { limit } else { LS_REMOTE_TIMEOUT_MS }) ?? return .None
 
     let commits: Map<str, str> = Map.new()
     for line in std.text.split(output.stdout, "\n") {
-        let fields: Vec<str> = std.text.split_whitespace(line)
+        let fields = std.text.split_whitespace(line)
         if fields.len() < 2 || !is_commit_sha(fields[0]) || commits.contains(fields[1]) { continue }
         commits.insert(fields[1].clone(), std.text.lower(fields[0]))
     }
     if git_ref is .None { return commits.lookup("HEAD") }
-    let branch: Option<str> = commits.lookup("refs/heads/$name")
+    let branch = commits.lookup("refs/heads/$name")
     // An annotated tag has its own SHA; the `^{}` line has the commit.
-    let tag: Option<str> = commits.lookup("refs/tags/$name^{}")
+    let tag = commits.lookup("refs/tags/$name^{}")
     if tag is .None { tag = commits.lookup("refs/tags/$name") }
     if branch is .None { return tag }
     if tag is .Some(_) && tag != branch { return .None }
@@ -177,8 +162,8 @@ pub fn remote_head_commit(url: str, git_ref: Option<str>) -> Option<str> needs {
 /// Whether the clone's commit has nothing at `path`. The files on disk cannot tell, because a clone
 /// can leave files out.
 pub fn is_git_path_missing(repo_dir: str, path: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let prefixes: Vec<str> = path_prefixes(std.text.split(path, "/"))
-    let .Some(entries) = list_tree_paths(repo_dir, "HEAD", prefixes, false) else { return false }
+    let prefixes = path_prefixes(std.text.split(path, "/"))
+    let entries = list_tree_paths(repo_dir, "HEAD", prefixes, []) ?? return false
     !entries.any({ entry =>
         // A link or submodule above `path` may hold it.
         entry.path == path || ((entry.mode == GITLINK_MODE || entry.mode == SYMLINK_MODE) && path.starts_with("${entry.path}/"))

@@ -296,9 +296,3 @@ pub fn GitHubApi.fetch_tree_commit(mut api: GitHubApi, owner_repo: str, tree: Re
     })
     found_value(move lookup)
 }
-
-priv fn encoded_component(text: str) -> str {
-    let out: str = ""
-    std.url.encode_component(mut out, text)
-    out
-}

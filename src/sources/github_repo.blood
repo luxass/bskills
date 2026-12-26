@@ -1,0 +1,57 @@
+/// The `owner/repo` names of GitHub, and which repository a parsed source belongs to.
+namespace bskills.sources
+
+/// A GitHub `owner` and `repo`.
+@derive(Eq, Show)
+pub struct OwnerRepo {
+    pub owner: str,
+    pub repo: str,
+}
+
+/// `owner/repo` split in two, or `None` for any other shape.
+pub fn parse_owner_repo(slug: str) -> Option<OwnerRepo> {
+    let parts = cut(slug, "/")
+    if parts.before == "" || parts.after == "" || parts.after.contains("/") { return .None }
+    .Some(OwnerRepo { owner: parts.before, repo: parts.after })
+}
+
+/// Whether `slug` is a GitHub `owner/repo`: only characters GitHub allows, never a `.` or `..` repo.
+pub fn is_github_full_name(slug: str) -> bool {
+    let .Some(name) = parse_owner_repo(slug) else { return false }
+    let owner: [u8] = name.owner
+    let repo: [u8] = name.repo
+    owner.all({ b => std.text.is_ascii_alnum(b) || b == '-' })
+        && repo.all({ b => std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-' })
+        && name.repo != "." && name.repo != ".."
+}
+
+/// `text` without a trailing `.git`.
+priv fn without_git_suffix(text: str) -> str { text.strip_suffix(".git") ?? text.clone() }
+
+/// A repository name without a trailing `.git`, unless `.git` is the whole name.
+priv fn repo_name(text: str) -> str { if text == ".git" { text.clone() } else { without_git_suffix(text) } }
+
+/// The `owner/repo` (or GitLab `group/.../repo`) of `parsed`, or `None` for local and download sources.
+pub fn owner_repo_of(parsed: bskills.core.ParsedSource) -> Option<str> {
+    if parsed.kind is .Local | .Download { return .None }
+    let path = ""
+    if parsed.url.starts_with("git@") {
+        let remote = cut(parsed.url, ":")
+        if remote.before == "git@" { return .None }
+        path = remote.after
+    } else if parsed.url.starts_with("ssh://") || is_http_url(parsed.url) {
+        let url = std.url.parse(parsed.url) ?? return .None
+        path = url.path.strip_prefix("/") ?? ""
+    }
+    path = without_git_suffix(path)
+    if path.contains("/") { .Some(path) } else { .None }
+}
+
+/// `parsed` with its URL moved to the canonical `full_name`. The ref, subpath and filter stay.
+pub fn with_canonical_github_repo(parsed: bskills.core.ParsedSource, full_name: Option<str>) -> bskills.core.ParsedSource {
+    let moved = parsed.clone()
+    if parsed.kind is .Github && full_name is .Some(name) && name != "" && owner_repo_of(parsed) != full_name {
+        moved.url = "https://github.com/$name.git"
+    }
+    moved
+}
