@@ -16,12 +16,7 @@ pub fn strip_ignored_eve_frontmatter(raw: str) -> str fails { yaml.Error } {
             if kept { push_yaml_entry(mut frontmatter, key, value, 0) }
         }
     }
-    let body = parsed.content.clone()
-    if std.text.starts_with(body, "\r\n") {
-        body = body[2..body.len()].clone()
-    } else if std.text.starts_with(body, "\n") {
-        body = body[1..body.len()].clone()
-    }
+    let body = parsed.content.strip_prefix("\r\n") ?? parsed.content.strip_prefix("\n") ?? parsed.content.clone()
     if frontmatter == "" { body } else { "---\n$frontmatter---\n$body" }
 }
 
@@ -35,16 +30,18 @@ priv fn push_yaml_entry(mut out: str, key: str, value: std.json.Value, indent: u
 priv fn push_yaml_value(mut out: str, value: std.json.Value, indent: u64, in_list: bool) {
     match value {
         .Null => out.push(" null\n"),
-        .Bool { value: flag } => out.push(if flag { " true\n" } else { " false\n" }),
-        .Number { value: number } => out.push(" ${number.text}\n"),
-        .Str { value: text } => out.push(" ${yaml_scalar(text)}\n"),
+        .Bool(flag) => out.push(if flag { " true\n" } else { " false\n" }),
+        .Number(number) => out.push(" ${number.text}\n"),
+        .Str(text) => out.push(" ${yaml_scalar(text)}\n"),
         .List { items } => {
             if items.len() == 0 {
                 out.push(" []\n")
                 return
             }
             for i in 0..items.len() {
-                if i == 0 && in_list { out.push(" -") } else {
+                if i == 0 && in_list {
+                    out.push(" -")
+                } else {
                     if i == 0 { out.push("\n") }
                     out.push("${" ".repeat(indent)}-")
                 }
@@ -72,11 +69,9 @@ priv fn push_yaml_value(mut out: str, value: std.json.Value, indent: u64, in_lis
 /// `text` as a one-line YAML scalar. It stays unquoted only when the parser reads it back
 /// unchanged and as a string.
 priv fn yaml_scalar(text: str) -> str {
-    let one_line = !std.text.contains(text, "\n") && !std.text.contains(text, "\r")
-    if one_line {
-        let probe = try { bskills.skills.parse_frontmatter("---\nv: $text\n---\n")?.text("v") } catch { yaml.Error { .. } => .None }
-        if probe == .Some(text.clone()) { return text.clone() }
-        if std.text.contains(text, "\"") && !std.text.contains(text, "'") && !std.text.contains(text, "\\") { return "'$text'" }
+    if !text.contains("\n") && !text.contains("\r") {
+        if (try bskills.skills.parse_frontmatter("---\nv: $text\n---\n")) is .Ok(probe) && probe.text("v") == .Some(text.clone()) { return text.clone() }
+        if text.contains("\"") && !text.contains("'") && !text.contains("\\") { return "'$text'" }
     }
     std.json.encode(text)
 }

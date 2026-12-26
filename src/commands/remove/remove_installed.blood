@@ -7,7 +7,7 @@ pub struct RemoveSkillResult {
     pub skill: str,
     /// Where the lock says the skill came from.
     pub source: str = "",
-    pub source_type: str = "",
+    pub source_type: bskills.lock.LockedSourceType = .Other(""),
     /// The source's name for the skill when it was installed with `--rename`.
     pub skill_name: Option<str> = .None,
     /// The names of the agents that still use the shared copy.
@@ -40,7 +40,7 @@ pub struct RemoveSkillsOutcome {
 priv fn is_unmanaged_project_dir(path: str, host: bskills.agents.Host, entry: Option<bskills.lock.LocalLockEntry>) -> bool needs { std.sys.Fs } {
     if std.path.relative(host.cwd, path).starts_with(".") { return false }
     let .Some(locked) = entry else { return true }
-    if locked.source_type == "local" && host.paths_overlap(locked.source, path) { return true }
+    if locked.source_type is .Local && host.paths_overlap(locked.source, path) { return true }
     let hash = bskills.skills.compute_skill_folder_hash(path, bskills.sources.CloneRoots.new()) catch { std.sys.IoError { .. } => return true }
     hash != locked.computed_hash
 }
@@ -185,7 +185,7 @@ priv fn remove_one_skill(
     RemoveSkillResult {
         skill: skill.clone(),
         source: if source == "" { "local" } else { source },
-        source_type: if source_type == "" { "local" } else { source_type },
+        source_type: if source_type == "" { .Local } else { bskills.lock.LockedSourceType.from_id(source_type) },
         skill_name: if skill_name == "" { .None } else { .Some(skill_name) },
         kept_by_agents: kept_by,
     }

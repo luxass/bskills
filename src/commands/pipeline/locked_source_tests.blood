@@ -4,10 +4,10 @@ namespace bskills.commands
 test "matches a GitHub SSH source across transports" {
     provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?) } {
         for url in ["git@github.com:Owner/Repo.git", "ssh://git@github.com/Owner/Repo.git", "ssh://git@ssh.github.com:443/Owner/Repo.git"] {
-            let entry = UpdateSource { source: "Owner/Repo", source_url: url.clone(), source_type: "git" }
+            let entry = UpdateSource { source: "Owner/Repo", source_url: url.clone(), source_type: .Git }
             assert matches_update_source(entry, "owner/repo")?
             assert matches_update_source(entry, "https://github.com/owner/repo")?
-            assert matches_update_source(UpdateSource { source: "owner/repo", source_type: "github" }, url)?
+            assert matches_update_source(UpdateSource { source: "owner/repo", source_type: .Github }, url)?
             assert !matches_update_source(entry, "git@gitlab.com:Owner/Repo.git")?
             assert !matches_update_source(entry, "ssh://git@ssh.github.com:22/Owner/Repo.git")?
         }
@@ -17,7 +17,7 @@ test "matches a GitHub SSH source across transports" {
 test "matches the GitLab web URL used to install a skill" {
     provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?) } {
         let url = "https://gitlab.com/group/team/repo.git"
-        let entry = UpdateSource { source: url.clone(), source_url: url, source_type: "gitlab" }
+        let entry = UpdateSource { source: url.clone(), source_url: url, source_type: .Gitlab }
         assert matches_update_source(entry, "https://gitlab.com/group/team/repo")?
         assert !matches_update_source(entry, "https://other.example/group/team/repo")?
         assert !matches_update_source(entry, "https://gitlab.com/group/team/repo/-/tree/other")?
@@ -27,7 +27,7 @@ test "matches the GitLab web URL used to install a skill" {
 test "preserves a locked ref containing @ without adding a skill filter" {
     provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?) } {
         let git_ref = "release/team@v2"
-        let source = UpdateSource { source: "owner/repo", source_type: "github", git_ref: .Some(git_ref.clone()) }.global_install_source() ?? ""
+        let source = UpdateSource { source: "owner/repo", source_type: .Github, git_ref: .Some(git_ref.clone()) }.global_install_source() ?? ""
         let parsed = bskills.sources.parse_source(source)?
         assert parsed.git_ref == .Some(git_ref)
         assert parsed.skill_filter == .None
@@ -37,7 +37,7 @@ test "preserves a locked ref containing @ without adding a skill filter" {
 test "keeps ambiguous folders out of the clone URL and ref" {
     provide { std.sys.MemFs, std.sys.Env.Fixed(list_env()?) } {
         for (source_type, source, folder) in [("gitlab", "https://gitlab.com/group/team/repo", "skills/review"), ("github", "owner/repo", "skills/c#")] {
-            let entry = UpdateSource { source: source.clone(), source_type: source_type.clone(), skill_path: "${folder}/SKILL.md", git_ref: .Some("release") }
+            let entry = UpdateSource { source: source.clone(), source_type: bskills.lock.LockedSourceType.from_id(source_type), skill_path: "${folder}/SKILL.md", git_ref: .Some("release") }
             for built in [entry.local_install_source(), entry.global_install_source()] {
                 let parsed = bskills.sources.parse_source(built ?? "")?
                 assert parsed.url == bskills.sources.parse_source(source)?.url
@@ -54,19 +54,19 @@ test "appends skill folder for github.com HTTPS URLs" {
 }
 
 test "returns true for ssh:// sources without a .git suffix" {
-    let entry = UpdateSource { source: "ssh://git@gitea.example.com/owner/repo", source_type: "git", skill_path: "plugins/example/skills/deep-skill/SKILL.md" }
+    let entry = UpdateSource { source: "ssh://git@gitea.example.com/owner/repo", source_type: .Git, skill_path: "plugins/example/skills/deep-skill/SKILL.md" }
     assert entry.uses_full_depth()
 }
 
 test "returns false when no skillPath is recorded" {
-    assert !UpdateSource { source: "git@gitea.example.com:owner/repo.git", source_type: "git" }.uses_full_depth()
+    assert !UpdateSource { source: "git@gitea.example.com:owner/repo.git", source_type: .Git }.uses_full_depth()
 }
 
 test "strips lowercase and mixed-case skill.md filenames when deriving subpaths" {
-    let github = UpdateSource { source: "owner/repo", source_type: "github", skill_path: "logs-support/skill.md" }
+    let github = UpdateSource { source: "owner/repo", source_type: .Github, skill_path: "logs-support/skill.md" }
     assert github.global_install_source() == .Some("owner/repo/logs-support")
     assert UpdateSource { skill_path: "skill.md", ..github }.global_install_source() == .Some("owner/repo")
-    let git = UpdateSource { source: "owner/repo", source_url: "https://gitea.example.com/owner/repo.git", source_type: "git", skill_path: "skills/skill-a/Skill.md" }
+    let git = UpdateSource { source: "owner/repo", source_url: "https://gitea.example.com/owner/repo.git", source_type: .Git, skill_path: "skills/skill-a/Skill.md" }
     assert git.locked_subpath() == .Some("skills/skill-a")
 }
 

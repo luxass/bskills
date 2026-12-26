@@ -22,7 +22,7 @@ test "installs disk skills to agent/skills without unsupported name frontmatter"
         make_eve_project()?
         put("/tmp/src/s/SKILL.md", "---\nname: test-skill\ndescription: Test skill\nargument-hint: x\n---\n# Test\n")?
         let result = install_skill_for_agent(skill_at("test-skill", "/tmp/src/s"), spec_of("eve")?, test_host(), InstallOptions {})
-        assert result.success && result.path == "/tmp/project/agent/skills/test-skill"
+        assert result.succeeded() && result.path == "/tmp/project/agent/skills/test-skill"
         assert result.canonical_path == .Some(result.path.clone())
         assert std.sys.Fs.read_text("${result.path}/SKILL.md")? == "---\nname: test-skill\ndescription: Test skill\n---\n# Test\n"
         assert !path_exists("/tmp/project/.agents")
@@ -34,7 +34,7 @@ test "installs blob skills without unsupported name frontmatter" {
         make_eve_project()?
         let files: Vec<SkillFile> = [text_file("SKILL.md", "---\nname: blob\ndescription: Blob skill\nhooks: x\n---\n# Blob\n")]
         let result = install_blob_skill_for_agent("blob", files, spec_of("eve")?, test_host(), InstallOptions { mode: .Copy })
-        assert result.success && result.path == "/tmp/project/agent/skills/blob"
+        assert result.succeeded() && result.path == "/tmp/project/agent/skills/blob"
         assert std.sys.Fs.read_text("${result.path}/SKILL.md")? == "---\nname: blob\ndescription: Blob skill\n---\n# Blob\n"
     }
 }
@@ -44,7 +44,7 @@ test "installs a blob skill without SKILL.md as one flat file" {
         make_eve_project()?
         let files: Vec<SkillFile> = [text_file("notes.txt", "x"), text_file("guide.md", "---\nname: g\nhooks: x\n---\nGuide\n")]
         let result = install_blob_skill_for_agent("../Flat", files, spec_of("eve")?, test_host(), InstallOptions {})
-        assert result.success && result.mode == .Copy && result.path == "/tmp/project/agent/skills/flat.md"
+        assert result.succeeded() && result.mode == .Copy && result.path == "/tmp/project/agent/skills/flat.md"
         assert std.sys.Fs.read_text(result.path)? == "---\nname: g\n---\nGuide\n"
     }
 }
@@ -82,7 +82,7 @@ test "installs a disk skill into a subagent skills directory" {
         make_eve_project()?
         let options = InstallOptions { mode: .Copy, subagent: .Some("research") }
         let result = install_skill_for_agent(make_skill("sub")?, spec_of("eve")?, test_host(), options)
-        assert result.success && result.path == "/tmp/project/agent/subagents/research/skills/sub"
+        assert result.succeeded() && result.path == "/tmp/project/agent/subagents/research/skills/sub"
         assert std.text.contains(std.sys.Fs.read_text("${result.path}/SKILL.md")?, "description: test")
         assert !path_exists("/tmp/project/agent/skills/sub")
     }
@@ -93,7 +93,7 @@ test "installs a blob skill into a subagent skills directory" {
         make_eve_project()?
         let options = InstallOptions { mode: .Copy, subagent: .Some("research") }
         let result = install_blob_skill_for_agent("sub", [text_file("SKILL.md", skill_md("sub"))], spec_of("eve")?, test_host(), options)
-        assert result.success && result.path == "/tmp/project/agent/subagents/research/skills/sub"
+        assert result.succeeded() && result.path == "/tmp/project/agent/subagents/research/skills/sub"
         assert path_exists("${result.path}/SKILL.md")
     }
 }
@@ -103,7 +103,7 @@ test "reports skills as installed per subagent via isSkillInstalled" {
         make_eve_project()?
         let eve = spec_of("eve")?
         let options = InstallOptions { mode: .Copy, subagent: .Some("research") }
-        assert install_skill_for_agent(make_skill("present")?, eve, test_host(), options).success
+        assert install_skill_for_agent(make_skill("present")?, eve, test_host(), options).succeeded()
         assert is_skill_installed("present", eve, false, test_host(), .Some("research"))
         assert !is_skill_installed("present", eve, false, test_host())
         assert !is_skill_installed("present", eve, true, test_host())
@@ -124,7 +124,7 @@ test "keeps name/version/metadata when writing the universal eve copy" {
         make_eve_project()?
         put("/tmp/src/full/SKILL.md", "---\nname: full\ndescription: d\nversion: 1.2.0\nmetadata:\n  author: me\n---\n# Full\n")?
         let result = install_skill_for_agent(skill_at("full", "/tmp/src/full"), spec_of("eve")?, test_host(), InstallOptions { mode: .Copy })
-        assert result.success
+        assert result.succeeded()
         assert std.sys.Fs.read_text("${result.path}/SKILL.md")? == std.sys.Fs.read_text("/tmp/src/full/SKILL.md")?
         let found = list_installed_skills(test_host(), ["eve"], ListOptions { global: .Some(false) })
         assert found.skills.any({ skill => skill.name == "full" })

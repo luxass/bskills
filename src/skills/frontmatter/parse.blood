@@ -1,0 +1,138 @@
+/// Reads the YAML block between `---` lines at the top of a `SKILL.md`. Only plain `---` opens one:
+/// `---js` and the like, which some parsers run as code, are body text here.
+namespace bskills.skills
+
+/// More values than this, after aliases expand, means the source tries to exhaust memory.
+priv const MAX_YAML_VALUES: u64 = 10_000
+
+/// How deep frontmatter may nest.
+priv const MAX_YAML_DEPTH: u64 = 128
+
+/// A document split into its frontmatter and its body.
+@derive(Eq)
+pub struct Frontmatter {
+    /// The YAML value, normally an object. An empty object when there is no frontmatter.
+    pub data: std.json.Value,
+    /// The text after the frontmatter, or the whole document when there is none.
+    pub content: str,
+}
+
+/// The string value of `key`, or `.None` when it is missing or another type.
+pub fn Frontmatter.text(f: Frontmatter, key: str) -> Option<str> { bskills.lock.text_member(f.data, key) }
+
+/// Splits `raw` into frontmatter and body. Fails when the block is not valid YAML.
+pub fn parse_frontmatter(raw: str) -> Frontmatter fails { yaml.Error } {
+    let .Some(span) = find_frontmatter(raw) else {
+        return Frontmatter { data: bskills.lock.empty_object(), content: raw.clone() }
+    }
+    let body = raw[span.body_start..span.body_end]
+    let data = parse_simple_yaml(body) ?? parse_yaml(body)?
+    Frontmatter { data: if data.is_null() { bskills.lock.empty_object() } else { data }, content: raw[span.content..].clone() }
+}
+
+/// Byte offsets of a frontmatter block in its document.
+@derive(Copy)
+priv struct FrontmatterSpan {
+    /// The opening `---`.
+    open: u64,
+    /// The YAML text is `body_start..body_end`.
+    body_start: u64,
+    body_end: u64,
+    /// Where the text after the closing line starts.
+    content: u64,
+}
+
+priv fn find_frontmatter(raw: str) -> Option<FrontmatterSpan> {
+    let open = frontmatter_offset(raw)
+    if !raw.matches_at(open, "---") { return .None }
+    let first_break = line_break_len(raw, open + 3)
+    if first_break == 0 { return .None }
+    let body_start = open + 3 + first_break
+    let from = body_start
+    while (try raw.find_from("\n---", from)) is .Ok(at) {
+        let end = raw.skip_bytes(at + 4, is_yaml_space)
+        let last_break = line_break_len(raw, end)
+        if end == raw.len() || last_break != 0 {
+            let body_end = if at > body_start && raw.byte(at - 1) == '\r' { at - 1 } else { at }
+            return .Some(FrontmatterSpan { open, body_start, body_end, content: end + last_break })
+        }
+        from = at + 1
+    }
+    .None
+}
+
+/// The offset of the opening `---` after an optional BOM, blank lines and HTML comments, or 0 when
+/// what comes first does not end its line.
+priv fn frontmatter_offset(raw: str) -> u64 {
+    let start: u64 = if raw.starts_with("\u{feff}") { 3 } else { 0 }
+    let at = raw.skip_bytes(start, is_yaml_blank)
+    while raw.matches_at(at, "<!--") {
+        let end = raw.find_from("-->", at + 4) ?? return 0
+        at = raw.skip_bytes(end + 3, is_yaml_blank)
+    }
+    if at == start || raw.byte(at - 1) == '\n' { at } else { 0 }
+}
+
+/// The length of the line break at `at`, or 0.
+priv fn line_break_len(text: str, at: u64) -> u64 {
+    if text.matches_at(at, "\n") { 1 } else if text.matches_at(at, "\r\n") { 2 } else { 0 }
+}
+
+priv fn is_yaml_space(b: u8) -> bool { b == ' ' || b == '\t' }
+
+priv fn is_yaml_blank(b: u8) -> bool { is_yaml_space(b) || b == '\n' || b == '\r' }
+
+/// `body` as a value by the rules of YAML 1.2's core schema. Duplicate keys and unknown aliases fail.
+priv fn parse_yaml(body: str) -> std.json.Value fails { yaml.Error } {
+    let options = yaml.Options { allow_duplicate_keys: false, validate_aliases: true }
+    // The closing `---` took the last line break, which a final block scalar still counts.
+    let doc = yaml.parse_with("${body}\n", options)?
+    let .Some(root) = doc.root_id() else { return .Null }
+    let left = MAX_YAML_VALUES
+    yaml_value(doc, root, 0, mut left)?
+}
+
+/// The value of `node`. `left` counts down the values that the document may still have.
+priv fn yaml_value(doc: yaml.Doc, node: yaml.NodeId, depth: u64, mut left: u64) -> std.json.Value fails { yaml.Error } {
+    let target = doc.resolve(node) ?? node
+    if left == 0 || depth > MAX_YAML_DEPTH {
+        fail yaml.Error { kind: .AliasLimit, line: 0, col: 0, offset: 0, msg: "too many nested or aliased values" }
+    }
+    left -= 1
+    match doc.kind(target) {
+        .Map => {
+            let object = std.json.object()
+            let child = doc.first_child(target)
+            while child is .Some(key) {
+                let .Some(value) = doc.next_child(target, key) else { break }
+                object.push(yaml_key(doc, key), yaml_value(doc, value, depth + 1, mut left)?)
+                child = doc.next_child(target, value)
+            }
+            object.finish()
+        },
+        .Seq => {
+            let items: buf<std.json.Value> = std.buf.new()
+            let child = doc.first_child(target)
+            while child is .Some(item) {
+                items.push(yaml_value(doc, item, depth + 1, mut left)?)
+                child = doc.next_child(target, item)
+            }
+            .List(items)
+        },
+        .Scalar => yaml_scalar(doc, target),
+        .Doc | .Alias => .Null,
+    }
+}
+
+priv fn yaml_key(doc: yaml.Doc, node: yaml.NodeId) -> str {
+    let target = doc.resolve(node) ?? node
+    if doc.is_null(target) { "" } else { doc.as_str(target) ?? "" }
+}
+
+priv fn yaml_scalar(doc: yaml.Doc, node: yaml.NodeId) -> std.json.Value {
+    if doc.is_null(node) { return .Null }
+    if doc.as_bool(node) is .Some(on) { return .Bool(on) }
+    if doc.as_i64(node) is .Some(n) { return .Number(std.json.Number { text: "${n}" }) }
+    if doc.as_f64(node) is .Some(x) { return .Number(std.json.Number { text: "${x}" }) }
+    .Str(doc.as_str(node) ?? "")
+}

@@ -1,0 +1,192 @@
+/// Finding the skills in a source folder. [[SourceTree]] keeps the search inside the source.
+namespace bskills.skills
+
+/// How many folders deep the full search goes.
+priv const FULL_SEARCH_DEPTH: u64 = 5
+
+@derive(Eq, Show)
+pub struct DiscoverOptions {
+    /// The project folders where agents keep skills, from `bskills.agents.agent_project_skill_dirs`.
+    pub agent_skill_dirs: Vec<str>,
+    pub include_internal: bool = false,
+    /// Run the full search even when the usual places have skills.
+    pub full_depth: bool = false,
+    pub include_duplicate_names: bool = false,
+    /// Skill folders, relative to the source, to check at any depth, such as those in a lock file.
+    pub known_skill_dirs: Vec<str> = [],
+    pub skip_full_search: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct DiscoveredSkills {
+    pub skills: Vec<bskills.core.Skill> = [],
+    /// One for each `SKILL.md` that is no valid skill.
+    pub warnings: Vec<bskills.core.Diag> = [],
+}
+
+@derive(Eq, Show)
+pub struct SkillsAtPaths {
+    pub skills: Vec<bskills.core.Skill> = [],
+    /// The paths that have no skill, or lead out of the source.
+    pub missing_paths: Vec<str> = [],
+    pub warnings: Vec<bskills.core.Diag> = [],
+}
+
+/// The skills in the absolute folder `base`, or in `subpath` below it ("" for all of it). Fails when
+/// `subpath` leaves `base`, or when the source's own lock file cannot be read.
+pub fn discover_skills(base: str, subpath: str, options: DiscoverOptions) -> DiscoveredSkills
+    needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag, std.sys.IoError } {
+    if subpath != "" && !is_subpath_safe(base, subpath) {
+        fail bskills.core.diag("SKILLS_SUBPATH_OUTSIDE_REPO", "Invalid subpath: \"${subpath}\" resolves outside the repository directory. Subpath must not contain \"..\" segments that escape the base path.")
+    }
+    let root = std.path.normalize(base)
+    let search_path = if subpath == "" { root.clone() } else { bskills.utils.join_path_like_node(root, subpath) }
+    let tree = SourceTree.new(root)
+    let can_search = tree.contained_real_path(search_path) is .Some(_)
+    let found = SkillCollector {
+        groupings: if can_search { plugin_groupings(search_path) } else { Map.new() },
+        installs: OwnInstalls.read(tree, root, options.agent_skill_dirs)?,
+        include_internal: options.include_internal,
+        include_duplicate_names: options.include_duplicate_names,
+    }
+
+    if can_search && tree.contained_skill_md(search_path) is .Some(skill) {
+        if found.add(skill) && !options.full_depth { return found.finish() }
+    }
+
+    // Known folders come first, so that they win over other paths to the same file.
+    for dir in options.known_skill_dirs {
+        if !is_subpath_safe(root, dir) { continue }
+        let .Some(folder) = tree.real_case(root, std.path.normalize(dir)) else { continue }
+        if tree.contained_real_path(folder) is .None { continue }
+        if tree.contained_skill_md(folder) is .Some(skill) { let _ = found.add(skill) }
+    }
+    if !can_search { return found.finish() }
+
+    for place in tree.search_dirs(search_path, options.agent_skill_dirs) {
+        if tree.contained_real_path(place.dir) is .None { continue }
+        if place.is_plugin_skill_dir && tree.contained_skill_md(place.dir) is .Some(skill) {
+            let _ = found.add(skill)
+            continue
+        }
+        let files: Vec<SkillMdPath> = []
+        tree.collect_in_container(place.dir, place.depth, mut files)
+        found.add_all(files)
+    }
+    if !options.skip_full_search && (found.skills.len() == 0 || options.full_depth) {
+        let files: Vec<SkillMdPath> = []
+        tree.collect_everywhere(search_path, FULL_SEARCH_DEPTH, mut files)
+        found.add_all(files)
+    }
+    found.finish()
+}
+
+/// Reads only the `SKILL.md` files at `paths`, relative to the absolute folder `base`. Other skills
+/// give no warnings. The caller can search the whole source for the paths that are missing.
+pub fn discover_skills_at_paths(base: str, paths: Vec<str>, agent_skill_dirs: Vec<str>, include_internal: bool) -> SkillsAtPaths
+    needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.path.normalize(base)
+    let tree = SourceTree.new(root)
+    let installs = OwnInstalls.read(tree, root, agent_skill_dirs)?
+    let groupings = plugin_groupings(root)
+    let found = SkillsAtPaths {}
+    let seen: Set<str> = Set.new()
+    for raw in paths {
+        let path = raw.replace("\\", "/")
+        while path.contains("//") { path = path.replace("//", "/") }
+        if !seen.insert(path.clone()) { continue }
+        if tree.skill_file_at(path) is .Some(file) && parse_skill_md(file, include_internal, mut found.warnings) is .Some(skill) && !installs.contains(skill) {
+            skill.plugin_names = groupings.get(skill.path) ?? []
+            found.skills.push(skill)
+        } else {
+            found.missing_paths.push(raw.clone())
+        }
+    }
+    found
+}
+
+/// The skills found so far.
+priv struct SkillCollector {
+    skills: Vec<bskills.core.Skill> = [],
+    /// The plugin names of each skill.
+    plugin_names: Vec<Set<str>> = [],
+    /// The position of the skill with each name.
+    positions: Map<str, u64> = Map.new(),
+    seen_files: Set<str> = Set.new(),
+    warnings: Vec<bskills.core.Diag> = [],
+    groupings: Map<str, Vec<str>>,
+    installs: OwnInstalls,
+    include_internal: bool,
+    include_duplicate_names: bool,
+}
+
+/// Reads the skill at `file` unless that was done before. A skill with a known name only adds its
+/// plugin names to the first one. Answers whether a skill was added.
+priv fn SkillCollector.add(mut found: SkillCollector, file: SkillMdPath) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if !found.seen_files.insert(file.real_path.clone()) { return false }
+    let .Some(skill) = parse_skill_md(file.path, found.include_internal, mut found.warnings) else { return false }
+    if found.installs.contains(skill) { return false }
+    if !found.include_duplicate_names && found.positions.get_cloned(skill.name) is .Some(at) {
+        found.add_plugin_names(at, skill.path)
+        return false
+    }
+    let at = found.skills.len()
+    found.positions.insert(skill.name.clone(), at)
+    found.plugin_names.push(Set.new())
+    found.add_plugin_names(at, skill.path)
+    found.skills.push(skill)
+    true
+}
+
+priv fn SkillCollector.add_all(mut found: SkillCollector, files: Vec<SkillMdPath>) needs { std.sys.Env, std.sys.Fs } {
+    for file in files { let _ = found.add(file) }
+}
+
+priv fn SkillCollector.add_plugin_names(mut found: SkillCollector, at: u64, path: str) {
+    for name in found.groupings.get(path) ?? [] { let _ = found.plugin_names[at].insert(name.clone()) }
+}
+
+priv fn SkillCollector.finish(move found: SkillCollector) -> DiscoveredSkills {
+    let SkillCollector { skills, plugin_names, warnings, .. } = move found
+    for i in 0..skills.len() { skills[i].plugin_names = plugin_names[i].items() }
+    DiscoveredSkills { skills, warnings }
+}
+
+/// Skills that the source itself installed, by its own project lock. They belong to other sources.
+priv struct OwnInstalls {
+    /// The normalized names in the lock.
+    names: Set<str> = Set.new(),
+    /// The absolute folders where agents keep skills in the source.
+    agent_dirs: Vec<str>,
+}
+
+/// Reads the lock in `base`, the root of `tree`. An invalid lock counts as empty; one that exists
+/// but cannot be read fails.
+priv fn OwnInstalls.read(tree: SourceTree, base: str, agent_skill_dirs: Vec<str>) -> OwnInstalls needs { std.sys.Fs } fails { std.sys.IoError } {
+    let installs = OwnInstalls { agent_dirs: [std.path.join(base, dir) for dir in agent_skill_dirs] }
+    if tree.contained_real_path(bskills.lock.local_lock_path(base)) is .None { return installs }
+    let locked = try { bskills.lock.read_local_lock(base)?.skill_names() } catch {
+        bskills.core.Diag { .. } => [],
+        _ => ?,
+    }
+    for name in locked { let _ = installs.names.insert(normalize_skill_name(name)) }
+    installs
+}
+
+priv fn OwnInstalls.contains(installs: OwnInstalls, skill: bskills.core.Skill) -> bool {
+    if installs.names.is_empty() || !installs.agent_dirs.any({ dir => bskills.utils.is_path_within(skill.path, dir) }) { return false }
+    let folder = std.path.file_name(skill.path) ?? ""
+    installs.names.contains(normalize_skill_name(skill.name)) || installs.names.contains(normalize_skill_name(folder))
+}
+
+/// The name for comparing skills: lowercase, with `-` for each run of spaces and underscores.
+pub fn normalize_skill_name(name: str) -> str {
+    let out = ""
+    let in_space = false
+    for c in bskills.utils.to_lowercase(name).chars() {
+        let is_space = c == '_' || bskills.utils.is_js_space(c)
+        if !is_space { std.text.push_scalar(mut out, c) } else if !in_space { out.push("-") }
+        in_space = is_space
+    }
+    out
+}

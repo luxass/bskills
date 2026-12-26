@@ -102,10 +102,10 @@ pub fn Context.pin_project_skill_commits(mut ctx: Context, names: Vec<str>) -> u
     let groups: Vec<PinGroup> = []
     for name in names {
         let .Some(entry) = lock.local_entry(name) else { continue }
-        if !(entry.source_type == "github" || entry.source_type == "gitlab" || entry.source_type == "git") || (entry.skill_path ?? "") == "" || entry.computed_hash == "" || (entry.commit ?? "") != "" { continue }
+        if !entry.source_type.is_git() || (entry.skill_path ?? "") == "" || entry.computed_hash == "" || (entry.commit ?? "") != "" { continue }
         let .Some(url) = UpdateSource.of_local(entry).local_clone_source() else { continue }
         let git_ref = entry.git_ref.clone()
-        let key = "${entry.source_type}\n${url}\n${git_ref ?? ""}"
+        let key = "${entry.source_type.id()}\n${url}\n${git_ref ?? ""}"
         let item = bskills.lock.NamedLocalEntry { name: name.clone(), entry }
         if groups.find_index({ group => group.key == key }) is .Some(at) { groups[at].entries.push(item) }
         else { groups.push(PinGroup { key, url, git_ref, entries: [item] }) }

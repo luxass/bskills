@@ -121,14 +121,14 @@ pub fn Context.apply_sync(mut ctx: Context, plan: SyncPlan, options: SyncOptions
     ctx.install_declared(mut run, plan.sources)
 
     let synced: Vec<str> = []
-    for r in results { if r.result.success { add_name(mut synced, r.skill) } }
+    for r in results { if r.result.succeeded() { add_name(mut synced, r.skill) } }
     let active = synced.clone()
     for name in run.installed { active.push(name.clone()) }
     ctx.sync_gitignore(plan.gitignore, plan.frozen, lock, GitignorePlan { active })
     ctx.report_sync(results, synced)
     ctx.telemetry.track(.ExperimentalSync { skill_count: skills.len() + cached.len(), success_count: synced.len(), agents: std.text.join(plan.agents, ",") })
     ctx.print_done()
-    if run.has_errors || (results.any({ r => !r.result.success })) { 1 } else { 0 }
+    if run.has_errors || (results.any({ r => !r.result.succeeded() })) { 1 } else { 0 }
 }
 
 priv fn Context.report_sync(ctx: Context, results: Vec<SyncResult>, synced: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Tty } {
@@ -137,14 +137,14 @@ priv fn Context.report_sync(ctx: Context, results: Vec<SyncResult>, synced: Vec<
     console.print_line()
     let lines: Vec<str> = []
     for name in synced {
-        let .Some(at) = results.find_index({ r => r.result.success && r.skill == name }) else { continue }
+        let .Some(at) = results.find_index({ r => r.result.succeeded() && r.skill == name }) else { continue }
         lines.push("${palette.green("✓")} ${name} ${palette.dim("← ${bskills.skills.sanitize_metadata(results[at].origin)}")}")
         if results[at].result.canonical_path is .Some(path) { lines.push("  ${palette.dim(bskills.ui.shorten_path(path, ctx.host.cwd))}") }
     }
     if lines.len() > 0 { console.note(std.text.join(lines, "\n"), palette.green("Synced ${bskills.ui.pluralize(synced.len(), "skill")}")) }
-    let failed: Vec<SyncResult> = [r.clone() for r in results if !r.result.success]
+    let failed: Vec<SyncResult> = [r.clone() for r in results if !r.result.succeeded()]
     if failed.len() == 0 { return }
     console.print_line()
     console.log_error(palette.red("Failed to install ${failed.len()}"))
-    for r in failed { console.log_message("  ${palette.red("✗")} ${r.skill} → ${agent_display_name(r.agent)}: ${palette.dim(r.result.error ?? "Unknown error")}") }
+    for r in failed { console.log_message("  ${palette.red("✗")} ${r.skill} → ${agent_display_name(r.agent)}: ${palette.dim(r.result.error() ?? "Unknown error")}") }
 }

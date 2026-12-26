@@ -52,7 +52,7 @@ test "records sourceUrl for GitLab sources installed into project locks" {
     let item = InstalledSource { source: SourceSkill { skill: bskills.core.Skill { name: "a", description: "", path: "/x/a" } }, hash: "h" }
     let entry = project_lock_entry(bskills.core.ParsedSource { kind: .Gitlab, url: url.clone() }, ResolvedSkills { skills: [] }, item)
     assert entry.source_url == .Some(url.clone())
-    assert entry.source_type == "gitlab"
+    assert entry.source_type == .Gitlab
 }
 
 test "does not send a well-known URL that carries credentials or a query string" {

@@ -11,43 +11,36 @@ pub struct LockDocument {
 /// `{ "version": version, "skills": {} }`.
 pub fn LockDocument.empty(version: u64) -> LockDocument {
     let root = empty_object()
-    set_member(mut root, "version", version_number(version))
+    set_member(mut root, "version", std.json.Value.from_u64(version))
     set_member(mut root, "skills", empty_object())
     LockDocument { root: move root }
 }
 
-priv fn version_number(version: u64) -> std.json.Value {
-    .Number { value: std.json.Number { text: "${version}" } }
-}
-
 /// The version as JavaScript prints it: `2`, also when the file says `2.0`.
 pub fn LockDocument.version(lock: LockDocument) -> str {
-    if member(lock.root, "version") is .Some(value) && value is .Number { value: number } {
-        js_number_text(number.text)
-    } else { "" }
+    if lock.root.get_view("version") is .Some(.Number(number)) { js_number_text(number.text) } else { "" }
 }
 
 /// Sets the version to `version`.
 pub fn LockDocument.set_version(mut lock: LockDocument, version: u64) {
-    set_member(mut lock.root, "version", version_number(version))
+    set_member(mut lock.root, "version", std.json.Value.from_u64(version))
 }
 
 /// The names of the locked skills, in file order.
-pub fn LockDocument.skill_names(lock: LockDocument) -> Vec<str> { member_names(lock.skills()) }
-
-/// The `skills` object.
-pub fn LockDocument.skills(lock: LockDocument) -> std.json.Value {
-    member(lock.root, "skills") ?? empty_object()
+pub fn LockDocument.skill_names(lock: LockDocument) -> Vec<str> {
+    let .Some(skills) = lock.root.get_view("skills") else { return [] }
+    member_names(skills)
 }
 
 /// The JSON object that is locked under `name`.
 pub fn LockDocument.raw_entry(lock: LockDocument, name: str) -> Option<std.json.Value> {
-    member(lock.skills(), name)
+    let .Some(skills) = lock.root.get_view("skills") else { return .None }
+    member(skills, name)
 }
 
 /// Locks the JSON object `entry` under `name`.
 pub fn LockDocument.set_raw_entry(mut lock: LockDocument, name: str, move entry: std.json.Value) {
-    let skills = lock.skills()
+    let skills = lock.take_skills()
     set_member(mut skills, name, move entry)
     set_member(mut lock.root, "skills", move skills)
 }
@@ -55,21 +48,24 @@ pub fn LockDocument.set_raw_entry(mut lock: LockDocument, name: str, move entry:
 /// Removes the entry `name`; answers whether there was one.
 pub fn LockDocument.remove_entry(mut lock: LockDocument, name: str) -> bool {
     if lock.raw_entry(name) is .None { return false }
-    let kept = without_member(lock.skills(), name)
-    set_member(mut lock.root, "skills", move kept)
+    let skills = lock.take_skills()
+    set_member(mut lock.root, "skills", without_member(skills, name))
     true
+}
+
+/// Moves the `skills` object out, to change it without a copy. The caller puts it back.
+priv fn LockDocument.take_skills(mut lock: LockDocument) -> std.json.Value {
+    replace_member(mut lock.root, "skills", .Null) ?? empty_object()
 }
 
 /// Why `root` is not a lock file, or `.None` when it is one.
 priv fn lock_shape_error(root: std.json.Value) -> Option<str> {
-    let has_version = member(root, "version") is .Some(version) && version is .Number { .. }
-    let skills = member(root, "skills") ?? .Null
-    if !has_version || !is_object(skills) {
-        return .Some("expected an object with \"version\" and \"skills\"")
-    }
-    for name in member_names(skills) {
-        if !is_object(member(skills, name) ?? .Null) {
-            return .Some("skill entry \"${bskills.skills.sanitize_metadata(name)}\" is not an object")
+    let no_lock: Option<str> = .Some("expected an object with \"version\" and \"skills\"")
+    if !(root.get_view("version") is .Some(.Number(_))) { return no_lock }
+    let .Some(.Object { keys, values }) = root.get_view("skills") else { return no_lock }
+    for i in 0..keys.len() {
+        if !values[i].is_object() {
+            return .Some("skill entry \"${bskills.skills.sanitize_metadata(keys[i])}\" is not an object")
         }
     }
     .None

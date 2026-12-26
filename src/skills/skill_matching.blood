@@ -1,5 +1,4 @@
-/// Choosing skills by the names and patterns of `--skill` and `--exclude`. Mirrors the last part of
-/// upstream's `src/skills/discovery.ts`.
+/// Choosing skills by the names and patterns of `--skill` and `--exclude`.
 namespace bskills.skills
 
 /// What a selector is compared with. A skill can have several names, such as a new one and the one

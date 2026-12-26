@@ -9,7 +9,7 @@ pub struct UpdateSource {
     pub source_url: str = "",
     /// The page of a well-known source.
     pub source_base_url: str = "",
-    pub source_type: str = "",
+    pub source_type: bskills.lock.LockedSourceType = .Other(""),
     pub git_ref: Option<str> = .None,
     pub skill_path: str = "",
 }
@@ -32,7 +32,7 @@ priv fn is_bare_shorthand(source: str) -> bool {
     !source.contains(":") && !source.starts_with(".") && !source.starts_with("/")
 }
 
-priv fn is_generic_git(source_type: str) -> bool { source_type == "git" || source_type == "gitlab" }
+priv fn is_generic_git(source_type: bskills.lock.LockedSourceType) -> bool { source_type is .Git | .Gitlab }
 
 /// The folder of a `SKILL.md` path; "" for the root.
 priv fn skill_folder_of(skill_path: str) -> str {
@@ -91,13 +91,13 @@ pub fn matches_update_source(entry: UpdateSource, source: str) -> bool needs { s
     // An old generic entry has only a short name, which would now mean GitHub.
     if !(is_generic_git(entry.source_type) && is_bare_shorthand(source)) && source == entry.source { return true }
     let entry_url = if entry.source_url != "" { entry.source_url.clone() } else { entry.source.clone() }
-    if (entry.source_type == "github" || entry.source_type == "git") && entry.source != "" {
-        if github_repo_of(entry_url, entry.source_type == "github") is .Some(repo) { return github_repo_of(source, true) == .Some(repo) }
+    if entry.source_type is .Github | .Git && entry.source != "" {
+        if github_repo_of(entry_url, entry.source_type is .Github) is .Some(repo) { return github_repo_of(source, true) == .Some(repo) }
     }
     let lower = std.text.ascii_lower_str(source)
     if is_generic_git(entry.source_type) && (lower.starts_with("https://") || lower.starts_with("http://")) {
         let parsed = bskills.sources.parse_source(source)?
-        return parsed.kind.id() == entry.source_type && parsed.git_ref is .None && parsed.subpath is .None && parsed.skill_filter is .None
+        return bskills.lock.LockedSourceType.from_source(parsed.kind) == entry.source_type && parsed.git_ref is .None && parsed.subpath is .None && parsed.skill_filter is .None
             && parsed.url == entry_url
     }
     false
@@ -125,7 +125,7 @@ priv fn UpdateSource.local_source(entry: UpdateSource) -> Option<str> {
 }
 
 priv fn UpdateSource.global_source(entry: UpdateSource, prefer_url: bool) -> Option<str> {
-    if entry.source_type != "" && entry.source_type != "github" { return entry.local_source() }
+    if entry.source_type != .Other("") && entry.source_type != .Github { return entry.local_source() }
     if prefer_url && entry.source_url != "" { return .Some(entry.source_url.clone()) }
     if entry.source == "" { .None } else { .Some(entry.source.clone()) }
 }
@@ -139,7 +139,7 @@ priv fn UpdateSource.with_skill_folder(entry: UpdateSource, source: Option<str>)
 /// What to clone for a project lock entry.
 pub fn UpdateSource.local_clone_source(entry: UpdateSource) -> Option<str> {
     let source = entry.local_source() ?? return .None
-    if entry.source_type != "github" || !is_bare_shorthand(source) { return .Some(source) }
+    if entry.source_type != .Github || !is_bare_shorthand(source) { return .Some(source) }
     let repo = if source.ends_with(".git") { source[0..source.len - 4].clone() } else { source }
     .Some("https://github.com/${repo}.git")
 }

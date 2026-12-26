@@ -1,0 +1,41 @@
+/// Numbers as JavaScript prints them.
+namespace bskills.lock
+
+/// The JSON number `text` as JavaScript prints it after reading it as a double: `2.0` is `2`,
+/// `1e2` is `100`, and a number too large for a double is `null`.
+pub fn js_number_text(text: str) -> str {
+    let number: f64 = std.num.parse_f64(text) ?? 0.0
+    if number == 0.0 { return "0" }
+    let shortest = ""
+    std.text.push_f64_shortest(mut shortest, number)
+    if shortest.contains("inf") { return "null" }
+
+    let sign = if shortest.starts_with("-") { "-" } else { "" }
+    let exponent_at = shortest.find("e") ?? shortest.len()
+    let exponent = if exponent_at < shortest.len() { std.num.parse_i64(shortest[exponent_at + 1..]) ?? 0 } else { 0 }
+    let mantissa = shortest[sign.len()..exponent_at].clone()
+    let point = mantissa.find(".") ?? mantissa.len()
+
+    let digits = mantissa.replace(".", "")
+    let first = digits.skip_bytes(0, { b => b == '0' })
+    let end = digits.rskip_bytes(digits.len(), { b => b == '0' })
+    "${sign}${js_digits(digits[first..end], point.to_i64() - first.to_i64() + exponent)}"
+}
+
+/// ECMAScript's `Number::toString` for `digits` with the decimal point after digit `point`.
+priv fn js_digits(digits: str, point: i64) -> str {
+    let count = digits.len.to_i64()
+    if point > 21 || point < -5 {
+        let power = point - 1
+        let sign = if power < 0 { "-" } else { "+" }
+        let magnitude = if power < 0 { -power } else { power }
+        let fraction = if count > 1 { ".${digits[1..digits.len]}" } else { "" }
+        return "${digits[0..1]}${fraction}e${sign}${magnitude}"
+    }
+    if point <= 0 { return "0.${zeros(-point)}${digits}" }
+    if count <= point { return "${digits}${zeros(point - count)}" }
+    let split = point.to_u64()
+    "${digits[0..split]}.${digits[split..digits.len]}"
+}
+
+priv fn zeros(count: i64) -> str { "0".repeat(count.to_u64()) }

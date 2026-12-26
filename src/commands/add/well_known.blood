@@ -209,14 +209,14 @@ priv fn Context.record_well_known(mut ctx: Context, run: AddRun, url: str, sourc
     let fetched = FetchedSource { parsed: bskills.core.ParsedSource { kind: .WellKnown, url: url.clone() }, resolved: .Some(ResolvedSkills { skills: [] }) }
     ctx.track_source_install(fetched, sources, InstallReport { agents: targets.final_targets.agents.clone(), global, metadata: run.options.metadata.clone() })
 
-    let successful: Vec<TargetInstallResult> = [r.clone() for r in results if r.result.success]
+    let successful: Vec<TargetInstallResult> = [r.clone() for r in results if r.result.succeeded()]
     let status: u8 = 0
     if successful.len() > 0 && run.writes_lock(ctx.config) {
         if global {
             let installed: Vec<SourceSkill> = [source.clone() for source in sources if successful.any({ r => r.skill == source.skill.name })]
             status = ctx.report_lock_write_failures(record_global_well_known_lock(url, installed, targets.lock_as_copied), bskills.lock.global_lock_path())
         } else {
-            let written: Vec<TargetInstallResult> = [r.clone() for r in successful if !r.result.skipped || r.result.canonical_path is .Some(_)]
+            let written: Vec<TargetInstallResult> = [r.clone() for r in successful if !r.result.is_skipped() || r.result.canonical_path is .Some(_)]
             let installed = ctx.collect_installed(sources, written)?
             status = ctx.report_lock_write_failures(ctx.record_project_lock(fetched, installed, Map.new(), targets.lock_as_copied), bskills.lock.local_lock_path(ctx.host.cwd))
         }

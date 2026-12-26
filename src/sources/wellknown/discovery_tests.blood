@@ -410,7 +410,7 @@ test "keeps the executable bit of tar.gz and zip archive entries on install" {
                 let host = bskills.agents.Host { cwd: root.clone(), home: "$root/home", config_home: "$root/home/.config" }
                 let amp = bskills.agents.get_agent("amp") ?? fail bskills.core.diag("TEST", "No agent amp")
                 let result = bskills.agents.install_well_known_skill_for_agent(skill.install_name, files, amp, host, bskills.agents.InstallOptions { mode: .Copy })
-                assert result.success
+                assert result.succeeded()
                 let run_mode: u16 = std.sys.Fs.lstat("${result.path}/scripts/nested/run.sh")?.mode
                 let notes_mode: u16 = std.sys.Fs.lstat("${result.path}/scripts/notes.txt")?.mode
                 let skill_mode: u16 = std.sys.Fs.lstat("${result.path}/SKILL.md")?.mode

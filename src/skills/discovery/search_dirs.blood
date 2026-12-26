@@ -1,0 +1,101 @@
+/// The folders of a source where skills usually are, and walking them.
+namespace bskills.skills
+
+/// Folders that are never searched for skills. `build` and `dist` are not among them, because they
+/// can be category names, as in `skills/build/<skill>`.
+pub const CONTAINER_SKIP_DIRS: [str; 3] = ["node_modules", ".git", "__pycache__"]
+
+/// Folders that the full search skips.
+pub const FALLBACK_SKIP_DIRS: [str; 5] = ["node_modules", ".git", "__pycache__", "dist", "build"]
+
+priv const STANDARD_SKILL_DIRS: [str; 4] = ["skills", "skills/.curated", "skills/.experimental", "skills/.system"]
+
+/// A folder to search, and how many folders deep.
+@derive(Eq, Show)
+pub struct SkillSearchDir {
+    pub dir: str,
+    pub depth: u64,
+    /// Whether a plugin manifest lists it. It may then be a skill itself.
+    pub is_plugin_skill_dir: bool = false,
+}
+
+/// The folders to search below `search_path`, the most important first.
+pub fn SourceTree.search_dirs(mut tree: SourceTree, search_path: str, agent_skill_dirs: Vec<str>) -> Vec<SkillSearchDir> needs { std.sys.Fs } {
+    let container_depth = bskills.core.DEFAULT_SKILL_CONTAINER_DEPTH
+    // The root is searched one folder deep only, so that `examples/foo/SKILL.md` stays out. Plugin
+    // folders are too, because the manifest format says so.
+    let root_depth: u64 = if tree.is_skill_container(search_path) { container_depth } else { 1 }
+    let found: Vec<SkillSearchDir> = [SkillSearchDir { dir: search_path.clone(), depth: root_depth }]
+    let usual_dirs = [dir.clone() for dir in STANDARD_SKILL_DIRS]
+    usual_dirs.append_cloned(agent_skill_dirs)
+    for dir in usual_dirs {
+        if tree.real_case(search_path, dir) is .Some(real) { found.push(SkillSearchDir { dir: real, depth: container_depth }) }
+    }
+    for dir in bskills.sources.skills_sh_search_dirs(search_path) { found.push(SkillSearchDir { dir: dir.clone(), depth: container_depth }) }
+    for dir in plugin_skill_paths(search_path) { found.push(SkillSearchDir { dir: dir.clone(), depth: 1, is_plugin_skill_dir: true }) }
+
+    merge_search_dirs(found, search_path)
+}
+
+/// `found` with one entry for each folder. The deepest search wins, and a container is no skill.
+priv fn merge_search_dirs(found: Vec<SkillSearchDir>, search_path: str) -> Vec<SkillSearchDir> {
+    let places: Map<str, SkillSearchDir> = Map.new()
+    for entry in found {
+        let is_known = places.modify(entry.dir) { mut place =>
+            if entry.depth > place.depth {
+                place.depth = entry.depth
+                place.is_plugin_skill_dir = false
+            } else if entry.is_plugin_skill_dir && place.depth <= 1 && entry.dir != search_path {
+                place.is_plugin_skill_dir = true
+            }
+        }
+        if !is_known { places.insert(entry.dir.clone(), entry.clone()) }
+    }
+    places.values()
+}
+
+/// The folders to search below the absolute folder `search_path`, without a check of the links in
+/// them and also when they do not exist. For choosing the submodules to fetch.
+pub fn skill_search_dirs(search_path: str, agent_skill_dirs: Vec<str>) -> Vec<SkillSearchDir> needs { std.sys.Fs } {
+    let tree = SourceTree.unchecked(search_path)
+    tree.search_dirs(search_path, agent_skill_dirs)
+}
+
+/// Whether `dir` is a folder called `skills` that holds skills, and not a repository of that name,
+/// which has its own `skills` folder.
+priv fn SourceTree.is_skill_container(mut tree: SourceTree, dir: str) -> bool needs { std.sys.Fs } {
+    if (std.path.file_name(std.path.normalize(dir)) ?? "") != "skills" { return false }
+    let entries = tree.entries(dir)
+    let .Some(at) = entries.find_index({ entry => entry.name == "skills" }) else { return true }
+    match entries[at].kind {
+        .Dir => false,
+        .Symlink => !(tree.contained_real_path(std.path.join(dir, "skills")) is .Some(real) && is_dir(real)),
+        .File | .Other => true,
+    }
+}
+
+/// Whether `path` itself is a folder, and not a link to one.
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.lstat(path)) is .Ok(stat) && stat.kind == .Dir }
+
+/// Adds the skills in the folders of `dir`. A skill folder is not searched for more skills.
+pub fn SourceTree.collect_in_container(mut tree: SourceTree, dir: str, depth_left: u64, mut found: Vec<SkillMdPath>) needs { std.sys.Fs } {
+    for entry in tree.entries(dir) {
+        if entry.kind != .Dir { continue }
+        let child = std.path.join(dir, entry.name)
+        if tree.contained_skill_md(child) is .Some(skill) {
+            found.push(skill)
+        } else if depth_left > 1 && !CONTAINER_SKIP_DIRS.any({ skipped => skipped == entry.name }) {
+            tree.collect_in_container(child, depth_left - 1, mut found)
+        }
+    }
+}
+
+/// Adds every skill in `dir` and below, also skills inside skills.
+pub fn SourceTree.collect_everywhere(mut tree: SourceTree, dir: str, depth_left: u64, mut found: Vec<SkillMdPath>) needs { std.sys.Fs } {
+    if tree.contained_skill_md(dir) is .Some(skill) { found.push(skill) }
+    if depth_left == 0 { return }
+    for entry in tree.entries(dir) {
+        if entry.kind != .Dir || FALLBACK_SKIP_DIRS.any({ skipped => skipped == entry.name }) { continue }
+        tree.collect_everywhere(std.path.join(dir, entry.name), depth_left - 1, mut found)
+    }
+}

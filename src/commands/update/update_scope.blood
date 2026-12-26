@@ -10,9 +10,9 @@ priv struct UncheckableSkill {
 
 priv fn uncheckable_reason(skill: LockedSkill) -> str {
     match skill.source.source_type {
-        "local" => "Local path",
-        "git" => "Git URL",
-        "well-known" => "Well-known skill",
+        .Local => "Local path",
+        .Git => "Git URL",
+        .WellKnown => "Well-known skill",
         // Entries from an old lock have no hash either, so this comes first.
         _ => if skill.source.skill_path == "" { "No skill path recorded" } else if skill.hash == "" { "Private or deleted repo" } else { "No version tracking" },
     }
@@ -27,7 +27,7 @@ pub fn select_scope_skills(lock: bskills.lock.LockDocument, global: bool, option
     needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag } {
     let selected: Vec<LockedSkill> = []
     for skill in locked_skills_of(lock, global) {
-        if !global && (skill.source.source_type == "node_modules" || skill.source.source_type == "local") { continue }
+        if !global && skill.source.source_type is .NodeModules | .Local { continue }
         if !matches_skill_filter(skill.name, options.skills) { continue }
         if options.source is .Some(wanted) { if !matches_update_source(skill.source, wanted)? { continue } }
         selected.push(skill.clone())
@@ -109,13 +109,13 @@ priv fn sort_scope_skills(mut run: UpdateRun, selected: Vec<LockedSkill>) -> Sco
     for skill in selected {
         let source = skill.source.clone()
         let site_url = if run.global { source.source_base_url.clone() } else { source.source_url.clone() }
-        if source.source_type == "well-known" && site_url != "" && skill.well_known_digest != "" {
+        if source.source_type is .WellKnown && site_url != "" && skill.well_known_digest != "" {
             let item = WellKnownUpdateItem {
                 name: skill.name.clone(), skill_name: skill.skill_name.clone(), digest: skill.well_known_digest.clone(), subagents: skill.subagents.clone(), copied: skill.copied,
             }
             if work.sites.find_index({ site => site.base_url == site_url }) is .Some(at) { work.sites[at].items.push(item) } else { work.sites.push(WellKnownGroup { base_url: site_url, items: [item] }) }
             work.site_skill_count += 1
-        } else if source.source_type == "download" && source.source_url != "" {
+        } else if source.source_type is .Download && source.source_url != "" {
             work.downloads.push(skill.clone())
         } else if run.global && (source.skill_path == "" || (skill.hash == "" && !skill.is_git())) {
             let reason = uncheckable_reason(skill)
@@ -203,7 +203,7 @@ pub fn Context.print_legacy_project_skills(ctx: Context, legacy: Vec<LockedSkill
 /// Where to install an uncheckable skill from again.
 pub fn LockedSkill.reinstall_source(skill: LockedSkill) -> str {
     let url = skill.source.source_url.clone()
-    if skill.source.source_type == "well-known" {
+    if skill.source.source_type is .WellKnown {
         let at: Option<u64> = try url.find("/.well-known/")
         if at is .Some(end) { url = url[0..end].clone() }
     }

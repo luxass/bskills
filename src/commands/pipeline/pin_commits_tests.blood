@@ -274,7 +274,7 @@ test "skills install fetches sources in parallel: records the well-known digest 
         write_three_sources_lock(project)?
         provide { http.Client.Stub(gamma_site()) } { install_in(project, [])? }
         let entry = locked(project, "gamma")?
-        assert entry.source == "skills.example.com" && entry.source_type == "well-known"
+        assert entry.source == "skills.example.com" && entry.source_type == .WellKnown
         assert entry.source_url == .Some("https://skills.example.com")
         assert (entry.well_known_digest ?? "").starts_with("sha256:")
         assert entry.computed_hash != "x"

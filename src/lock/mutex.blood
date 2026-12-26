@@ -50,15 +50,10 @@ priv fn create_exclusive(path: str, content: str) -> bool needs { std.sys.Fs } f
 }
 
 priv fn entry_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
-    try { .Some(std.sys.Fs.lstat(path)?) } catch { std.sys.IoError { .. } => .None }
+    (try std.sys.Fs.lstat(path)).ok()
 }
 
-priv fn removed(path: str) -> bool needs { std.sys.Fs } {
-    try {
-        std.sys.Fs.remove(path)?
-        true
-    } catch { std.sys.IoError { .. } => false }
-}
+priv fn removed(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.remove(path)).is_ok() }
 
 priv fn after_ms(ms: i64) -> u64 needs { std.sys.Clock } {
     std.sys.Clock.now() + (ms * NANOS_PER_MS).to_u64()
@@ -77,9 +72,7 @@ priv fn with_recover_lock(mutex: str, wait: bool, f: || -> ()) -> RecoverOutcome
     let recover = "${mutex}.recover"
     let deadline = after_ms(RECOVER_WAIT_TIMEOUT_MS)
     loop {
-        let created = try { create_exclusive(recover, "")? } catch {
-            std.sys.IoError { .. } => return .Unavailable,
-        }
+        let created = create_exclusive(recover, "") ?? return .Unavailable
         if created { break }
         let held = entry_stat(recover)
         if held is .Some(stat) && !(stat.kind is .File) { return .Unavailable }
@@ -107,10 +100,7 @@ priv fn break_stale_lock(mutex: str, seen: std.sys.Stat) -> bool needs { std.sys
 
 /// Removes the mutex when it still holds `token`.
 priv fn release_owned_mutex(mutex: str, token: str) needs { std.sys.Fs } {
-    let current: Option<str> = try { .Some(std.sys.Fs.read_text(mutex)?) } catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => .None,
-    }
-    if current == .Some(token.clone()) { let _ = removed(mutex) }
+    if (std.sys.Fs.read_text(mutex) ?? "") == token { let _ = removed(mutex) }
 }
 
 priv fn release_mutex(mutex: str, token: str) needs { std.sys.Fs, std.sys.Clock } {
