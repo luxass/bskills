@@ -3,7 +3,7 @@ namespace bskills.lock
 priv const LOCK_PATH: str = "/state/skills/.skill-lock.json"
 
 priv fn gamma() -> GlobalLockEntry {
-    GlobalLockEntry { source: "x/gamma", source_type: "github", source_url: "", skill_folder_hash: "" }
+    GlobalLockEntry { source: "x/gamma", source_type: .Github, source_url: "", skill_folder_hash: "" }
 }
 
 priv fn write_lock(text: str) needs { std.sys.Fs } fails { std.sys.IoError } {

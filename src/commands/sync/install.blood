@@ -58,7 +58,7 @@ pub fn Context.lock_package_skills(ctx: Context, skills: Vec<PackageSkill>, resu
             if copy_hash != .Some(hash.clone()) { eve_hash = copy_hash }
         }
         entries.push(bskills.lock.NamedLocalEntry { name: item.skill.name.clone(), entry: bskills.lock.LocalLockEntry {
-            source: item.package.clone(), source_type: "node_modules", skill_path: .Some(item.skill_path.clone()),
+            source: item.package.clone(), source_type: .NodeModules, skill_path: .Some(item.skill_path.clone()),
             version: item.version.clone(), via: item.via.clone(), computed_hash: hash, eve_hash,
         } })
     }

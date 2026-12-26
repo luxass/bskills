@@ -4,7 +4,7 @@ namespace bskills.commands
 /// The skills removed from one source.
 priv struct RemovedFromSource {
     source: str,
-    source_type: str,
+    source_type: bskills.lock.LockedSourceType,
     skills: Vec<str>,
 }
 
@@ -16,8 +16,8 @@ pub fn Context.track_removals(mut ctx: Context, results: Vec<RemoveSkillResult>,
     for result in results {
         if result.error is .Some(_) { continue }
         // A local path or a download address never leaves the machine, only the type does.
-        let is_generic = result.source_type == "local" || result.source_type == "download"
-        let source = if is_generic { result.source_type.clone() } else { result.source.clone() }
+        let is_generic = result.source_type is .Local | .Download
+        let source = if is_generic { result.source_type.id() } else { result.source.clone() }
         // The source's name, not the user's own from `--rename`.
         let name = result.skill_name.clone() ?? result.skill.clone()
         if groups.find_index({ group => group.source == source }) is .Some(at) {
@@ -29,27 +29,27 @@ pub fn Context.track_removals(mut ctx: Context, results: Vec<RemoveSkillResult>,
     }
     let cache = bskills.sources.GitHubRepoInfoCache.new()
     for group in groups {
-        let is_generic = group.source_type == "local" || group.source_type == "download"
+        let is_generic = group.source_type is .Local | .Download
         if !is_generic && !ctx.is_reportable_source(group.source, group.source_type, mut cache) { continue }
         ctx.telemetry.track(.Remove {
             source: .Some(group.source.clone()),
             skills: std.text.join(group.skills, ","),
             agents: std.text.join(target_agents, ","),
             global,
-            source_type: .Some(group.source_type.clone()),
+            source_type: .Some(group.source_type.id()),
         })
     }
 }
 
 /// Whether telemetry may name `source`: a GitHub.com repository that GitHub says is public, or a
 /// public well-known site.
-priv fn Context.is_reportable_source(mut ctx: Context, source: str, source_type: str, mut cache: bskills.sources.GitHubRepoInfoCache) -> bool
+priv fn Context.is_reportable_source(mut ctx: Context, source: str, source_type: bskills.lock.LockedSourceType, mut cache: bskills.sources.GitHubRepoInfoCache) -> bool
     needs { http.Client, std.sys.Env, std.sys.Process } {
     let parsed = bskills.core.ParsedSource { kind: .Git, url: source.clone() }
-    if source_type == "github" || is_github_com_source(parsed) {
-        let slug = if source_type == "github" { source.clone() } else { bskills.sources.owner_repo_of(parsed) ?? "" }
+    if source_type is .Github || is_github_com_source(parsed) {
+        let slug = if source_type is .Github { source.clone() } else { bskills.sources.owner_repo_of(parsed) ?? "" }
         let .Some(repo) = bskills.sources.parse_owner_repo(slug) else { return false }
         return cache.is_private(repo.owner, repo.repo, { name => ctx.github.fetch_repo_info(name) }) == .Some(false)
     }
-    source_type == "well-known" && sanitize_telemetry_url("https://${source}") is .Some(_)
+    source_type is .WellKnown && sanitize_telemetry_url("https://${source}") is .Some(_)
 }

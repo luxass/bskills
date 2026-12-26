@@ -119,7 +119,7 @@ pub fn Context.process_well_known_updates(mut ctx: Context, mut run: UpdateRun, 
     let locked_names: Vec<(str, str)> = []
     let locked_artifacts: Vec<(str, str)> = []
     for locked in locked_skills_of(lock, run.global) {
-        if locked.source.source_type != "well-known" { continue }
+        if locked.source.source_type != .WellKnown { continue }
         let url = if run.global { locked.source.source_base_url.clone() } else { locked.source.source_url.clone() }
         if url != "" { locked_names.push((well_known_collection_key(url), locked.source_name())) }
         if run.global && locked.source.source_url != "" { locked_artifacts.push((locked.source.source_url.clone(), locked.source_name())) }

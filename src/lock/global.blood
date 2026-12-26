@@ -14,7 +14,7 @@ pub const FIND_SKILLS_PROMPT: str = "findSkillsPrompt"
 @derive(Eq)
 pub struct GlobalLockEntry {
     pub source: str,
-    pub source_type: str,
+    pub source_type: LockedSourceType,
     pub source_url: str,
     pub git_ref: Option<str> = .None,
     pub commit: Option<str> = .None,
@@ -38,7 +38,7 @@ pub struct GlobalLockEntry {
 pub fn GlobalLockEntry.from_json(raw: std.json.Value) -> GlobalLockEntry {
     GlobalLockEntry {
         source: text_member(raw, "source") ?? "",
-        source_type: text_member(raw, "sourceType") ?? "",
+        source_type: LockedSourceType.from_id(text_member(raw, "sourceType") ?? ""),
         source_url: text_member(raw, "sourceUrl") ?? "",
         git_ref: text_member(raw, "ref"),
         commit: text_member(raw, "commit"),
@@ -59,7 +59,7 @@ pub fn GlobalLockEntry.from_json(raw: std.json.Value) -> GlobalLockEntry {
 pub fn GlobalLockEntry.to_json(entry: GlobalLockEntry) -> std.json.Value {
     let object = entry.raw.clone()
     put_required_text(mut object, "source", entry.source)
-    put_required_text(mut object, "sourceType", entry.source_type)
+    put_required_text(mut object, "sourceType", entry.source_type.id())
     put_required_text(mut object, "sourceUrl", entry.source_url)
     put_text(mut object, "ref", entry.git_ref)
     put_text(mut object, "commit", entry.commit)

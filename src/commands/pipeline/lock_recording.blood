@@ -72,7 +72,7 @@ priv fn origin_of(url: std.url.Url) -> str {
 priv fn project_lock_entry(parsed: bskills.core.ParsedSource, resolved: ResolvedSkills, item: InstalledSource) -> bskills.lock.LocalLockEntry {
     if item.source.content is .WellKnown { fetched } {
         return bskills.lock.LocalLockEntry {
-            source: bskills.sources.well_known_source_identifier(parsed.url), source_type: "well-known", source_url: .Some(parsed.url.clone()),
+            source: bskills.sources.well_known_source_identifier(parsed.url), source_type: .WellKnown, source_url: .Some(parsed.url.clone()),
             well_known_digest: .Some(bskills.sources.compute_well_known_skill_digest(fetched)), computed_hash: item.hash.clone(),
         }
     }
@@ -83,7 +83,7 @@ priv fn project_lock_entry(parsed: bskills.core.ParsedSource, resolved: Resolved
         source_url: if parsed.kind is .Git | .Gitlab { .Some(parsed.url.clone()) } else { .None },
         git_ref: parsed.git_ref.clone(),
         commit: resolved.commit.clone(),
-        source_type: parsed.kind.id(),
+        source_type: bskills.lock.LockedSourceType.from_source(parsed.kind),
         skill_path,
         computed_hash: item.hash.clone(),
         hash_covers_skill_file: resolved.blob_tree is .Some(_) && is_root_file,
@@ -105,7 +105,7 @@ pub fn Context.project_lock_entries(ctx: Context, fetched: FetchedSource, instal
         if resolved.downloads is .Some(_) {
             let .Some(fields) = downloads[i] else { continue }
             entry = bskills.lock.LocalLockEntry {
-                source: fields.source.clone(), source_type: "download", source_url: .Some(fields.url.clone()),
+                source: fields.source.clone(), source_type: .Download, source_url: .Some(fields.url.clone()),
                 skill_path: .Some(fields.skill_path.clone()), computed_hash: item.hash.clone(),
             }
         }
@@ -193,13 +193,13 @@ pub fn Context.record_global_lock(mut ctx: Context, fetched: FetchedSource, skil
         }
         let entry = bskills.lock.GlobalLockEntry {
             source: if lock_source == "" { parsed.url.clone() } else { lock_source.clone() },
-            source_type: parsed.kind.id(), source_url: parsed.url.clone(), git_ref: parsed.git_ref.clone(), commit: resolved.commit.clone(),
+            source_type: bskills.lock.LockedSourceType.from_source(parsed.kind), source_url: parsed.url.clone(), git_ref: parsed.git_ref.clone(), commit: resolved.commit.clone(),
             skill_path: resolved.repo_path(source), skill_folder_hash: folder_hash.clone(),
         }
         if is_download {
             let .Some(fields) = downloads[i] else { continue }
             entry = bskills.lock.GlobalLockEntry {
-                source: fields.source.clone(), source_type: "download", source_url: fields.url.clone(), skill_path: .Some(fields.skill_path.clone()), skill_folder_hash: folder_hash.clone(),
+                source: fields.source.clone(), source_type: .Download, source_url: fields.url.clone(), skill_path: .Some(fields.skill_path.clone()), skill_folder_hash: folder_hash.clone(),
             }
         }
         entry.skill_name = source.skill.renamed_from.clone()
@@ -214,7 +214,7 @@ pub fn Context.record_global_lock(mut ctx: Context, fetched: FetchedSource, skil
 /// The global lock entry of a skill from a well-known site.
 pub fn global_well_known_entry(base_url: str, fetched: bskills.sources.WellKnownSkill) -> bskills.lock.GlobalLockEntry {
     bskills.lock.GlobalLockEntry {
-        source: bskills.sources.well_known_source_identifier(base_url), source_type: "well-known", source_url: fetched.source_url.clone(),
+        source: bskills.sources.well_known_source_identifier(base_url), source_type: .WellKnown, source_url: fetched.source_url.clone(),
         well_known_digest: .Some(bskills.sources.compute_well_known_skill_digest(fetched)), skill_folder_hash: "", source_base_url: .Some(base_url.clone()),
     }
 }

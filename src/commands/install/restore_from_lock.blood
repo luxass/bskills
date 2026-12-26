@@ -92,7 +92,7 @@ priv fn Context.plan_restore(ctx: Context, mut progress: RestoreProgress, lock: 
     }
     for name in lock.skill_names() {
         let .Some(entry) = lock.local_entry(name) else { continue }
-        if entry.source_type == "node_modules" { plan.package_skills.push(name.clone()); continue }
+        if entry.source_type is .NodeModules { plan.package_skills.push(name.clone()); continue }
         if !options.force {
             let state = bskills.lock.locked_skill_state(entry.computed_hash, bskills.lock.installed_skill_dir(name, ctx.host.cwd))
             if state == .Tracked { plan.current.push(name.clone()); continue }

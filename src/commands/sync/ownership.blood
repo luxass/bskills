@@ -100,7 +100,7 @@ pub fn Context.find_stale_skills(ctx: Context, lock: bskills.lock.LockDocument, 
     for key in lock.skill_names() {
         let .Some(entry) = lock.local_entry(key) else { continue }
         let folder = bskills.skills.sanitize_name(key)
-        let is_kept_remote = entry.source_type != "node_modules"
+        let is_kept_remote = entry.source_type != .NodeModules
             && (!options.remote || (sources.any({ source => source.requests(key, entry) && source.allows(key, options) })))
         if !is_owned_by_sync(entry) || is_kept_remote { kept.push(folder); continue }
         // Of several keys for one folder, the last one counts.

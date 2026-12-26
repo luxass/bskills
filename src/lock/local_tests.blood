@@ -5,7 +5,7 @@ priv const CWD: str = "/project"
 priv fn github_entry(name: str) -> NamedLocalEntry {
     NamedLocalEntry {
         name: name.clone(),
-        entry: LocalLockEntry { source: "org/${name}", source_type: "github", computed_hash: "hash-${name}" },
+        entry: LocalLockEntry { source: "org/${name}", source_type: .Github, computed_hash: "hash-${name}" },
     }
 }
 
@@ -181,7 +181,7 @@ test "returns false for non-existent skill" {
 test "batches entries, preserves __proto__, and skips writing when unchanged" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
         std.sys.Fs.make_dir_all(CWD)?
-        let local = LocalLockEntry { source: "./skills/a", source_type: "local", computed_hash: "bbb" }
+        let local = LocalLockEntry { source: "./skills/a", source_type: .Local, computed_hash: "bbb" }
         assert add_to_local_lock(CWD, [github_entry("skill-a"), NamedLocalEntry { name: "local-a", entry: local.clone() }, github_entry("__proto__")])?
         let lock = read_local_lock(CWD)?
         let proto = lock.local_entry("__proto__") ?? local.clone()
@@ -289,5 +289,16 @@ test "computeSkillFolderHash: ignores the files the installer leaves out" {
         std.sys.Fs.write("/my-skill/__pycache__/x.pyc", std.bytes.of_str("noop"))?
         std.sys.Fs.write("/my-skill/metadata.json", std.bytes.of_str("{}"))?
         assert bskills.skills.compute_skill_folder_hash("/my-skill", bskills.sources.CloneRoots.new())? == before
+    }
+}
+
+test "a source type that this version does not know survives a rewrite" {
+    let raw = parse_js_json("{\"source\":\"x\",\"sourceType\":\"svn\",\"computedHash\":\"h\",\"later\":[1]}")?
+    let entry = LocalLockEntry.from_json(raw)
+    assert entry.source_type == .Other("svn")
+    assert LocalLockEntry { computed_hash: "new", ..entry }.to_json().encode() == "{\"source\":\"x\",\"sourceType\":\"svn\",\"computedHash\":\"new\",\"later\":[1]}"
+    for id in ["github", "gitlab", "git", "local", "well-known", "download", "node_modules"] {
+        let known = LockedSourceType.from_id(id)
+        assert !(known is .Other(_)) && known.id() == id
     }
 }

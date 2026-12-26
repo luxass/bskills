@@ -53,7 +53,7 @@ pub fn SyncOptions.filter_sources(options: SyncOptions, sources: Vec<DeclaredSou
 }
 
 /// Whether sync installed the entry, and so may replace or remove it.
-pub fn is_owned_by_sync(entry: bskills.lock.LocalLockEntry) -> bool { entry.source_type == "node_modules" || entry.via is .Some(_) }
+pub fn is_owned_by_sync(entry: bskills.lock.LocalLockEntry) -> bool { entry.source_type is .NodeModules || entry.via is .Some(_) }
 
 /// Whether a `skills` field with this source and ref gave the entry.
 pub fn DeclaredSource.gave(source: DeclaredSource, entry: bskills.lock.LocalLockEntry) -> bool {

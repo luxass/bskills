@@ -14,7 +14,7 @@ pub struct LocalLockEntry {
     pub git_ref: Option<str> = .None,
     /// The installed Git commit. Restore pins to it, and `update` advances it.
     pub commit: Option<str> = .None,
-    pub source_type: str,
+    pub source_type: LockedSourceType,
     pub skill_path: Option<str> = .None,
     /// The source's skill name when it was installed with `--rename`.
     pub skill_name: Option<str> = .None,
@@ -43,7 +43,7 @@ pub fn LocalLockEntry.from_json(raw: std.json.Value) -> LocalLockEntry {
         source_url: text_member(raw, "sourceUrl"),
         git_ref: text_member(raw, "ref"),
         commit: text_member(raw, "commit"),
-        source_type: text_member(raw, "sourceType") ?? "",
+        source_type: LockedSourceType.from_id(text_member(raw, "sourceType") ?? ""),
         skill_path: text_member(raw, "skillPath"),
         skill_name: text_member(raw, "skillName"),
         version: text_member(raw, "version"),
@@ -65,7 +65,7 @@ pub fn LocalLockEntry.to_json(entry: LocalLockEntry) -> std.json.Value {
     put_text(mut object, "sourceUrl", entry.source_url)
     put_text(mut object, "ref", entry.git_ref)
     put_text(mut object, "commit", entry.commit)
-    put_required_text(mut object, "sourceType", entry.source_type)
+    put_required_text(mut object, "sourceType", entry.source_type.id())
     put_text(mut object, "skillPath", entry.skill_path)
     put_text(mut object, "skillName", entry.skill_name)
     put_text(mut object, "version", entry.version)
@@ -155,7 +155,7 @@ pub fn read_local_lock(cwd: str) -> LockDocument
     }
     for name in lock.skill_names() {
         let raw = lock.raw_entry(name) ?? empty_object()
-        if has_text(raw, "sourceType", "local") {
+        if has_text(raw, "sourceType", LockedSourceType.Local.id()) {
             let .Some(source) = text_member(raw, "source") else {
                 fail invalid_local_lock(path, "skill entry \"${bskills.skills.sanitize_metadata(name)}\" has no source")
             }
@@ -215,7 +215,7 @@ priv fn absolute_path(base: str, path: str) -> str {
 /// `entry` as the file stores it: a local source is relative to the project, so that the lock
 /// means the same on every machine.
 priv fn stored_entry(move entry: std.json.Value, cwd: str) -> std.json.Value {
-    if !has_text(entry, "sourceType", "local") { return entry }
+    if !has_text(entry, "sourceType", LockedSourceType.Local.id()) { return entry }
     let source = std.path.relative(cwd, absolute_path(cwd, text_member(entry, "source") ?? ""))
     if source == "" { source = "." }
     if source != "." && source != ".." && !source.starts_with("../") { source = "./${source}" }
