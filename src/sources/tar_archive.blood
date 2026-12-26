@@ -54,12 +54,12 @@ priv struct TarExtraction {
 /// leaves the root, and as no archive for the directories that upstream's tar library refuses.
 priv fn tar_entry_path(raw: str) -> str fails { bskills.core.Diag } {
     if raw.contains("\0") { fail unsafe_archive_path(raw) }
-    let slashed: str = raw.replace("\\", "/")
-    let is_dir: bool = slashed == "" || slashed.ends_with("/")
-    let has_drive: bool = slashed.len >= 3 && std.text.is_ascii_alpha(slashed.byte(0)) && slashed[1..3] == ":/"
-    let is_absolute: bool = slashed.starts_with("/") || has_drive
+    let slashed = raw.replace("\\", "/")
+    let is_dir = slashed == "" || slashed.ends_with("/")
+    let has_drive = slashed.len >= 3 && std.text.is_ascii_alpha(slashed.byte(0)) && slashed[1..3] == ":/"
+    let is_absolute = slashed.starts_with("/") || has_drive
     let depth: u64 = 0
-    let has_parent: bool = false
+    let has_parent = false
     for part in slashed.split("/") {
         if part == ".." {
             if depth == 0 { fail unsafe_archive_path(raw) }
@@ -73,7 +73,7 @@ priv fn tar_entry_path(raw: str) -> str fails { bskills.core.Diag } {
         if is_dir { fail invalid_archive("Invalid tar archive: directory path is not relative") }
         fail unsafe_archive_path(raw)
     }
-    let path: str = ""
+    let path = ""
     for part in raw.split("/") {
         if part == "" || part == "." { continue }
         if path != "" { path.push("/") }
@@ -91,7 +91,7 @@ priv fn TarExtraction.start_well_known_entry(mut x: TarExtraction, header: tar.H
     }
     if !(header.kind is .Regular) { return }
     // A backslash is a separator on Windows, so upstream refuses it instead of keeping it.
-    let path: str = if header.path.contains("\\") { "" } else { normalize_archive_path(header.path) ?? "" }
+    let path = if header.path.contains("\\") { "" } else { normalize_archive_path(header.path) ?? "" }
     if path == "" || path.ends_with("/") {
         fail bskills.core.diag("SKILLS_WELLKNOWN_ARCHIVE_UNSAFE_PATH", "Unsafe archive path: ${bskills.skills.sanitize_metadata(header.path)}")
     }
@@ -103,7 +103,7 @@ priv fn TarExtraction.start_well_known_entry(mut x: TarExtraction, header: tar.H
         x.current = .Some(at)
         return
     }
-    let at: u64 = x.contents.files.len()
+    let at = x.contents.files.len()
     if at >= x.limits.max_entries {
         fail bskills.core.diag("SKILLS_WELLKNOWN_ARCHIVE_TOO_MANY_FILES", "Archive contains too many files")
     }
@@ -115,7 +115,7 @@ priv fn TarExtraction.start_well_known_entry(mut x: TarExtraction, header: tar.H
 priv fn TarExtraction.start_entry(mut x: TarExtraction, header: tar.Header) fails { bskills.core.Diag } {
     if x.rules is .WellKnown { return x.start_well_known_entry(header)? }
     x.current = .None
-    let path: str = tar_entry_path(header.path)?
+    let path = tar_entry_path(header.path)?
     x.entries += 1
     if x.entries > x.limits.max_entries {
         fail too_many_archive_files(x.entries, x.limits.max_entries, "SKILLS_EXTRACT_MAX_FILES")
@@ -139,7 +139,7 @@ priv fn TarExtraction.take(mut x: TarExtraction, bytes: [u8], is_last: bool) fai
     x.reader.push(bytes)
     if is_last { x.reader.finish() }
     while !x.ended {
-        let step: tar.Step = try { x.reader.next()? } catch {
+        let step = try { x.reader.next()? } catch {
             _ => fail invalid_archive("Invalid tar archive"),
         }
         match step {
@@ -156,6 +156,9 @@ priv fn TarExtraction.take(mut x: TarExtraction, bytes: [u8], is_last: bool) fai
     }
 }
 
+/// Whether `data` starts as gzip does.
+priv fn is_gzip(data: [u8]) -> bool { data.len() >= 2 && data[0] == 0x1f && data[1] == 0x8b }
+
 /// Unpacks a tar, or a gzip of one. Bytes are checked as they are unpacked, so a small file cannot
 /// fill memory.
 priv fn read_tar_archive(data: [u8], limits: ArchiveLimits, rules: TarRules) -> TarContents fails { bskills.core.Diag } {
@@ -166,24 +169,24 @@ priv fn read_tar_archive(data: [u8], limits: ArchiveLimits, rules: TarRules) -> 
         seen: Map.new(),
         contents: TarContents { files: [], dirs: [] },
     }
-    if data.len < 2 || data[0] != 0x1f || data[1] != 0x8b {
+    if !is_gzip(data) {
         extraction.take(data, true)?
         return extraction.contents
     }
 
     // Headers and padding do not count as contents, so give them room of their own.
-    let overhead: u64 = match rules {
+    let overhead = match rules {
         .Download => 1_048_576 + limits.max_entries.saturating_mul(TAR_ENTRY_OVERHEAD_BYTES),
         .WellKnown => (limits.max_entries + 4).saturating_mul(512),
     }
-    let max_tar_bytes: u64 = limits.max_extracted_bytes.saturating_add(overhead)
+    let max_tar_bytes = limits.max_extracted_bytes.saturating_add(overhead)
     let decoder = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: max_tar_bytes })
-    let at: u64 = 0
+    let at = 0
     // A well-known archive is unpacked to its end, so nothing large hides behind the tar.
     while !extraction.ended || rules is .WellKnown {
-        let end: u64 = if data.len - at > TAR_CHUNK_BYTES { at + TAR_CHUNK_BYTES } else { data.len }
+        let end = if data.len - at > TAR_CHUNK_BYTES { at + TAR_CHUNK_BYTES } else { data.len }
         let unpacked: Vec<u8> = []
-        let produced: u64 = try {
+        let produced = try {
             if at < data.len {
                 let (taken, made) = decoder.push_bounded(data[at..end], TAR_CHUNK_BYTES, mut unpacked)?
                 at += taken
@@ -195,7 +198,7 @@ priv fn read_tar_archive(data: [u8], limits: ArchiveLimits, rules: TarRules) -> 
             std.compress.gzip.Error.OutputTooLarge => fail rules.too_large(limits),
             _ => fail invalid_archive("Invalid gzip data"),
         }
-        let is_last: bool = at >= data.len && decoder.is_finished()
+        let is_last = at >= data.len && decoder.is_finished()
         extraction.take(unpacked.view_of(), is_last)?
         if is_last && (produced == 0 || extraction.ended) { break }
     }
@@ -204,7 +207,7 @@ priv fn read_tar_archive(data: [u8], limits: ArchiveLimits, rules: TarRules) -> 
 
 /// The files of a gzip tar from a well-known site, which must have a `SKILL.md` at its root.
 priv fn read_well_known_tar(data: [u8]) -> Vec<ArchiveFile> fails { bskills.core.Diag } {
-    if data.len < 2 || data[0] != 0x1f || data[1] != 0x8b { fail invalid_archive("Invalid gzip data") }
+    if !is_gzip(data) { fail invalid_archive("Invalid gzip data") }
     let limits = ArchiveLimits { max_extracted_bytes: MAX_WELL_KNOWN_UNPACKED_BYTES, max_entries: MAX_WELL_KNOWN_FILES }
     let files: Vec<ArchiveFile> = []
     for file in read_tar_archive(data, limits, .WellKnown)?.files {

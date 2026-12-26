@@ -57,15 +57,21 @@ priv fn skills_on(pages: [Page], url: str, options: WellKnownOptions) -> str nee
     provide { http.Client.Stub(site(pages)?), std.sys.Env.Empty } { all_skills(url, options) }
 }
 
+/// The first skill of the index at `url`.
+priv fn fetch_first_skill(url: str) -> Option<WellKnownSkill> needs { http.Client, std.sys.Env, std.tasks.Tasks } fails { bskills.core.Diag } {
+    let index = fetch_well_known_index(url, WellKnownOptions {})? ?? return .None
+    fetch_well_known_entry(index.entries[0])?
+}
+
 test "should match URLs with paths" {
-    assert is_well_known_url("https://mintlify.com/docs")
-    assert is_well_known_url("https://example.com/api/v1")
+    assert is_well_known_candidate("https://mintlify.com/docs")
+    assert is_well_known_candidate("https://example.com/api/v1")
 }
 
 test "should not match GitHub URLs" {
-    assert !is_well_known_url("https://github.com/owner/repo")
-    assert !is_well_known_url("https://gitlab.com/owner/repo")
-    assert !is_well_known_url("ftp://example.com")
+    assert !is_well_known_candidate("https://github.com/owner/repo")
+    assert !is_well_known_candidate("https://gitlab.com/owner/repo")
+    assert !is_well_known_candidate("ftp://example.com")
 }
 
 test "should return full hostname, preserve subdomains and strip www. prefix" {
@@ -79,6 +85,32 @@ test "should return full hostname, preserve subdomains and strip www. prefix" {
         ("https://www.mintlify.com/docs", "mintlify.com"),
         ("not-a-url", "unknown"),
     ] { assert well_known_source_identifier(url) == expected }
+}
+
+/// The skill name in a URL that ends in `/.well-known/agent-skills/<name>`.
+priv fn named_well_known_skill(path: str) -> Option<str> {
+    let trimmed = without_final_slash(path)
+    for well_known_path in WELL_KNOWN_PATHS {
+        let marker = "/$well_known_path/"
+        let at = trimmed.rfind(marker) ?? continue
+        let name = trimmed[at + marker.len..trimmed.len].clone()
+        if name != "" && !name.contains("/") { return .Some(name) }
+    }
+    .None
+}
+
+/// The URL of the `SKILL.md` or index that `url` stands for.
+priv fn well_known_raw_url(url: str) -> str {
+    if std.text.ascii_lower_str(url).ends_with("/skill.md") { return url.clone() }
+    let parsed = std.url.parse(url) ?? return url.clone()
+    let path = without_final_slash(parsed.path)
+    let suffix = "index.json"
+    if named_well_known_skill(path) is .Some(name) {
+        suffix = "$name/SKILL.md"
+        let at = path.rfind("/.well-known/") ?? 0
+        path = path[0..at].clone()
+    }
+    "${parsed.origin()}$path/${WELL_KNOWN_PATHS[0]}/$suffix"
 }
 
 test "should convert agent-skills skill path to SKILL.md URL" {
@@ -103,7 +135,7 @@ test "rejects incomplete legacy skills after HTTP 404, 429 and 500" {
             let expected = "SKILLS_WELLKNOWN_FILE_FETCH_FAILED: Failed to download \"references/README.md\" for skill \"legacy-skill\" (HTTP $status). The skill cannot be installed without all listed files."
             assert skills_on(pages, SITE, WellKnownOptions {})? == expected
             provide { http.Client.Stub(site(pages)?), std.sys.Env.Empty } {
-                let single = try fetch_well_known_skill(SITE, WellKnownOptions {})
+                let single = try fetch_first_skill(SITE)
                 assert single is .Err(_)
                 if single is .Err(problem) { assert problem.why == expected[36..expected.len] }
             }

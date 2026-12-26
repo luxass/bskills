@@ -42,18 +42,18 @@ priv struct SearchResponseSkill {
 
 /// The search server: `SKILLS_API_URL` without final slashes, or skills.sh.
 pub fn search_api_base() -> str needs { std.sys.Env } {
-    let base: str = bskills.skills.sanitize_metadata(std.sys.Env.var("SKILLS_API_URL") ?? "")
-    let end: u64 = base.len
+    let base = bskills.skills.sanitize_metadata(std.sys.Env.var("SKILLS_API_URL") ?? "")
+    let end = base.len
     while end > 0 && base.byte(end - 1) == '/' { end -= 1 }
     if end == 0 { DEFAULT_SEARCH_API_BASE } else { base[0..end].clone() }
 }
 
 /// `value` as a lowercase GitHub owner, or `None` when it cannot be one.
 pub fn normalize_search_owner(value: str) -> Option<str> {
-    let owner: str = std.text.lower(value.trim())
+    let owner = std.text.lower(value.trim())
     if owner.len == 0 || owner.len > 39 || owner.byte(0) == '-' { return .None }
     for i in 0..owner.len {
-        let b: u8 = owner.byte(i)
+        let b = owner.byte(i)
         if !(b >= 'a' && b <= 'z') && !(b >= '0' && b <= '9') && b != '-' { return .None }
     }
     .Some(owner)
@@ -65,7 +65,7 @@ priv fn search_failed(detail: str) -> bskills.core.Diag {
 
 /// `owner/repo` from the slug `owner/repo/skill`.
 priv fn slug_repository(slug: str) -> str {
-    let end: u64 = slug.rfind("/") ?? return ""
+    let end = slug.rfind("/") ?? return ""
     slug[0..end].clone()
 }
 
@@ -76,11 +76,11 @@ priv fn fetch_search_matches(query: str, owner: Option<str>) -> Vec<SearchSkill>
 
 /// [[fetch_search_matches]] with the search server `base`.
 priv fn fetch_matches_from(base: str, query: str, owner: Option<str>) -> Vec<SearchSkill> needs { http.Client } fails { bskills.core.Diag } {
-    let params: str = ""
+    let params = ""
     bskills.utils.push_param(mut params, "q", query)
     if owner is .Some(name) { bskills.utils.push_param(mut params, "owner", name) }
-    let url: str = "$base/api/search?$params"
-    let response: http.ClientResponse = try { fetch_url(url, [], SEARCH_TIMEOUT_MS, MAX_SEARCH_RESPONSE_BYTES)? } catch {
+    let url = "$base/api/search?$params"
+    let response = try { fetch_url(url, [], SEARCH_TIMEOUT_MS, MAX_SEARCH_RESPONSE_BYTES)? } catch {
         http.ClientError.Request { kind, .. } => fail search_failed(request_failure(kind)),
         http.ClientError.Response { status, .. } => {
             fail search_failed(if status < 200 || status > 299 { "HTTP $status" } else { "the response could not be read" })
@@ -92,8 +92,8 @@ priv fn fetch_matches_from(base: str, query: str, owner: Option<str>) -> Vec<Sea
     }
     let skills: Vec<SearchSkill> = []
     for skill in found.skills {
-        let slug: str = bskills.skills.sanitize_metadata(skill.id)
-        let source: str = bskills.skills.sanitize_metadata(skill.source ?? "")
+        let slug = bskills.skills.sanitize_metadata(skill.id)
+        let source = bskills.skills.sanitize_metadata(skill.source ?? "")
         skills.push(SearchSkill {
             name: bskills.skills.sanitize_metadata(skill.name),
             source: if source == "" { slug_repository(slug) } else { source },
@@ -128,7 +128,7 @@ priv fn rank_partial_matches(exact: [SearchSkill], lists: [Vec<SearchSkill>]) ->
     let index_of_slug: Map<str, u64> = Map.new()
     for list in lists {
         for rank in 0..list.len() {
-            let skill: SearchSkill = list[rank].clone()
+            let skill = list[rank].clone()
             if exact_slugs.contains(skill.slug) { continue }
             match index_of_slug.lookup_str(skill.slug) {
                 .Some(at) => {
@@ -159,9 +159,9 @@ pub fn search_ranked_skills(query: str, owner: Option<str>) -> RankedSearchResul
 /// [[search_ranked_skills]] with the search server `base`, for a task that cannot read the
 /// environment. No further request starts once the scope of the task is cancelled.
 pub fn search_ranked_skills_at(base: str, query: str, owner: Option<str>) -> RankedSearchResult needs { http.Client, std.tasks.Tasks } fails { bskills.core.Diag } {
-    let skills: Vec<SearchSkill> = fetch_matches_from(base, query, owner)?
-    let exact_count: u64 = skills.len()
-    let terms: Vec<str> = search_terms(query)
+    let skills = fetch_matches_from(base, query, owner)?
+    let exact_count = skills.len()
+    let terms = search_terms(query)
     if exact_count >= MIN_EXACT_RESULTS || terms.len() < 2 || terms.len() > MAX_FALLBACK_TERMS || std.tasks.scope_cancelled() {
         return RankedSearchResult { skills, exact_count }
     }
@@ -171,7 +171,7 @@ pub fn search_ranked_skills_at(base: str, query: str, owner: Option<str>) -> Ran
         for i in 0..terms.len() { if i != dropped { kept.push(terms[i].clone()) } }
         shorter.push(std.text.join(kept, " "))
     }
-    let lists: Vec<Vec<SearchSkill>> = bskills.utils.map_concurrent(shorter, MAX_FALLBACK_TERMS, { term: str =>
+    let lists = bskills.utils.map_concurrent(shorter, MAX_FALLBACK_TERMS, { term: str =>
         fetch_matches_from(base, term, owner) ?? []
     })
     for skill in rank_partial_matches(skills, lists) {

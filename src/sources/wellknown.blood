@@ -1,53 +1,9 @@
-/// Skills that a website publishes under `/.well-known/`. Mirrors upstream's
-/// `src/sources/wellknown.ts`. Version 0.2.0 of the index lists artifacts with a digest, and version
-/// 0.1.0 lists the files of each skill. Indexes, artifacts and archives are untrusted.
+/// Skills that a website publishes under `/.well-known/`.
 namespace bskills.sources
-
-priv const DISCOVERY_SCHEMA_V2: str = "https://schemas.agentskills.io/discovery/0.2.0/schema.json"
-
-/// Where an index can be, best first.
-priv const WELL_KNOWN_PATHS: [str; 2] = [".well-known/agent-skills", ".well-known/skills"]
-
-priv const MAX_WELL_KNOWN_UNPACKED_BYTES: u64 = 52_428_800
-priv const MAX_WELL_KNOWN_FILES: u64 = 1000
-priv const MAX_SKILL_MD_BYTES: u64 = 2_097_152
-priv const DISCOVERY_TIMEOUT_MS: u64 = 10_000
-priv const FILE_FETCH_TIMEOUT_MS: u64 = 30_000
-
-/// Deeper JSON in an index is refused.
-priv const MAX_INDEX_DEPTH: u64 = 64
 
 /// The name of this kind of source in lock files and telemetry.
 pub const WELL_KNOWN_PROVIDER_ID: str = "well-known"
 pub const WELL_KNOWN_DISPLAY_NAME: str = "Well-Known Skills"
-
-/// Where the files of an indexed skill are.
-@derive(Eq)
-pub enum WellKnownLocation {
-    /// Version 0.1.0: `files` below `<base_url>/<well_known_path>/<skill name>`.
-    Files { files: Vec<str>, base_url: str, well_known_path: str },
-    /// Version 0.2.0: one `SKILL.md` or archive at `url`, whose SHA-256 is `digest`.
-    Artifact { url: str, digest: str, is_archive: bool },
-}
-
-/// A valid entry of an index.
-@derive(Eq)
-pub struct WellKnownEntry {
-    pub name: str,
-    pub description: str,
-    pub location: WellKnownLocation,
-    /// The entry as published, with fields that this code does not know. Untrusted.
-    pub index_entry: std.json.Value,
-}
-
-/// An index that was found, and the page that it belongs to.
-@derive(Eq)
-pub struct WellKnownIndex {
-    pub entries: Vec<WellKnownEntry>,
-    pub base_url: str,
-    pub well_known_path: str,
-    pub index_url: str,
-}
 
 /// A skill from a website.
 @derive(Eq)
@@ -76,581 +32,114 @@ pub struct DiscoveredWellKnownSkill {
     priv unloaded: Vec<str>,
 }
 
-@derive(Copy)
-pub struct WellKnownOptions {
-    pub include_internal: bool = false,
-    /// `max_index_bytes` of [[bskills.config.RuntimePolicy]].
-    pub max_index_bytes: u64 = bskills.config.DEFAULT_MAX_INDEX_BYTES,
-    /// Tells the server that this is an update check and no install.
-    pub is_update_check: bool = false,
-}
-
-priv fn scope_not_found(scope_path: str, root_url: str) -> bskills.core.Diag {
-    bskills.core.diag("SKILLS_WELLKNOWN_SCOPE_NOT_FOUND", "No skills found for the scoped path '$scope_path' on $root_url. Not falling back to the root skills index because that would install every skill the host publishes. Check the URL, or run 'skills add $root_url' to install from the root index.")
-}
-
-priv fn digest_mismatch(skill: str, expected: str, actual: str) -> bskills.core.Diag {
-    bskills.core.diag("SKILLS_WELLKNOWN_DIGEST_MISMATCH", "Digest mismatch for skill '$skill': expected $expected, received $actual.")
-}
-
-priv fn file_fetch_failed(skill: str, path: str, status: Option<u16>) -> bskills.core.Diag {
-    let reason: str = match status {
-        .Some(code) => " (HTTP $code).",
-        .None => ".",
-    }
-    bskills.core.diag("SKILLS_WELLKNOWN_FILE_FETCH_FAILED", "Failed to download \"${bskills.skills.sanitize_metadata(path)}\" for skill \"${bskills.skills.sanitize_metadata(skill)}\"$reason The skill cannot be installed without all listed files.")
-}
-
-priv fn index_rate_limited(url: str) -> bskills.core.Diag {
-    bskills.core.Diag {
-        code: "SKILLS_WELLKNOWN_INDEX_RATE_LIMITED",
-        why: "Well-known skills index at $url was rate limited (HTTP 429).",
-        fix: "Wait for the rate limit to reset, then retry.",
-    }
-}
-
-priv fn index_too_large(url: str, max_bytes: u64) -> bskills.core.Diag {
-    bskills.core.Diag {
-        code: "SKILLS_WELLKNOWN_INDEX_TOO_LARGE",
-        why: "Well-known skills index at $url is larger than the ${format_byte_limit(max_bytes)} limit.",
-        fix: "Set wellKnown.maxIndexSize to a larger value (for example `bskills config set wellKnown.maxIndexSize 8MiB`).",
-    }
-}
-
-priv fn format_byte_limit(bytes: u64) -> str {
-    if bytes % 1_073_741_824 == 0 { return "${bytes / 1_073_741_824} GiB" }
-    if bytes % 1_048_576 == 0 { return "${bytes / 1_048_576} MiB" }
-    if bytes % 1024 == 0 { return "${bytes / 1024} KiB" }
-    "$bytes bytes"
-}
-
-/// The value of `key` in an object. The last one counts when a key repeats, as in JavaScript.
-priv fn last_member(value: std.json.Value, key: str) -> Option<std.json.Value> {
-    match value {
-        .Object { keys, values } => {
-            let i: u64 = keys.len()
-            while i > 0 {
-                i -= 1
-                if keys[i] == key { return .Some(values[i].clone()) }
-            }
-            .None
-        },
-        _ => .None,
-    }
-}
-
-/// The text of `key` in an object, or empty when it is missing or no text.
-priv fn text_member(value: std.json.Value, key: str) -> str {
-    match last_member(value, key) {
-        .Some(.Str { value: text }) => text,
-        _ => "",
-    }
-}
-
-/// The items of the list `key` in an object, or `None` when it is missing or no list.
-priv fn list_member(value: std.json.Value, key: str) -> Option<Vec<std.json.Value>> {
-    match last_member(value, key) {
-        .Some(.List { items }) => {
-            let out: Vec<std.json.Value> = []
-            for i in 0..items.len() { out.push(items[i].clone()) }
-            .Some(out)
-        },
-        _ => .None,
-    }
-}
-
-/// `bytes` as text without a byte order mark.
-priv fn decode_text(bytes: [u8]) -> str {
-    let has_mark: bool = bytes.len >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf
-    std.text.from_utf8_lossy(if has_mark { bytes[3..bytes.len] } else { bytes })
-}
-
-/// Lowercase letters, digits and single hyphens between them, at most 64.
-priv fn is_well_known_name(name: str) -> bool {
-    if name == "" || name.len > 64 || name.starts_with("-") || name.ends_with("-") || name.contains("--") { return false }
-    for i in 0..name.len {
-        let b: u8 = name.byte(i)
-        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') { return false }
-    }
-    true
-}
-
-/// Refuses absolute paths, Windows roots, NUL and `..`.
-priv fn is_safe_legacy_path(path: str) -> bool {
-    path != "" && !path.starts_with("/") && !path.starts_with("\\") && !path.contains("\0") && !path.contains("..")
-}
-
-priv fn is_sha256_digest(digest: str) -> bool {
-    if digest.len != 71 || !digest.starts_with("sha256:") { return false }
-    for i in 7..digest.len {
-        let b: u8 = digest.byte(i)
-        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
-    }
-    true
-}
-
-/// Whether `description` is longer than 1024 UTF-16 code units, which is what upstream counts.
-priv fn is_long_description(description: str) -> bool {
-    if description.len <= 1024 { return false }
-    let units: u64 = 0
-    for i in 0..description.len {
-        let b: u8 = description.byte(i)
-        if b >= 0xf0 { units += 2 } else if b < 0x80 || b >= 0xc0 { units += 1 }
-    }
-    units > 1024
-}
-
-/// The entry `raw` of a version 0.1.0 index, or `None` when it is not valid.
-priv fn legacy_entry(raw: std.json.Value, base_url: str, well_known_path: str) -> Option<WellKnownEntry> {
-    let name: str = text_member(raw, "name")
-    let description: str = text_member(raw, "description")
-    if !is_well_known_name(name) || description == "" { return .None }
-    let files: Vec<str> = []
-    let listed: Vec<std.json.Value> = list_member(raw, "files") ?? return .None
-    for item in listed {
-        match item {
-            .Str { value: path } => {
-                if !is_safe_legacy_path(path) { return .None }
-                files.push(path.clone())
-            },
-            _ => return .None,
-        }
-    }
-    if !(files.any({ path => std.text.ascii_lower_str(path) == "skill.md" })) { return .None }
-    .Some(WellKnownEntry {
-        name,
-        description,
-        location: .Files { files, base_url: base_url.clone(), well_known_path: well_known_path.clone() },
-        index_entry: raw.clone(),
-    })
-}
-
-/// The entry `raw` of the version 0.2.0 index at `index_url`, or `None` when it is not valid. The
-/// artifact must use HTTPS, or HTTP when the index did too.
-priv fn artifact_entry(raw: std.json.Value, index_url: str) -> Option<WellKnownEntry> {
-    let name: str = text_member(raw, "name")
-    let description: str = text_member(raw, "description")
-    let kind: str = text_member(raw, "type")
-    let reference: str = text_member(raw, "url")
-    let digest: str = text_member(raw, "digest")
-    if !is_well_known_name(name) || description == "" || is_long_description(description) { return .None }
-    if (kind != "skill-md" && kind != "archive") || reference == "" || !is_sha256_digest(digest) { return .None }
-    let url: std.url.Url = std.url.resolve(index_url, reference) ?? return .None
-    if url.scheme != "https" && !(url.scheme == "http" && index_url.starts_with("http:")) { return .None }
-    .Some(WellKnownEntry {
-        name,
-        description,
-        location: .Artifact { url: url.href(), digest, is_archive: kind == "archive" },
-        index_entry: raw.clone(),
-    })
-}
-
-/// The entries in the index `bytes`, or `None` when it is no index that this version knows.
-/// One invalid entry makes a version 0.1.0 index invalid, and is left out of a 0.2.0 one.
-priv fn read_well_known_index(bytes: [u8], place: IndexPlace) -> Option<Vec<WellKnownEntry>> {
-    let text: str = decode_text(bytes)
-    let index: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(text).view_of(), MAX_INDEX_DEPTH) ?? return .None
-    let skills: Vec<std.json.Value> = list_member(index, "skills") ?? return .None
-    let entries: Vec<WellKnownEntry> = []
-    match last_member(index, "$$schema") {
-        .None => {
-            for skill in skills {
-                entries.push(legacy_entry(skill, place.base_url, place.well_known_path) ?? return .None)
-            }
-        },
-        .Some(.Str { value: schema }) => {
-            if schema != DISCOVERY_SCHEMA_V2 { return .None }
-            for skill in skills {
-                if artifact_entry(skill, place.index_url) is .Some(entry) { entries.push(entry) }
-            }
-            if entries.len() == 0 { return .None }
-        },
-        .Some(_) => return .None,
-    }
-    .Some(entries)
-}
-
-/// The page that a user named, split for the search of its index.
-priv struct WellKnownPage {
-    priv root_url: str,
-    /// Without a final `/`. Empty for the root of the site.
-    priv path: str,
-    priv is_pack_page: bool,
-}
-
-priv fn well_known_page(url: str) -> Option<WellKnownPage> {
-    let parsed: std.url.Url = std.url.parse(url) ?? return .None
-    if parsed.scheme != "http" && parsed.scheme != "https" { return .None }
-    let path: str = without_final_slash(parsed.path)
-    let is_pack_page: bool = path != "" && skills_sh_pack_path(parsed) == .Some(path.clone())
-    .Some(WellKnownPage { root_url: parsed.origin(), path, is_pack_page })
-}
-
-/// A place where an index can be.
-@derive(Eq)
-priv struct IndexPlace {
-    priv index_url: str,
-    priv base_url: str,
-    priv well_known_path: str,
-    /// It belongs to the page that the user named, and not to the root of its site.
-    priv is_scoped: bool,
-}
-
-@derive(Eq)
-priv enum IndexProbe {
-    Missing,
-    RateLimited { url: str },
-    TooLarge { problem: bskills.core.Diag, is_scoped: bool },
-    Found { index: WellKnownIndex },
-}
-
-priv fn probe_index(place: IndexPlace, max_bytes: u64, is_update_check: bool) -> IndexProbe needs { http.Client } {
-    let headers: Vec<(str, str)> = if is_update_check { [("X-Skills-Update-Check", "1")] } else { [] }
-    let too_large: IndexProbe = .TooLarge { problem: index_too_large(place.index_url, max_bytes), is_scoped: place.is_scoped }
-    let response: http.ClientResponse = try { fetch_url(place.index_url, headers, DISCOVERY_TIMEOUT_MS, max_bytes)? } catch {
-        http.ClientError.Response { status, kind, .. } => {
-            if status == 429 { return .RateLimited { url: place.index_url.clone() } }
-            return if status >= 200 && status <= 299 && kind is .BodyTooLarge { .. } { too_large } else { .Missing }
-        },
-        http.ClientError.Request { .. } => return .Missing,
-    }
-    if response.status == 429 { return .RateLimited { url: place.index_url.clone() } }
-    if !response.is_ok() { return .Missing }
-    if (declared_length(response) ?? 0) > max_bytes || response.body.len() > max_bytes { return too_large }
-    match read_well_known_index(response.body.view_of(), place) {
-        .Some(entries) => .Found {
-            index: WellKnownIndex {
-                entries,
-                base_url: place.base_url.clone(),
-                well_known_path: place.well_known_path.clone(),
-                index_url: place.index_url.clone(),
-            },
-        },
-        .None => .Missing,
-    }
-}
-
-/// Every index for `page`, best first: `agent-skills` before `skills`, then the page before the
-/// root of its site.
-priv fn find_indexes(page: WellKnownPage, options: WellKnownOptions) -> Vec<WellKnownIndex> needs { http.Client, std.sys.Env, std.tasks.Tasks } fails { bskills.core.Diag } {
-    let page_url: str = "${page.root_url}${page.path}"
-    let places: Vec<IndexPlace> = []
-    for well_known_path in WELL_KNOWN_PATHS {
-        places.push(IndexPlace { index_url: "$page_url/$well_known_path/index.json", base_url: page_url.clone(), well_known_path: well_known_path.clone(), is_scoped: true })
-        if page.path != "" {
-            places.push(IndexPlace { index_url: "${page.root_url}/$well_known_path/index.json", base_url: page.root_url.clone(), well_known_path: well_known_path.clone(), is_scoped: false })
-        }
-    }
-    let max_bytes: u64 = options.max_index_bytes
-    let is_update_check: bool = options.is_update_check
-    let probes: Vec<IndexProbe> = bskills.utils.map_concurrent(places, bskills.utils.http_concurrency(), { place: IndexPlace => probe_index(place, max_bytes, is_update_check) })
-
-    let found: Vec<WellKnownIndex> = []
-    let rate_limited: Option<str> = .None
-    let scoped_too_large: Option<bskills.core.Diag> = .None
-    let root_too_large: Option<bskills.core.Diag> = .None
-    for i in 0..probes.len() {
-        match probes[i] {
-            .Missing => (),
-            .Found { index } => found.push(index.clone()),
-            .RateLimited { url } => {
-                if page.is_pack_page && places[i].is_scoped && rate_limited is .None { rate_limited = .Some(url.clone()) }
-            },
-            .TooLarge { problem, is_scoped } => {
-                if is_scoped && scoped_too_large is .None { scoped_too_large = .Some(problem.clone()) }
-                if !is_scoped && root_too_large is .None { root_too_large = .Some(problem.clone()) }
-            },
-        }
-    }
-    // Never answer with the index of the whole site when that of the page could not be read.
-    let has_scoped: bool = found.any({ index => index.base_url == page_url })
-    if !has_scoped && scoped_too_large is .Some(problem) { fail problem.clone() }
-    if found.len() == 0 && root_too_large is .Some(problem) { fail problem.clone() }
-    if !has_scoped && rate_limited is .Some(url) { fail index_rate_limited(url) }
-    found
-}
-
-/// The best index for the page `url`, or `None` when there is none.
-/// @fails bskills.core.Diag `SKILLS_WELLKNOWN_INDEX_TOO_LARGE` or `SKILLS_WELLKNOWN_INDEX_RATE_LIMITED`.
-pub fn fetch_well_known_index(url: str, options: WellKnownOptions) -> Option<WellKnownIndex> needs { http.Client, std.sys.Env, std.tasks.Tasks } fails { bskills.core.Diag } {
-    let page: WellKnownPage = well_known_page(url) ?? return .None
-    let found: Vec<WellKnownIndex> = find_indexes(page, options)?
-    if found.len() == 0 { .None } else { .Some(found[0].clone()) }
-}
-
-priv fn legacy_directory_url(name: str, base_url: str, well_known_path: str) -> str {
-    "${without_final_slash(base_url)}/$well_known_path/$name"
-}
-
-/// The URL that names the skill in a lock file.
-pub fn well_known_entry_source_url(entry: WellKnownEntry) -> str {
-    match entry.location {
-        .Files { base_url, well_known_path, .. } => "${legacy_directory_url(entry.name, base_url, well_known_path)}/SKILL.md",
-        .Artifact { url, .. } => url.clone(),
-    }
-}
-
-/// The skill with `files`, or `None` when `SKILL.md` has no name or description.
-priv fn well_known_skill(content: str, entry: WellKnownEntry, move files: Vec<ArchiveFile>) -> Option<WellKnownSkill> {
-    let front: bskills.skills.Frontmatter = bskills.skills.parse_frontmatter(content) ?? return .None
-    let name: str = front.text("name") ?? return .None
-    let description: str = front.text("description") ?? return .None
-    .Some(WellKnownSkill {
-        name: bskills.skills.sanitize_metadata(name),
-        description: bskills.skills.sanitize_metadata(description),
-        content: content.clone(),
-        install_name: entry.name.clone(),
-        source_url: well_known_entry_source_url(entry),
-        metadata: match last_member(front.data, "metadata") {
-            .Some(value) => if value is .Object { .. } { value } else { .Null },
-            .None => .Null,
-        },
-        files,
-        entry: entry.clone(),
-    })
-}
-
-/// The body at `url` when the server answers with success and at most `max_bytes`, or else the HTTP
-/// status when there is one.
-priv fn fetch_well_known_file(url: str, headers: [(str, str)], max_bytes: u64) -> Result<http.ClientResponse, Option<u16>> needs { http.Client } {
-    let response: http.ClientResponse = try { fetch_url(url, headers, FILE_FETCH_TIMEOUT_MS, max_bytes)? } catch {
-        http.ClientError.Response { status, .. } => return .Err(if status >= 200 && status <= 299 { .None } else { .Some(status) }),
-        http.ClientError.Request { .. } => return .Err(.None),
-    }
-    if !response.is_ok() { return .Err(.Some(response.status)) }
-    if (declared_length(response) ?? 0) > max_bytes || response.body.len() > max_bytes { return .Err(.None) }
-    .Ok(response)
-}
-
-priv fn skill_md_file(content: str) -> ArchiveFile {
-    ArchiveFile { path: "SKILL.md", contents: std.bytes.of_str(content), executable: false }
-}
-
-/// Fetches only the `SKILL.md` of a version 0.1.0 entry.
-priv fn discover_legacy_skill(entry: WellKnownEntry, files: [str]) -> Option<DiscoveredWellKnownSkill> needs { http.Client } {
-    let content: str = match fetch_well_known_file(well_known_entry_source_url(entry), [], MAX_SKILL_MD_BYTES) {
-        .Ok(response) => decode_text(response.body.view_of()),
-        .Err(_) => return .None,
-    }
-    let skill: WellKnownSkill = well_known_skill(content, entry, [skill_md_file(content)]) ?? return .None
-    let unloaded: Vec<str> = [path.clone() for path in files if std.text.ascii_lower_str(path) != "skill.md"]
-    let file_paths: Vec<str> = ["SKILL.md"]
-    for path in unloaded { file_paths.push(path.clone()) }
-    .Some(DiscoveredWellKnownSkill { skill, file_paths, unloaded })
-}
-
-/// The skill with all its files.
-/// @fails bskills.core.Diag `SKILLS_WELLKNOWN_FILE_FETCH_FAILED` when one file cannot be fetched, or
-/// when all files together are too large.
-pub fn load_well_known_skill(discovered: DiscoveredWellKnownSkill) -> WellKnownSkill needs { http.Client, std.sys.Env, std.tasks.Tasks } fails { bskills.core.Diag } {
-    let skill: WellKnownSkill = discovered.skill.clone()
-    let directory: str = match skill.entry.location {
-        .Files { base_url, well_known_path, .. } => legacy_directory_url(skill.entry.name, base_url, well_known_path),
-        .Artifact { .. } => return skill,
-    }
-    let used = std.sync.Atomic.new(skill.content.len)
-    let fetched: Vec<Result<Vec<u8>, Option<u16>>> = bskills.utils.map_concurrent(discovered.unloaded, bskills.utils.http_concurrency(), { path: str =>
-        let left: u64 = MAX_WELL_KNOWN_UNPACKED_BYTES.saturating_sub(used.load(.SeqCst))
-        match fetch_well_known_file("$directory/$path", [], left) {
-            .Ok(response) => {
-                let size: u64 = response.body.len()
-                if used.fetch_add(size, .SeqCst) + size > MAX_WELL_KNOWN_UNPACKED_BYTES { return .Err(.None) }
-                .Ok(response.body)
-            },
-            .Err(status) => .Err(status),
-        }
-    })
-    for i in 0..fetched.len() {
-        let path: str = discovered.unloaded[i].clone()
-        match fetched[i] {
-            .Ok(contents) => skill.files.push(ArchiveFile { path, contents: contents.clone(), executable: false }),
-            .Err(status) => fail file_fetch_failed(skill.entry.name, path, status),
-        }
-    }
-    skill
-}
-
-/// A downloaded artifact and its SHA-256, written as in an index.
-priv struct Artifact {
-    priv content_type: str,
-    priv bytes: Vec<u8>,
-    priv digest: str,
-}
-
-priv fn sha256_digest(bytes: [u8]) -> str {
-    let hasher = std.crypto.Sha256.new()
-    hasher.update(bytes)
-    "sha256:${std.text.to_hex(hasher.finish().to_vec())}"
-}
-
-priv fn fetch_artifact(url: str, headers: [(str, str)]) -> Option<Artifact> needs { http.Client } {
-    match fetch_well_known_file(url, headers, MAX_WELL_KNOWN_UNPACKED_BYTES) {
-        .Ok(response) => .Some(Artifact {
-            content_type: response.headers.get("content-type") ?? "",
-            digest: sha256_digest(response.body.view_of()),
-            bytes: response.body,
-        }),
-        .Err(_) => .None,
-    }
-}
-
-/// Fetches a version 0.2.0 artifact. `None` when it cannot be fetched or read.
-/// @fails bskills.core.Diag `SKILLS_WELLKNOWN_DIGEST_MISMATCH` when it is not what the index promises.
-priv fn fetch_artifact_skill(entry: WellKnownEntry, url: str, digest: str, is_archive: bool) -> Option<WellKnownSkill> needs { http.Client } fails { bskills.core.Diag } {
-    let artifact: Artifact = fetch_artifact(url, []) ?? return .None
-    if artifact.digest != digest {
-        // Some CDNs keep serving an old compressed variant, so ask once for the plain one.
-        match fetch_artifact(url, [("Accept-Encoding", "identity")]) {
-            .Some(retry) => artifact = retry,
-            .None => (),
-        }
-        if artifact.digest != digest { fail digest_mismatch(entry.name, digest, artifact.digest) }
-    }
-    let files: Vec<ArchiveFile> = if is_archive {
-        read_well_known_archive(artifact.bytes.view_of(), url, artifact.content_type) ?? return .None
-    } else {
-        [ArchiveFile { path: "SKILL.md", contents: artifact.bytes, executable: false }]
-    }
-    let at: u64 = files.find_index({ file => file.path == "SKILL.md" }) ?? return .None
-    let content: str = decode_text(files[at].contents.view_of())
-    files[at].contents = std.bytes.of_str(content)
-    well_known_skill(content, entry, files)
-}
-
-priv fn read_well_known_archive(bytes: [u8], url: str, content_type: str) -> Vec<ArchiveFile> fails { bskills.core.Diag } {
-    let name: str = std.text.ascii_lower_str(url)
-    if content_type.contains("application/zip") || name.ends_with(".zip") || (bytes.len > 1 && bytes[0] == 'P' && bytes[1] == 'K') {
-        return read_zip_archive(bytes, ArchiveLimits { max_extracted_bytes: MAX_WELL_KNOWN_UNPACKED_BYTES, max_entries: MAX_WELL_KNOWN_FILES })?
-    }
-    if content_type.contains("application/gzip") || content_type.contains("application/x-gzip") || name.ends_with(".tar.gz") || name.ends_with(".tgz") || (bytes.len > 1 && bytes[0] == 0x1f && bytes[1] == 0x8b) {
-        return read_well_known_tar(bytes)?
-    }
-    fail bskills.core.diag("SKILLS_ARCHIVE_UNSUPPORTED_FORMAT", "Unsupported archive format")
-}
-
-priv fn discover_entry(entry: WellKnownEntry) -> Option<DiscoveredWellKnownSkill> needs { http.Client } fails { bskills.core.Diag } {
-    match entry.location {
-        .Files { files, .. } => discover_legacy_skill(entry, files),
-        .Artifact { url, digest, is_archive } => {
-            let skill: WellKnownSkill = fetch_artifact_skill(entry, url, digest, is_archive)? ?? return .None
-            let file_paths: Vec<str> = [file.path.clone() for file in skill.files]
-            .Some(DiscoveredWellKnownSkill { skill, file_paths, unloaded: [] })
-        },
-    }
-}
-
-/// The skill of one index entry with all its files, or `None` when it cannot be read.
-/// @fails bskills.core.Diag as [[load_well_known_skill]], or for an artifact with the wrong digest.
-pub fn fetch_well_known_entry(entry: WellKnownEntry) -> Option<WellKnownSkill> needs { http.Client, std.sys.Env, std.tasks.Tasks } fails { bskills.core.Diag } {
-    let discovered: DiscoveredWellKnownSkill = discover_entry(entry)? ?? return .None
-    .Some(load_well_known_skill(discovered)?)
-}
-
-/// The skill name in a URL that ends in `/.well-known/agent-skills/<name>`.
-priv fn named_well_known_skill(path: str) -> Option<str> {
-    let trimmed: str = without_final_slash(path)
-    for well_known_path in WELL_KNOWN_PATHS {
-        let marker: str = "/$well_known_path/"
-        let at: u64 = trimmed.rfind(marker) ?? continue
-        let name: str = trimmed[at + marker.len..trimmed.len].clone()
-        if name != "" && !name.contains("/") { return .Some(name) }
-    }
-    .None
-}
-
-/// The one skill that `url` stands for: the one it names, or the only one in the index.
-priv fn fetch_well_known_skill(url: str, options: WellKnownOptions) -> Option<WellKnownSkill> needs { http.Client, std.sys.Env, std.tasks.Tasks } fails { bskills.core.Diag } {
-    let page: WellKnownPage = well_known_page(url) ?? return .None
-    let named: Option<str> = named_well_known_skill(page.path)
-    if named == .Some("index.json") { named = .None }
-    for index in find_indexes(page, options)? {
-        let wanted: str = match named {
-            .Some(name) => name.clone(),
-            .None => if index.entries.len() == 1 { index.entries[0].name.clone() } else { continue },
-        }
-        let entry: WellKnownEntry = index.entries.find({ candidate => candidate.name == wanted }) ?? continue
-        if fetch_well_known_entry(entry)? is .Some(skill) { return .Some(skill) }
-    }
-    .None
+/// The skills that the page `url` publishes, with all their files.
+/// @fails bskills.core.Diag as [[discover_well_known_skills]] and [[load_well_known_skill]].
+pub fn fetch_all_well_known_skills(url: str, options: WellKnownOptions) -> Vec<WellKnownSkill> needs { http.Client, std.sys.Env, std.tasks.Tasks } fails { bskills.core.Diag } {
+    [load_well_known_skill(discovered)? for discovered in discover_well_known_skills(url, options)?]
 }
 
 /// The skills that the page `url` publishes, without the supporting files of version 0.1.0 entries.
 /// @fails bskills.core.Diag `SKILLS_WELLKNOWN_SCOPE_NOT_FOUND` when only the root of the site has
 /// skills, a wrong digest, or an index that is too large or rate limited.
 pub fn discover_well_known_skills(url: str, options: WellKnownOptions) -> Vec<DiscoveredWellKnownSkill> needs { http.Client, std.sys.Env, std.tasks.Tasks } fails { bskills.core.Diag } {
-    let page: WellKnownPage = well_known_page(url) ?? return []
-    let indexes: Vec<WellKnownIndex> = find_indexes(page, options)?
-    let with_internal: bool = options.include_internal || bskills.skills.should_install_internal_skills()
-    let skipped_root: bool = false
+    let page = parse_well_known_page(url) ?? return []
+    let indexes = find_indexes(page, options)?
+    let with_internal = options.include_internal || bskills.skills.should_install_internal_skills()
     for index in indexes {
-        if page.path != "" && index.base_url == page.root_url {
-            skipped_root = true
-            continue
-        }
-        let results: Vec<Result<Option<DiscoveredWellKnownSkill>, bskills.core.Diag>> = bskills.utils.map_concurrent(index.entries, bskills.utils.http_concurrency(), { entry: WellKnownEntry => try discover_entry(entry) })
+        if !index.place.is_scoped { continue }
+        let results = bskills.utils.map_concurrent(index.entries, bskills.utils.http_concurrency(), { entry: WellKnownEntry => try discover_entry(entry) })
         let skills: Vec<DiscoveredWellKnownSkill> = []
-        for result in results {
-            match result {
-                .Ok(.Some(discovered)) => {
-                    if with_internal || !bskills.skills.is_internal_skill(.Some(discovered.skill.metadata.clone())) { skills.push(discovered.clone()) }
-                },
-                .Ok(.None) => (),
-                .Err(problem) => fail problem.clone(),
-            }
+        for result in move results {
+            let .Some(found) = result? else { continue }
+            if with_internal || !bskills.skills.is_internal_skill(.Some(found.skill.metadata.clone())) { skills.push(found) }
         }
-        if skills.len() > 0 { return skills }
+        if !skills.is_empty() { return skills }
     }
-    if skipped_root { fail scope_not_found(page.path, page.root_url) }
+    if indexes.any({ index => !index.place.is_scoped }) { fail scope_not_found(page.path, page.root_url) }
     []
 }
 
-/// The skills that the page `url` publishes, with all their files.
-/// @fails bskills.core.Diag as [[discover_well_known_skills]] and [[load_well_known_skill]].
-pub fn fetch_all_well_known_skills(url: str, options: WellKnownOptions) -> Vec<WellKnownSkill> needs { http.Client, std.sys.Env, std.tasks.Tasks } fails { bskills.core.Diag } {
-    let skills: Vec<WellKnownSkill> = []
-    for discovered in discover_well_known_skills(url, options)? { skills.push(load_well_known_skill(discovered)?) }
-    skills
+/// The skill of one index entry with all its files, or `None` when it cannot be read.
+/// @fails bskills.core.Diag as [[load_well_known_skill]], or for an artifact with the wrong digest.
+pub fn fetch_well_known_entry(entry: WellKnownEntry) -> Option<WellKnownSkill> needs { http.Client, std.sys.Env, std.tasks.Tasks } fails { bskills.core.Diag } {
+    .Some(load_well_known_skill(discover_entry(entry)? ?? return .None)?)
 }
 
-/// Whether `url` can be a well-known source. Sites with their own kind of source cannot.
-priv fn is_well_known_url(url: str) -> bool {
-    if !url.starts_with("http://") && !url.starts_with("https://") { return false }
-    let parsed: std.url.Url = std.url.parse(url) ?? return false
-    parsed.host != "github.com" && parsed.host != "gitlab.com" && parsed.host != "huggingface.co"
+/// Fetches an artifact, or only the `SKILL.md` of a version 0.1.0 entry.
+priv fn discover_entry(entry: WellKnownEntry) -> Option<DiscoveredWellKnownSkill> needs { http.Client } fails { bskills.core.Diag } {
+    match entry.location {
+        .Files { files, .. } => {
+            let content = fetch_legacy_skill_md(entry) ?? return .None
+            let skill = well_known_skill(content, entry, [skill_md_file(content)]) ?? return .None
+            let unloaded = [path.clone() for path in files if !is_root_skill_md(path)]
+            let file_paths: Vec<str> = ["SKILL.md"]
+            file_paths.append_cloned(unloaded)
+            .Some(DiscoveredWellKnownSkill { skill, file_paths, unloaded })
+        },
+        .Artifact { url, digest, format } => {
+            let files = fetch_artifact_files(entry.name, url, digest, format)? ?? return .None
+            let at = files.find_index({ file => file.path == "SKILL.md" }) ?? return .None
+            let content = decode_text(files[at].contents)
+            files[at] = skill_md_file(content)
+            let skill = well_known_skill(content, entry, files) ?? return .None
+            .Some(DiscoveredWellKnownSkill { file_paths: [file.path.clone() for file in skill.files], skill, unloaded: [] })
+        },
+    }
+}
+
+priv fn skill_md_file(content: str) -> ArchiveFile { ArchiveFile { path: "SKILL.md", contents: std.bytes.of_str(content) } }
+
+/// The skill with `files`, or `None` when `SKILL.md` has no name or description.
+priv fn well_known_skill(content: str, entry: WellKnownEntry, move files: Vec<ArchiveFile>) -> Option<WellKnownSkill> {
+    let front = bskills.skills.parse_frontmatter(content) ?? return .None
+    let name = front.text("name") ?? return .None
+    let description = front.text("description") ?? return .None
+    let metadata = front.data.get("metadata") ?? .Null
+    .Some(WellKnownSkill {
+        name: bskills.skills.sanitize_metadata(name),
+        description: bskills.skills.sanitize_metadata(description),
+        content: content.clone(),
+        install_name: entry.name.clone(),
+        source_url: well_known_entry_source_url(entry),
+        metadata: if metadata is .Object { .. } { metadata } else { .Null },
+        files,
+        entry: entry.clone(),
+    })
+}
+
+/// The skill with all its files.
+/// @fails bskills.core.Diag `SKILLS_WELLKNOWN_FILE_FETCH_FAILED` as [[fetch_legacy_files]].
+pub fn load_well_known_skill(discovered: DiscoveredWellKnownSkill) -> WellKnownSkill needs { http.Client, std.sys.Env, std.tasks.Tasks } fails { bskills.core.Diag } {
+    let skill = discovered.skill.clone()
+    if skill.entry.location is .Files { base_url, well_known_path, .. } {
+        let directory = legacy_directory_url(skill.entry.name, base_url, well_known_path)
+        skill.files.append_move(fetch_legacy_files(skill.entry.name, directory, discovered.unloaded, skill.content.len())?)
+    }
+    skill
 }
 
 /// The host of `url` without `www.`, or `unknown`.
 pub fn well_known_source_identifier(url: str) -> str {
-    let parsed: std.url.Url = std.url.parse(url) ?? return "unknown"
-    if parsed.host.starts_with("www.") { parsed.host[4..parsed.host.len].clone() } else { parsed.host.clone() }
-}
-
-/// The URL of the `SKILL.md` or index that `url` stands for.
-priv fn well_known_raw_url(url: str) -> str {
-    if std.text.ascii_lower_str(url).ends_with("/skill.md") { return url.clone() }
-    let parsed: std.url.Url = std.url.parse(url) ?? return url.clone()
-    let path: str = without_final_slash(parsed.path)
-    let suffix: str = "index.json"
-    if named_well_known_skill(path) is .Some(name) {
-        suffix = "$name/SKILL.md"
-        let at: u64 = path.rfind("/.well-known/") ?? 0
-        path = path[0..at].clone()
-    }
-    "${parsed.origin()}$path/${WELL_KNOWN_PATHS[0]}/$suffix"
+    let parsed = std.url.parse(url) ?? return "unknown"
+    parsed.host.strip_prefix("www.") ?? parsed.host
 }
 
 /// A digest that changes when the skill does: the one in the index, or one over its files.
 pub fn compute_well_known_skill_digest(skill: WellKnownSkill) -> str {
-    let digest: str = text_member(skill.entry.index_entry, "digest")
-    if digest != "" { return digest }
-    let files: Vec<ArchiveFile> = skill.files.clone()
-    files.sort_by_key({ file => file.path.clone() })
+    let published = text_member(skill.entry.index_entry, "digest")
+    if published != "" { return published.to_owned() }
+    let order = [i for i in 0..skill.files.len()]
+    order.sort_by { a, b => skill.files[a].path.cmp(skill.files[b].path) }
     let hasher = std.crypto.Sha256.new()
-    for file in files {
-        hasher.update(file.path)
+    for i in order {
+        hasher.update(skill.files[i].path)
         hasher.update("\0")
-        hasher.update(file.contents)
+        hasher.update(skill.files[i].contents)
         hasher.update("\0")
     }
-    "sha256:${std.text.to_hex(hasher.finish().to_vec())}"
+    "sha256:${std.enc.hex_str(hasher.finish())}"
+}
+
+priv fn scope_not_found(scope_path: str, root_url: str) -> bskills.core.Diag {
+    bskills.core.diag("SKILLS_WELLKNOWN_SCOPE_NOT_FOUND", "No skills found for the scoped path '$scope_path' on $root_url. Not falling back to the root skills index because that would install every skill the host publishes. Check the URL, or run 'skills add $root_url' to install from the root index.")
 }

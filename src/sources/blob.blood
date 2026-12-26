@@ -1,7 +1,6 @@
 /// The fast way to install skills from GitHub.com without a clone: the tree from the GitHub API,
 /// each `SKILL.md` from raw.githubusercontent.com, and the files from a snapshot on skills.sh.
-/// Mirrors upstream's `src/sources/blob.ts`. Snapshots are untrusted, and every file must have the
-/// hash that the tree gives it.
+/// Snapshots are untrusted, and every file must have the hash that the tree gives it.
 namespace bskills.sources
 
 priv const DEFAULT_DOWNLOAD_URL: str = "https://skills.sh"
@@ -72,9 +71,9 @@ pub struct BlobInstall {
 
 /// `name` as skills.sh writes it in URLs.
 pub fn to_skill_slug(name: str) -> str {
-    let out: str = ""
+    let out = ""
     for c in std.text.chars(std.text.lower(name)) {
-        let is_separator: bool = c == '-' || c == '_' || std.text.is_whitespace(c)
+        let is_separator = c == '-' || c == '_' || std.text.is_whitespace(c)
         if is_separator {
             if out != "" && !out.ends_with("-") { out.push("-") }
         } else if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
@@ -89,23 +88,23 @@ pub fn to_skill_slug(name: str) -> str {
 /// @fails BlobUnavailable when the caller must clone.
 pub fn GitHubApi.find_blob_skills(mut api: GitHubApi, owner_repo: str, options: BlobOptions) -> BlobSource needs { http.Client, std.sys.Env, std.sys.Process, std.tasks.Tasks } fails { BlobUnavailable } {
     if options.git_ref is .Some(_) || !is_github_full_name(owner_repo) { fail BlobUnavailable {} }
-    let tree: RepoTree = api.fetch_repo_tree(owner_repo, .None, DEFAULT_GITHUB_HOST) ?? fail BlobUnavailable {
+    let tree = api.fetch_repo_tree(owner_repo, .None, DEFAULT_GITHUB_HOST) ?? fail BlobUnavailable {
         reason: .Some(if api.is_rate_limited { .RateLimited } else { .TreeUnavailable }),
     }
-    let filter_slug: str = to_skill_slug(options.skill_filter ?? "")
-    let paths: Vec<str> = find_skill_md_paths(tree, options.subpath, listed_containers(owner_repo, tree, options.subpath))
+    let filter_slug = to_skill_slug(options.skill_filter ?? "")
+    let paths = find_skill_md_paths(tree, options.subpath, listed_containers(owner_repo, tree, options.subpath))
     if filter_slug != "" {
-        let by_folder: Vec<str> = [path.clone() for path in paths if to_skill_slug(file_name(skill_folder(path))) == filter_slug]
+        let by_folder = [path.clone() for path in paths if to_skill_slug(file_name(skill_folder(path))) == filter_slug]
         if by_folder.len() > 0 { paths = by_folder }
     }
-    let contents: Vec<Option<str>> = bskills.utils.map_concurrent(paths, bskills.utils.http_concurrency(), { path: str => fetch_raw_content(owner_repo, tree.branch, path) })
+    let contents = bskills.utils.map_concurrent(paths, bskills.utils.http_concurrency(), { path: str => fetch_raw_content(owner_repo, tree.branch, path) })
 
     let hashes: Map<str, str> = Map.new()
     for entry in tree.entries { hashes.insert(entry.path.clone(), entry.sha.clone()) }
     let candidates: Vec<BlobCandidate> = []
-    let is_complete: bool = true
+    let is_complete = true
     for i in 0..paths.len() {
-        let content: str = contents[i].clone() ?? ""
+        let content = contents[i].clone() ?? ""
         if contents[i] is .None || hashes.lookup(paths[i]) != .Some(git_blob_sha(content)) { is_complete = false }
         if blob_candidate(content, paths[i], options.include_internal) is .Some(candidate) { candidates.push(candidate) }
     }
@@ -115,21 +114,21 @@ pub fn GitHubApi.find_blob_skills(mut api: GitHubApi, owner_repo: str, options: 
 
 /// The folders that the `skills.sh.json` of the repository lists.
 priv fn listed_containers(owner_repo: str, tree: RepoTree, subpath: str) -> Vec<str> needs { http.Client } {
-    let base: str = subpath.clone()
+    let base = subpath.clone()
     while base.ends_with("/") { base = without_final_slash(base) }
-    let config_path: str = if base == "" { SKILLS_SH_CONFIG_FILE } else { "$base/$SKILLS_SH_CONFIG_FILE" }
+    let config_path = if base == "" { SKILLS_SH_CONFIG_FILE } else { "$base/$SKILLS_SH_CONFIG_FILE" }
     if !(tree.entries.any({ entry => entry.kind is .Blob && entry.path == config_path })) { return [] }
     parse_skills_sh_paths(fetch_raw_content(owner_repo, tree.branch, config_path) ?? return [])
 }
 
 priv fn blob_candidate(content: str, repo_path: str, include_internal: bool) -> Option<BlobCandidate> {
-    let front: bskills.skills.Frontmatter = bskills.skills.parse_frontmatter(content) ?? return .None
-    let name: str = front.text("name") ?? ""
-    let description: str = front.text("description") ?? ""
+    let front = bskills.skills.parse_frontmatter(content) ?? return .None
+    let name = front.text("name") ?? ""
+    let description = front.text("description") ?? ""
     if name == "" || description == "" { return .None }
-    let internal: bool = bskills.skills.is_internal_skill(last_member(front.data, "metadata"))
+    let internal = bskills.skills.is_internal_skill((try front.data.get("metadata")).ok())
     if internal && !include_internal { return .None }
-    let clean_name: str = bskills.skills.sanitize_metadata(name)
+    let clean_name = bskills.skills.sanitize_metadata(name)
     .Some(BlobCandidate {
         slug: to_skill_slug(clean_name),
         repo_path: repo_path.clone(),
@@ -145,7 +144,7 @@ priv fn blob_candidate(content: str, repo_path: str, include_internal: bool) -> 
 
 /// The places of the skills with the name that the user asked for, or of all of them when none has it.
 pub fn BlobSource.default_choice(source: BlobSource) -> Vec<u64> {
-    let named: Vec<u64> = [i for i in 0..source.candidates.len() if source.filter_slug != "" && source.candidates[i].slug == source.filter_slug]
+    let named = [i for i in 0..source.candidates.len() if source.filter_slug != "" && source.candidates[i].slug == source.filter_slug]
     if named.len() > 0 { named } else { [i for i in 0..source.candidates.len()] }
 }
 
@@ -169,31 +168,31 @@ priv fn snapshot_url(download_base: str, source: str, slug: str) -> str {
 }
 
 priv fn fetch_snapshot(url: str) -> Option<Vec<bskills.agents.SkillFile>> needs { http.Client } {
-    let response: http.ClientResponse = fetch_url(url, [], GITHUB_FETCH_TIMEOUT_MS, MAX_SNAPSHOT_BYTES) ?? return .None
+    let response = fetch_url(url, [], GITHUB_FETCH_TIMEOUT_MS, MAX_SNAPSHOT_BYTES) ?? return .None
     if !response.is_ok() { return .None }
-    let snapshot: SnapshotResponse = std.json.decode_bytes<SnapshotResponse>(response.body.view_of()) ?? return .None
+    let snapshot = std.json.decode_bytes<SnapshotResponse>(response.body.view_of()) ?? return .None
     .Some([bskills.agents.SkillFile { path: file.path.clone(), contents: std.bytes.of_str(file.contents) } for file in snapshot.files])
 }
 
 /// The files of the skill at `repo_path` from its snapshot, or `None` when they are not exactly the
 /// files in `tree`. A skill at the root is only its `SKILL.md`.
 priv fn verified_files(tree: RepoTree, repo_path: str, snapshot: [bskills.agents.SkillFile]) -> Option<Vec<bskills.agents.SkillFile>> {
-    let folder: str = skill_folder(repo_path)
-    let prefix: str = if folder == "" { "" } else { "$folder/" }
-    let files: Vec<bskills.agents.SkillFile> = [file.clone() for file in snapshot if folder != "" || std.text.ascii_lower_str(file.path) == "skill.md"]
+    let folder = skill_folder(repo_path)
+    let prefix = if folder == "" { "" } else { "$folder/" }
+    let files = [file.clone() for file in snapshot if folder != "" || std.text.ascii_lower_str(file.path) == "skill.md"]
     let provided: Map<str, bool> = Map.new()
     for file in files { provided.insert(file.path.clone(), true) }
 
     let blobs: Map<str, RepoTreeEntry> = Map.new()
     for entry in tree.entries {
         if !(entry.kind is .Blob) || !entry.path.starts_with(prefix) { continue }
-        let path: str = entry.path[prefix.len..entry.path.len].clone()
-        let is_required: bool = if folder == "" { path == repo_path } else { !bskills.skills.is_excluded_path(path) }
+        let path = entry.path[prefix.len..entry.path.len].clone()
+        let is_required = if folder == "" { path == repo_path } else { !bskills.skills.is_excluded_path(path) }
         if is_required && !provided.contains(path) { return .None }
         blobs.insert(path, entry.clone())
     }
     for i in 0..files.len() {
-        let entry: RepoTreeEntry = blobs.lookup(files[i].path) ?? return .None
+        let entry = blobs.lookup(files[i].path) ?? return .None
         if entry.sha != git_blob_sha(std.text.from_utf8_lossy(files[i].contents.view_of())) { return .None }
         // Snapshots do not say which files are programs.
         files[i].executable = entry.mode == "100755"
@@ -204,18 +203,18 @@ priv fn verified_files(tree: RepoTree, repo_path: str, snapshot: [bskills.agents
 /// Downloads the `chosen` candidates, given by place. All of them must match the tree.
 /// @fails BlobUnavailable when the caller must clone. There is never a part of an install.
 pub fn GitHubApi.download_blob_skills(mut api: GitHubApi, source: BlobSource, chosen: [u64]) -> BlobInstall needs { http.Client, std.sys.Env, std.sys.Process, std.tasks.Tasks } fails { BlobUnavailable } {
-    let configured: str = std.sys.Env.var("SKILLS_DOWNLOAD_URL") ?? ""
-    let download_base: str = if configured == "" { DEFAULT_DOWNLOAD_URL } else { configured }
-    let repo: str = std.text.lower(source.owner_repo)
-    let urls: Vec<str> = [snapshot_url(download_base, repo, source.candidates[i].slug) for i in chosen]
-    let snapshots: Vec<Option<Vec<bskills.agents.SkillFile>>> = bskills.utils.map_concurrent(urls, bskills.utils.http_concurrency(), { url: str => fetch_snapshot(url) })
+    let configured = std.sys.Env.var("SKILLS_DOWNLOAD_URL") ?? ""
+    let download_base = if configured == "" { DEFAULT_DOWNLOAD_URL } else { configured }
+    let repo = std.text.lower(source.owner_repo)
+    let urls = [snapshot_url(download_base, repo, source.candidates[i].slug) for i in chosen]
+    let snapshots = bskills.utils.map_concurrent(urls, bskills.utils.http_concurrency(), { url: str => fetch_snapshot(url) })
 
     let skills: Vec<BlobSkill> = []
     for i in 0..chosen.len() {
-        let candidate: BlobCandidate = source.candidates[chosen[i]].clone()
-        let snapshot: Vec<bskills.agents.SkillFile> = snapshots[i].clone() ?? fail BlobUnavailable {}
-        let files: Vec<bskills.agents.SkillFile> = verified_files(source.tree, candidate.repo_path, snapshot) ?? fail BlobUnavailable {}
-        let hashed: Vec<bskills.skills.HashedFile> = [bskills.skills.HashedFile { path: file.path.clone(), content: file.contents.clone() } for file in files if !bskills.skills.is_excluded_path(file.path)]
+        let candidate = source.candidates[chosen[i]].clone()
+        let snapshot = snapshots[i].clone() ?? fail BlobUnavailable {}
+        let files = verified_files(source.tree, candidate.repo_path, snapshot) ?? fail BlobUnavailable {}
+        let hashed = [bskills.skills.HashedFile { path: file.path.clone(), content: file.contents.clone() } for file in files if !bskills.skills.is_excluded_path(file.path)]
         skills.push(BlobSkill { skill: candidate.skill, repo_path: candidate.repo_path, files, snapshot_hash: bskills.skills.hash_skill_files(hashed) })
     }
     BlobInstall { skills, tree: source.tree.clone(), commit: api.fetch_tree_commit(source.owner_repo, source.tree, DEFAULT_GITHUB_HOST) }
@@ -224,6 +223,6 @@ pub fn GitHubApi.download_blob_skills(mut api: GitHubApi, source: BlobSource, ch
 /// Finds and downloads the skills that `options` ask for.
 /// @fails BlobUnavailable when the caller must clone.
 pub fn GitHubApi.try_blob_install(mut api: GitHubApi, owner_repo: str, options: BlobOptions) -> BlobInstall needs { http.Client, std.sys.Env, std.sys.Process, std.tasks.Tasks } fails { BlobUnavailable } {
-    let source: BlobSource = api.find_blob_skills(owner_repo, options)?
+    let source = api.find_blob_skills(owner_repo, options)?
     api.download_blob_skills(source, source.default_choice())?
 }
