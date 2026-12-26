@@ -30,10 +30,23 @@ test "opt-out variables turn events off, and win over the setting" {
             assert tracked_count([(name.clone(), value.clone())], .Some(true))? == 0
         }
         for value in ["", "0", "false", " False "] {
-            assert tracked_count([(name.clone(), value.clone())], .None)? == 1
+            assert tracked_count([(name.clone(), value.clone())], .Some(true))? == 1
         }
     }
     assert tracked_count([], .Some(false))? == 0
+}
+
+test "no event is sent until the setting turns telemetry on" {
+    assert tracked_count([], .None)? == 0
+    assert tracked_count([], .Some(true))? == 1
+}
+
+test "saying nothing about telemetry is no refusal, so audits still run" {
+    provide { std.sys.Env.Empty } {
+        assert !Telemetry {}.is_refused()
+        assert Telemetry { configured: .Some(false) }.is_refused()
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("DO_NOT_TRACK", "1")])?) } { assert Telemetry { configured: .Some(true) }.is_refused() }
 }
 
 test "events carry upstream's parameter names" {
@@ -59,7 +72,7 @@ test "events carry upstream's parameter names" {
 test "every request gives up at the flush timeout, and a failure breaks nothing" {
     let failing = http.ClientStubConfig.empty().with_route(http.StubRoute.err(.Get, .Any, .Transport { detail: "down" }))
     provide { std.sys.Env.Empty, http.Client.Stub(move failing) } {
-        let telemetry = Telemetry {}
+        let telemetry = Telemetry { configured: .Some(true) }
         telemetry.track(install_event())
         telemetry.track(install_event())
         let requests = telemetry_requests(telemetry, 10)

@@ -388,3 +388,9 @@ test "preserves every key across concurrent setConfigValue calls" {
         assert loaded.config == (SkillsConfig { mode: .Some(.Copy), lockfile: .Some(false), full_depth: .Some(true), duplicates: .Some(.Error) })
     }
 }
+
+test "telemetry is off until the setting turns it on, and audits are on" {
+    assert bskills.lock.stringify_lock(effective_config_value(SkillsConfig { }, .Telemetry)) == "false"
+    assert bskills.lock.stringify_lock(effective_config_value(SkillsConfig { telemetry: .Some(true) }, .Telemetry)) == "true"
+    assert bskills.lock.stringify_lock(effective_config_value(SkillsConfig { }, .AuditEnabled)) == "true"
+}

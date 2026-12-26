@@ -21,8 +21,8 @@ priv const GLOBAL_HEAD: str = """
     # Default scope for commands: project | global
     # scope: global
 
-    # Send anonymous usage telemetry: true | false
-    # telemetry: true
+    # Send anonymous usage telemetry to skills.sh: true | false
+    # telemetry: false
     """
 
 priv const PROJECT_HEAD: str = """

@@ -82,13 +82,14 @@ priv struct AuditDetails {
 }
 
 /// Whether audits may be read. `--audit` wins over the opt-out variables, and they win over the
-/// `audit` setting. Without a setting, audits follow telemetry.
+/// `audit` setting. Without a setting, audits run unless the user refused telemetry: an audit request
+/// names the skills that are installed.
 pub fn is_audit_enabled(policy: bskills.config.RuntimePolicy, telemetry: bskills.utils.Telemetry) -> bool needs { std.sys.Env } {
     if policy.audit_forced { return true }
     match policy.audit_enabled {
         .Some(true) => !bskills.utils.is_telemetry_env_opted_out(),
         .Some(false) => false,
-        .None => telemetry.is_enabled(),
+        .None => !telemetry.is_refused(),
     }
 }
 

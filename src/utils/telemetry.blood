@@ -60,9 +60,16 @@ pub fn is_telemetry_env_opted_out() -> bool needs { std.sys.Env } {
     is_opt_out("DISABLE_TELEMETRY") || is_opt_out("DO_NOT_TRACK")
 }
 
-/// Whether events may be sent. The environment wins over the setting.
+/// Whether events may be sent: only when the `telemetry` setting is on. The environment wins over it.
+/// Upstream sends events unless the user opts out. bskills is not upstream's program, so it asks first.
 pub fn Telemetry.is_enabled(t: Telemetry) -> bool needs { std.sys.Env } {
-    !is_telemetry_env_opted_out() && (t.configured ?? true)
+    !is_telemetry_env_opted_out() && (t.configured ?? false)
+}
+
+/// Whether the user said no to telemetry, in the environment or with the setting. Not saying
+/// anything is no refusal.
+pub fn Telemetry.is_refused(t: Telemetry) -> bool needs { std.sys.Env } {
+    is_telemetry_env_opted_out() || t.configured == .Some(false)
 }
 
 priv fn push_optional(mut query: str, key: str, value: Option<str>) {
