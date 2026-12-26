@@ -1,0 +1,89 @@
+/// Settings as the JSON values that `bskills config` prints.
+namespace bskills.config
+
+/// The value of the key path `key` as set, for printing; `.None` when it is not set.
+pub fn raw_config_value(config: SkillsConfig, key: str) -> Option<std.json.Value> {
+    let audit = config.audit.clone() ?? AuditConfig { }
+    let git = config.git ?? GitConfig { }
+    let agents = config.agents.clone() ?? AgentsConfig { }
+    match key {
+        "scope" => choice_value(config.scope, SCOPE_NAMES),
+        "telemetry" => bool_value(config.telemetry),
+        "mode" => choice_value(config.mode, MODE_NAMES),
+        "lockfile" => bool_value(config.lockfile),
+        "gitignore" => match config.gitignore {
+            .Some(.Auto) => .Some(bskills.lock.json_text("auto")),
+            .Some(.Always) => .Some(bskills.lock.json_text("always")),
+            .Some(.Never) => .Some(.Bool(false)),
+            .None => .None,
+        },
+        "audit" => audit_value(audit),
+        "audit.enabled" => bool_value(audit.enabled),
+        "audit.exclude" => texts_value(audit.exclude),
+        "fullDepth" => bool_value(config.full_depth),
+        "includeInternal" => bool_value(config.include_internal),
+        "exclude" => texts_value(config.exclude),
+        "duplicates" => choice_value(config.duplicates, DUPLICATES_NAMES),
+        "symlinks" => choice_value(config.symlinks, SYMLINKS_NAMES),
+        "git.submodules" => choice_value(git.submodules, SUBMODULES_NAMES),
+        "git.minimumAge" => .Some(std.json.Value.from_u64(git.minimum_age?)),
+        "git.verifiedOnly" => bool_value(git.verified_only),
+        "agents.include" => texts_value(agents.include),
+        "agents.exclude" => texts_value(agents.exclude),
+        "agents.default" => texts_value(agents.default),
+        "wellKnown.maxIndexSize" => config.max_index_size.clone(),
+        _ => .None,
+    }
+}
+
+/// The value of the key path `key`, or its default; `.None` for an unknown key.
+pub fn effective_config_value(config: SkillsConfig, key: str) -> Option<std.json.Value> {
+    if key == "git.verifiedOnly" { return .Some(.Bool(requires_verified_commit(config.git ?? GitConfig { }))) }
+    if key == "audit" {
+        let audit = config.audit.clone() ?? AuditConfig { }
+        audit.enabled = .Some(audit.enabled ?? true)
+        if audit.exclude == .Some([]) { audit.exclude = .None }
+        return audit_value(audit)
+    }
+    if raw_config_value(config, key) is .Some(value) { return .Some(value.clone()) }
+    match key {
+        "scope" => .Some(bskills.lock.json_text("project")),
+        "mode" | "gitignore" => .Some(bskills.lock.json_text("auto")),
+        "telemetry" | "lockfile" | "audit.enabled" => .Some(.Bool(true)),
+        "fullDepth" | "includeInternal" => .Some(.Bool(false)),
+        "duplicates" => .Some(bskills.lock.json_text("first")),
+        "symlinks" => .Some(bskills.lock.json_text("follow")),
+        "git.submodules" => .Some(bskills.lock.json_text("same-host")),
+        "git.minimumAge" => .Some(std.json.Value.from_u64(0)),
+        "wellKnown.maxIndexSize" => .Some(bskills.lock.json_text("1MiB")),
+        "exclude" | "audit.exclude" | "agents.include" | "agents.exclude" | "agents.default" => .Some(texts_list([])),
+        _ => .None,
+    }
+}
+
+priv fn choice_value<T: std.Copy + std.Eq>(value: Option<T>, names: [(str, T)]) -> Option<std.json.Value> {
+    if value is .Some(choice) { .Some(bskills.lock.json_text(name_of(names, choice))) } else { .None }
+}
+
+priv fn bool_value(value: Option<bool>) -> Option<std.json.Value> {
+    if value is .Some(on) { .Some(.Bool(on)) } else { .None }
+}
+
+priv fn texts_value(value: Option<Vec<str>>) -> Option<std.json.Value> {
+    if value is .Some(texts) { .Some(texts_list(texts)) } else { .None }
+}
+
+priv fn texts_list(texts: [str]) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new()
+    for text in texts { items.push(bskills.lock.json_text(text)) }
+    .List(move items)
+}
+
+/// `audit` as a boolean when only `enabled` is set, else as an object.
+priv fn audit_value(audit: AuditConfig) -> Option<std.json.Value> {
+    let .Some(exclude) = texts_value(audit.exclude) else { return bool_value(audit.enabled) }
+    let object = bskills.lock.empty_object()
+    if audit.enabled is .Some(on) { bskills.lock.set_member(mut object, "enabled", .Bool(on)) }
+    bskills.lock.set_member(mut object, "exclude", move exclude)
+    .Some(move object)
+}

@@ -13,13 +13,13 @@ priv const MAX_INDEX_SIZE_EXPECTED: str = "a positive byte size up to 64MiB (e.g
 /// neither, not positive, or above `MAX_WELLKNOWN_INDEX_BYTES`.
 pub fn parse_well_known_max_index_bytes(value: std.json.Value) -> Option<u64> {
     match value {
-        .Number { value: number } => index_bytes(std.num.parse_f64(number.text) ?? 0.0, true),
-        .Str { value: text } => {
-            let size = std.text.trim(text)
+        .Number(number) => index_bytes(std.num.parse_f64(number.text) ?? 0.0, true),
+        .Str(text) => {
+            let size = text.trim()
             let split = number_length(size)
             if split == 0 { return .None }
-            let amount = std.num.parse_f64(size[0..split]) ?? 0.0
-            let unit = std.text.ascii_lower_str(std.text.trim(size[split..size.len()]))
+            let amount = std.num.parse_f64(size[..split]) ?? 0.0
+            let unit = std.text.ascii_lower_str(size[split..].trim())
             let .Some(scale) = unit_bytes(unit) else { return .None }
             index_bytes(amount * scale, scale == 1.0)
         },
@@ -37,7 +37,7 @@ priv fn number_length(text: str) -> u64 {
 
 priv fn digits_from(text: str, start: u64) -> u64 {
     let at = start
-    while at < text.len() && text.byte(at) >= '0' && text.byte(at) <= '9' { at += 1 }
+    while at < text.len() && std.text.is_ascii_digit(text.byte(at)) { at += 1 }
     at
 }
 

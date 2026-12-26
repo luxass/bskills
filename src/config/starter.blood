@@ -1,94 +1,84 @@
 /// The commented file that `bskills config init` writes.
 namespace bskills.config
 
-/// The global file, after the line that names the schema.
-priv const GLOBAL_STARTER_LINES: [str; 41] = [
-    "# Global skills CLI configuration",
-    "# Project settings take precedence for each key.",
-    "# Only the global config can set scope, telemetry, audit and git.",
-    "",
-    "# Default scope for commands: project | global",
-    "# scope: global",
-    "",
-    "# Send anonymous usage telemetry: true | false",
-    "# telemetry: true",
-    "",
-    "# Install method: auto | symlink | copy",
-    "# mode: auto",
-    "",
-    "# Manage .gitignore entries for project skills: auto | always | false",
-    "# gitignore: auto",
-    "",
-    "# Security audit checks: true | false | { enabled, exclude }",
-    "# audit:",
-    "#   enabled: true",
-    "#   exclude:",
-    "#     - owner/repo",
-    "",
-    "# Skill names or glob patterns to skip when installing",
-    "# exclude: []",
-    "",
-    "# Git clone settings",
-    "# git:",
-    "#   submodules: same-host   # same-host | all",
-    "#   minimumAge: 0           # minutes, enables verification when positive",
-    "#   verifiedOnly: true      # require GitHub-verified commits",
-    "",
-    "# Target agent rules",
-    "# agents:",
-    "#   include: [claude-code, codex]",
-    "#   exclude: []",
-    "#   default: [claude-code]",
-    "",
-    "# Well-known discovery endpoints (default: 1MiB, max: 64MiB)",
-    "# wellKnown:",
-    "#   maxIndexSize: 1MiB",
-    "",
-]
-
-/// The project file, after the line that names the schema.
-priv const LOCAL_STARTER_LINES: [str; 29] = [
-    "# Project skills CLI configuration",
-    "# Set scope, telemetry, audit and git in the global config only.",
-    "",
-    "# Install method: auto | symlink | copy",
-    "# mode: auto",
-    "",
-    "# Update skills-lock.json on install/remove: true | false",
-    "# lockfile: true",
-    "",
-    "# Manage .gitignore entries for project skills: auto | always | false",
-    "# gitignore: auto",
-    "",
-    "# Strictness & discovery",
-    "# fullDepth: false",
-    "# includeInternal: false",
-    "# exclude: []",
-    "# duplicates: first   # first | error",
-    "# symlinks: follow    # follow | reject",
-    "",
-    "# Target agent rules",
-    "# agents:",
-    "#   include: [claude-code, codex]",
-    "#   exclude: []",
-    "#   default: [claude-code]",
-    "",
-    "# Well-known discovery endpoints (default: 1MiB, max: 64MiB)",
-    "# wellKnown:",
-    "#   maxIndexSize: 1MiB",
-    "",
-]
+/// A config file with every setting explained and commented out.
+pub fn starter_config(scope: Scope) -> str {
+    let sections: Vec<str> = match scope {
+        .Global => [GLOBAL_HEAD, PLACEMENT, GITIGNORE, GLOBAL_POLICIES, AGENTS_AND_WELL_KNOWN],
+        .Project => [PROJECT_HEAD, PLACEMENT, LOCKFILE, GITIGNORE, DISCOVERY, AGENTS_AND_WELL_KNOWN],
+    }
+    "${schema_line()}\n${std.text.join(sections, "\n\n")}\n"
+}
 
 /// The line that tells editors which schema a config file has.
 priv fn schema_line() -> str { "# yaml-language-server: $$schema=${CONFIG_SCHEMA_URL}" }
 
-/// A config file with every setting explained and commented out.
-pub fn starter_config(scope: Scope) -> str {
-    let lines: Vec<str> = [schema_line()]
-    if scope is .Global {
-        for line in GLOBAL_STARTER_LINES { lines.push(line.clone()) }
-    } else {
-        for line in LOCAL_STARTER_LINES { lines.push(line.clone()) }
-    }
-    std.text.join(lines, "\n")
-}
+priv const GLOBAL_HEAD: str = """
+    # Global skills CLI configuration
+    # Project settings take precedence for each key.
+    # Only the global config can set scope, telemetry, audit and git.
+
+    # Default scope for commands: project | global
+    # scope: global
+
+    # Send anonymous usage telemetry: true | false
+    # telemetry: true
+    """
+
+priv const PROJECT_HEAD: str = """
+    # Project skills CLI configuration
+    # Set scope, telemetry, audit and git in the global config only.
+    """
+
+priv const PLACEMENT: str = """
+    # Install method: auto | symlink | copy
+    # mode: auto
+    """
+
+priv const LOCKFILE: str = """
+    # Update skills-lock.json on install/remove: true | false
+    # lockfile: true
+    """
+
+priv const GITIGNORE: str = """
+    # Manage .gitignore entries for project skills: auto | always | false
+    # gitignore: auto
+    """
+
+priv const GLOBAL_POLICIES: str = """
+    # Security audit checks: true | false | { enabled, exclude }
+    # audit:
+    #   enabled: true
+    #   exclude:
+    #     - owner/repo
+
+    # Skill names or glob patterns to skip when installing
+    # exclude: []
+
+    # Git clone settings
+    # git:
+    #   submodules: same-host   # same-host | all
+    #   minimumAge: 0           # minutes, enables verification when positive
+    #   verifiedOnly: true      # require GitHub-verified commits
+    """
+
+priv const DISCOVERY: str = """
+    # Strictness & discovery
+    # fullDepth: false
+    # includeInternal: false
+    # exclude: []
+    # duplicates: first   # first | error
+    # symlinks: follow    # follow | reject
+    """
+
+priv const AGENTS_AND_WELL_KNOWN: str = """
+    # Target agent rules
+    # agents:
+    #   include: [claude-code, codex]
+    #   exclude: []
+    #   default: [claude-code]
+
+    # Well-known discovery endpoints (default: 1MiB, max: 64MiB)
+    # wellKnown:
+    #   maxIndexSize: 1MiB
+    """

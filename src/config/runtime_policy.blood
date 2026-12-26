@@ -22,19 +22,23 @@ pub fn runtime_policy(config: SkillsConfig, no_telemetry: bool, audit: Option<bo
     let settings = config.audit.clone() ?? AuditConfig { }
     let git = config.git ?? GitConfig { }
     let telemetry: Option<bool> = if no_telemetry { .Some(false) } else { config.telemetry }
-    let audit_enabled: Option<bool> = if audit is .Some(_) { audit } else if settings != (AuditConfig { }) {
+    let audit_enabled: Option<bool> = if audit is .Some(_) {
+        audit
+    } else if settings != (AuditConfig { }) {
         .Some(settings.enabled ?? true)
     } else if telemetry == .Some(false) {
         // Turning telemetry off in the config must not turn audits off.
         .Some(true)
-    } else { .None }
+    } else {
+        .None
+    }
     RuntimePolicy {
         telemetry,
         audit_enabled,
         audit_forced: audit == .Some(true),
         audit_exclude: settings.exclude.clone() ?? [],
         submodules: git.submodules ?? .SameHost,
-        git: git,
+        git,
         max_index_bytes: parse_well_known_max_index_bytes(config.max_index_size.clone() ?? .Null) ?? DEFAULT_MAX_INDEX_BYTES,
     }
 }

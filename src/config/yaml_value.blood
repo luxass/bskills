@@ -55,7 +55,7 @@ priv fn yaml_node_value(doc: yaml.Doc, id: yaml.NodeId, mut aliases_left: u64) -
                 items.push(move value)
                 next = doc.next_child(id, item)
             }
-            .Some(.List { items: move items })
+            .Some(.List(move items))
         },
         _ => .Some(yaml_scalar_value(doc, id)),
     }
@@ -63,10 +63,10 @@ priv fn yaml_node_value(doc: yaml.Doc, id: yaml.NodeId, mut aliases_left: u64) -
 
 priv fn yaml_scalar_value(doc: yaml.Doc, id: yaml.NodeId) -> std.json.Value {
     if doc.is_null(id) { return .Null }
-    if doc.as_bool(id) is .Some(on) { return .Bool { value: on } }
+    if doc.as_bool(id) is .Some(on) { return .Bool(on) }
     if doc.as_i64(id) is .Some(number) { return json_number("${number}") }
     if doc.as_f64(id) is .Some(number) { return json_number("${number}") }
     bskills.lock.json_text(doc.as_str(id) ?? "")
 }
 
-priv fn json_number(text: str) -> std.json.Value { .Number { value: std.json.Number { text: text.clone() } } }
+priv fn json_number(move text: str) -> std.json.Value { .Number(std.json.Number { text: move text }) }

@@ -1,0 +1,142 @@
+/// The settings a config file may hold.
+namespace bskills.config
+
+@derive(Eq)
+pub struct AuditConfig {
+    pub enabled: Option<bool> = .None,
+    /// Sources, `owner/repo` or `owner/repo@skill`, that need no audit.
+    pub exclude: Option<Vec<str>> = .None,
+}
+
+@derive(Eq, Copy)
+pub struct GitConfig {
+    pub submodules: Option<SubmodulesPolicy> = .None,
+    /// The least age of a commit, in minutes.
+    pub minimum_age: Option<u64> = .None,
+    pub verified_only: Option<bool> = .None,
+}
+
+@derive(Eq)
+pub struct AgentsConfig {
+    pub include: Option<Vec<str>> = .None,
+    pub exclude: Option<Vec<str>> = .None,
+    /// The targets when a command names none.
+    pub default: Option<Vec<str>> = .None,
+}
+
+/// The settings of one config file, or of all layers merged. `.None` means not set.
+@derive(Eq)
+pub struct SkillsConfig {
+    pub scope: Option<Scope> = .None,
+    pub telemetry: Option<bool> = .None,
+    pub mode: Option<PlacementMode> = .None,
+    pub lockfile: Option<bool> = .None,
+    pub gitignore: Option<bskills.utils.GitignoreMode> = .None,
+    pub audit: Option<AuditConfig> = .None,
+    pub full_depth: Option<bool> = .None,
+    pub include_internal: Option<bool> = .None,
+    pub exclude: Option<Vec<str>> = .None,
+    pub duplicates: Option<DuplicatesPolicy> = .None,
+    pub symlinks: Option<SymlinksPolicy> = .None,
+    pub git: Option<GitConfig> = .None,
+    pub agents: Option<AgentsConfig> = .None,
+    /// `wellKnown.maxIndexSize` as written: a number of bytes, or a text such as `8MiB`.
+    pub max_index_size: Option<std.json.Value> = .None,
+}
+
+/// Where commands act by default.
+@derive(Eq, Show, Copy)
+pub enum Scope { Project, Global }
+
+/// How skills are placed. `Auto` links to one shared copy when agents use several folders.
+@derive(Eq, Show, Copy)
+pub enum PlacementMode { Auto, Symlink, Copy }
+
+/// What happens when a source has two skills of one name.
+@derive(Eq, Show, Copy)
+pub enum DuplicatesPolicy { First, Error }
+
+/// What happens with symlinks inside a skill.
+@derive(Eq, Show, Copy)
+pub enum SymlinksPolicy { Follow, Reject }
+
+/// Which submodules a clone fetches. One on another host would get the user's git credentials.
+@derive(Eq, Show, Copy)
+pub enum SubmodulesPolicy { SameHost, All }
+
+/// How config files write the values of a setting.
+priv const SCOPE_NAMES: [(str, Scope); 2] = [("project", .Project), ("global", .Global)]
+priv const MODE_NAMES: [(str, PlacementMode); 3] = [("auto", .Auto), ("symlink", .Symlink), ("copy", .Copy)]
+priv const DUPLICATES_NAMES: [(str, DuplicatesPolicy); 2] = [("first", .First), ("error", .Error)]
+priv const SYMLINKS_NAMES: [(str, SymlinksPolicy); 2] = [("follow", .Follow), ("reject", .Reject)]
+priv const SUBMODULES_NAMES: [(str, SubmodulesPolicy); 2] = [("same-host", .SameHost), ("all", .All)]
+
+/// The value that `names` calls `text`.
+priv fn value_named<T: std.Copy>(names: [(str, T)], text: str) -> Option<T> {
+    for named in names {
+        if named.0 == text { return .Some(named.1) }
+    }
+    .None
+}
+
+priv fn name_of<T: std.Copy + std.Eq>(names: [(str, T)], value: T) -> str {
+    for named in names {
+        if named.1 == value { return named.0.clone() }
+    }
+    ""
+}
+
+/// The names for a message: `'a' or 'b'`, or `'a', 'b', or 'c'`.
+priv fn expected_name<T: std.Copy>(names: [(str, T)]) -> str {
+    let quoted = ["'${named.0}'" for named in names]
+    let last = quoted.len() - 1
+    let comma = if last > 1 { "," } else { "" }
+    "${std.text.join(quoted[..last].to_vec(), ", ")}${comma} or ${quoted[last]}"
+}
+
+priv const TOP_LEVEL_KEYS: [str; 14] = [
+    "scope", "telemetry", "mode", "lockfile", "gitignore", "audit", "fullDepth", "includeInternal",
+    "exclude", "duplicates", "symlinks", "git", "agents", "wellKnown",
+]
+
+priv const CONFIG_KEY_PATHS: [str; 20] = [
+    "scope", "telemetry", "mode", "lockfile", "gitignore", "audit", "audit.enabled", "audit.exclude",
+    "fullDepth", "includeInternal", "exclude", "duplicates", "symlinks", "git.submodules",
+    "git.minimumAge", "git.verifiedOnly", "agents.include", "agents.exclude", "agents.default",
+    "wellKnown.maxIndexSize",
+]
+
+/// The keys that `bskills config` accepts, with a dot before a nested key.
+pub fn config_key_paths() -> Vec<str> { CONFIG_KEY_PATHS[..].to_vec() }
+
+/// Whether only the global config may set `key`, so that a cloned project cannot.
+pub fn is_global_only_key(key: str) -> bool {
+    match key.split(".")[0] {
+        "scope" | "telemetry" | "audit" | "git" => true,
+        _ => false,
+    }
+}
+
+/// Whether commits need GitHub's verification. A minimum age asks for it unless `verifiedOnly`
+/// is set to false, because the committer chooses a commit's date.
+pub fn requires_verified_commit(git: GitConfig) -> bool {
+    git.verified_only ?? ((git.minimum_age ?? 0) > 0)
+}
+
+/// Whether `audit.exclude` lists the skill: `owner/repo`, `owner/repo@skill` or `owner/repo@*`,
+/// without regard to case.
+pub fn is_audit_excluded(exclude: Vec<str>, owner_repo: str, skill: Option<str>) -> bool {
+    let repo = std.text.ascii_lower_str(owner_repo)
+    for raw in exclude {
+        let entry = std.text.ascii_lower_str(raw.trim())
+        if entry == "" { continue }
+        let at = std.bytes.find_byte(entry, 0, entry.len(), '@')
+        if at == entry.len() {
+            if entry == repo { return true }
+        } else if skill is .Some(name) && entry[..at] == repo {
+            let wanted = entry[at + 1..]
+            if wanted == "*" || wanted == std.text.ascii_lower_str(name) { return true }
+        }
+    }
+    false
+}

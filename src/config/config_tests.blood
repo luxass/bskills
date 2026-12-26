@@ -99,6 +99,14 @@ test "merges global -> local -> curated env with per-subkey merging for agents a
     }
 }
 
+test "an opt-out variable that holds only spaces turns telemetry off, as upstream reads it" {
+    for (value, expected) in [("  ", Option.Some(false)), ("yes", .Some(false)), (" FALSE ", .None), ("0", .None), ("", .None)] {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home"), ("DO_NOT_TRACK", value.clone())])?) } {
+            assert load()?.config.telemetry == expected
+        }
+    }
+}
+
 test "allows exclude in both global and local config and lets local override global per key" {
     provide { std.sys.MemFs, std.sys.Env.Fixed(home_env()?) } {
         write_config(GLOBAL_FILE, "exclude:\n  - alpha\n  - beta\n")?

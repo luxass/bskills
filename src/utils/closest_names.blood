@@ -3,7 +3,7 @@ namespace bskills.utils
 
 /// The names in `valid` that resemble `name`: those that contain it or are contained in it, else
 /// those at most two edits away. Case and punctuation do not count. More than three is no hint.
-pub fn closest_names(name: str, valid: Vec<str>) -> Vec<str> {
+pub fn closest_names(name: str, valid: [str]) -> Vec<str> {
     let wanted = letters_and_digits(name)
     if wanted.len() <= 2 { return [] }
     let matches = [id.clone() for id in valid if overlaps(letters_and_digits(id), wanted)]
@@ -14,7 +14,7 @@ pub fn closest_names(name: str, valid: Vec<str>) -> Vec<str> {
 }
 
 /// `Did you mean a, b?` for names that resemble any of `wrong`, or "" when none does.
-pub fn did_you_mean(wrong: Vec<str>, valid: Vec<str>) -> str {
+pub fn did_you_mean(wrong: [str], valid: [str]) -> str {
     let closest: Vec<str> = []
     for name in wrong {
         for id in closest_names(name, valid) {

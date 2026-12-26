@@ -11,15 +11,13 @@ priv fn flow_yaml(value: std.json.Value, indent: u64) -> str {
             let lines: Vec<str> = []
             for i in 0..keys.len() {
                 let item = flow_yaml(values[i], indent + 4)
-                let gap = if item.contains("\n") { "\n${spaces(indent + 4)}" } else { " " }
+                let gap = if item.contains("\n") { "\n${" ".repeat(indent + 4)}" } else { " " }
                 lines.push("${yaml_text(keys[i], true)}:${gap}${item}")
             }
             flow_lines("{", lines, "}", indent)
         },
         .List { items } => {
-            let lines: Vec<str> = []
-            for i in 0..items.len() { lines.push(flow_yaml(items[i], indent + 2)) }
-            flow_lines("[", lines, "]", indent)
+            flow_lines("[", [flow_yaml(items[i], indent + 2) for i in 0..items.len()], "]", indent)
         },
         _ => yaml_scalar(value, true),
     }
@@ -37,40 +35,31 @@ priv fn flow_lines(open: str, items: Vec<str>, close: str, indent: u64) -> str {
         lines.push(move line)
     }
     if !spread && width <= FLOW_WIDTH { return "${open} ${std.text.join(lines, " ")} ${close}" }
-    let gap = "\n${spaces(indent + 2)}"
-    "${open}${gap}${std.text.join(lines, gap)}\n${spaces(indent)}${close}"
+    let gap = "\n${" ".repeat(indent + 2)}"
+    "${open}${gap}${std.text.join(lines, gap)}\n${" ".repeat(indent)}${close}"
 }
 
 /// How JavaScript counts the length of `text`.
 priv fn utf16_length(text: str) -> u64 {
     let length: u64 = 0
-    for i in 0..text.len() {
-        let c = text.byte(i)
-        if c < 0x80 || c >= 0xc0 { length += if c >= 0xf0 { 2 } else { 1 } }
-    }
+    for c in text.chars() { length += if c < 0x10000 { 1 } else { 2 } }
     length
-}
-
-priv fn spaces(count: u64) -> str {
-    let out = ""
-    for _ in 0..count { out = "${out} " }
-    out
 }
 
 /// `key: value` in block style, with a line break at the end, indented by `indent` spaces.
 priv fn block_entry(key: str, value: std.json.Value, indent: u64) -> str {
-    let head = "${spaces(indent)}${yaml_text(key, false)}:"
+    let head = "${" ".repeat(indent)}${yaml_text(key, false)}:"
     match value {
         .Object { keys, values } => {
             if keys.len() == 0 { return "${head} {}\n" }
             let out = "${head}\n"
-            for i in 0..keys.len() { out = "${out}${block_entry(keys[i], values[i], indent + 2)}" }
+            for i in 0..keys.len() { out.push(block_entry(keys[i], values[i], indent + 2)) }
             out
         },
         .List { items } => {
             if items.len() == 0 { return "${head} []\n" }
             let out = "${head}\n"
-            for i in 0..items.len() { out = "${out}${spaces(indent + 2)}- ${yaml_scalar(items[i], false)}\n" }
+            for i in 0..items.len() { out.push("${" ".repeat(indent + 2)}- ${yaml_scalar(items[i], false)}\n") }
             out
         },
         _ => "${head} ${yaml_scalar(value, false)}\n",
@@ -79,9 +68,9 @@ priv fn block_entry(key: str, value: std.json.Value, indent: u64) -> str {
 
 priv fn yaml_scalar(value: std.json.Value, in_flow: bool) -> str {
     match value {
-        .Str { value: text } => yaml_text(text, in_flow),
-        .Bool { value: on } => if on { "true" } else { "false" },
-        .Number { value: number } => number.text.clone(),
+        .Str(text) => yaml_text(text, in_flow),
+        .Bool(on) => if on { "true" } else { "false" },
+        .Number(number) => number.text.clone(),
         .Null => "null",
         _ => flow_yaml(value, 0),
     }
@@ -99,10 +88,8 @@ priv fn quoted_yaml_text(text: str) -> str {
 }
 
 priv fn has_control_character(text: str) -> bool {
-    for i in 0..text.len() {
-        if text.byte(i) < 0x20 || text.byte(i) == 0x7f { return true }
-    }
-    false
+    let bytes: [u8] = text
+    bytes.any({ b => b < 0x20 || b == 0x7f })
 }
 
 priv fn needs_quotes(text: str, in_flow: bool) -> bool {
