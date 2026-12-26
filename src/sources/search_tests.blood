@@ -14,21 +14,21 @@ priv fn search_body(skills: [(str, u64)]) -> str {
 test "leaves out installs and url when skills.sh does not report them" {
     let config = with_search(http.ClientStubConfig.empty(), "q=bare", "{\"skills\":[{\"id\":\"\",\"source\":\"vercel/next.js\",\"name\":\"bare\"}]}")
     provide { http.Client.Stub(move config), std.sys.Env.Empty } {
-        assert fetch_search_matches("bare", .None)? == [SearchSkill { name: "bare", slug: "", source: "vercel/next.js", installs: .None }]
+        assert fetch_search_matches(search_api_base(), "bare", .None)? == [SearchSkill { name: "bare", slug: "", source: "vercel/next.js", installs: .None }]
     }
 }
 
 test "derives the repository from the slug when source is omitted" {
     let config = with_search(http.ClientStubConfig.empty(), "q=testing", "{\"skills\":[{\"id\":\"owner/repo/testing\",\"name\":\"testing\"}]}")
     provide { http.Client.Stub(move config), std.sys.Env.Empty } {
-        assert fetch_search_matches("testing", .None)? == [SearchSkill { name: "testing", slug: "owner/repo/testing", source: "owner/repo", installs: .None }]
+        assert fetch_search_matches(search_api_base(), "testing", .None)? == [SearchSkill { name: "testing", slug: "owner/repo/testing", source: "owner/repo", installs: .None }]
     }
 }
 
 test "strips terminal escapes from search results" {
     let config = with_search(http.ClientStubConfig.empty(), "q=x&owner=acme", "{\"skills\":[{\"id\":\"a/b/\\u001b[31mx\",\"name\":\"\\u001b]0;t\\u0007x\",\"source\":\"a/\\u001b[2Jb\"}]}")
     provide { http.Client.Stub(move config), std.sys.Env.Empty } {
-        assert fetch_search_matches("x", .Some("acme"))? == [SearchSkill { name: "x", slug: "a/b/x", source: "a/b", installs: .None }]
+        assert fetch_search_matches(search_api_base(), "x", .Some("acme"))? == [SearchSkill { name: "x", slug: "a/b/x", source: "a/b", installs: .None }]
     }
 }
 
@@ -37,7 +37,7 @@ priv fn search_refusal(reply: http.StubReply) -> str {
     let config = http.ClientStubConfig.empty().with_route(http.StubRoute.any(.Any, reply.clone()))
     provide { http.Client.Stub(move config), std.sys.Env.Empty } {
         try {
-            let _ = fetch_search_matches("x", .None)?
+            let _ = fetch_search_matches(search_api_base(), "x", .None)?
             "found"
         } catch {
             bskills.core.Diag { code, why, .. } => "$code: $why",

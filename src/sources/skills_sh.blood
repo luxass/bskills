@@ -1,5 +1,4 @@
 /// `skills.sh` packs: their URLs, the `skills.sh.json` file and the hash that names a pack's files.
-/// Mirrors upstream's `src/sources/skills-sh.ts`.
 namespace bskills.sources
 
 pub const SKILLS_SH_CONFIG_FILE: str = "skills.sh.json"
@@ -24,24 +23,22 @@ pub struct SkillsShFile {
 pub fn skills_sh_pack_path(url: std.url.Url) -> Option<str> {
     if url.host != "skills.sh" && url.host != "www.skills.sh" { return .None }
     if !url.path.starts_with("/p/") { return .None }
-    let end: u64 = find_any(url.path, 3, "/")
-    if end == 3 { .None } else { .Some(url.path[0..end].clone()) }
+    let end = find_any(url.path, 3, "/")
+    if end == 3 { .None } else { .Some(url.path[..end].clone()) }
 }
 
 /// The `paths` of a `skills.sh.json` text as folders relative to the repository. Entries that do not
 /// start with `./`, or that name the root or a place outside it, are left out.
 pub fn parse_skills_sh_paths(content: str) -> Vec<str> {
     let folders: Vec<str> = []
-    let .Ok(config) = (try std.json.Value.parse(content)) else { return folders }
+    let config = std.json.Value.parse(content) ?? return folders
     // The last `paths` counts, as in `JSON.parse`.
-    let .Some(paths) = config.get_view("paths") else { return folders }
-    if !paths.is_array() { return folders }
-    for i in 0..paths.len() {
-        let .Some(item) = paths.at_view(i) else { continue }
-        let .Some(entry) = item.as_str() else { continue }
+    let .Some(paths) = list_member(config, "paths") else { return folders }
+    for item in paths {
+        let entry = item.as_str() ?? continue
         // A backslash could leave the repository on Windows, as in `./a\..\..`.
         if !entry.starts_with("./") || entry.contains("\\") { continue }
-        let folder: str = std.path.trim_dir_in(.Posix, std.path.normalize_in(.Posix, entry))
+        let folder = std.path.trim_dir_in(.Posix, std.path.normalize_in(.Posix, entry))
         if folder == "" || folder == "." || folder == ".." || folder.starts_with("../") || folder.starts_with("/") { continue }
         if !folders.contains(folder) { folders.push(folder) }
     }
@@ -51,53 +48,40 @@ pub fn parse_skills_sh_paths(content: str) -> Vec<str> {
 /// The folders that `skills.sh.json` in `base` lists, below `base`. Empty when the file is missing,
 /// unreadable, or a link that leaves `base`.
 pub fn skills_sh_search_dirs(base: str) -> Vec<str> needs { std.sys.Fs } {
-    let flavor: std.path.PathFlavor = std.path.host_flavor()
-    let content: str = try {
-        let real_base: str = std.sys.Fs.resolve(base)?
-        let real_config: str = std.sys.Fs.resolve(std.path.join_in(flavor, base, SKILLS_SH_CONFIG_FILE))?
+    let flavor = std.path.host_flavor()
+    let content = try {
+        let real_base = std.sys.Fs.resolve(base)?
+        let real_config = std.sys.Fs.resolve(std.path.join_in(flavor, base, SKILLS_SH_CONFIG_FILE))?
         if std.path.is_under_in(flavor, real_config, real_base) {
-            std.text.from_utf8_lossy(std.sys.Fs.read(real_config)?.view_of())
+            std.text.from_utf8_lossy(std.sys.Fs.read(real_config)?)
         } else {
             "[]"
         }
     } catch {
         std.sys.IoError { .. } => "[]",
     }
-    let dirs: Vec<str> = []
-    for folder in parse_skills_sh_paths(content) { dirs.push(std.path.join_in(flavor, base, folder)) }
-    dirs
+    [std.path.join_in(flavor, base, folder) for folder in parse_skills_sh_paths(content)]
 }
 
 priv fn is_skills_sh_binary(name: str) -> bool {
-    let lower: str = std.text.lower(name)
-    let .Ok(dot) = (try std.text.rfind(lower, ".")) else { return false }
-    for extension in SKILLS_SH_BINARY_EXTENSIONS {
-        if extension == lower[dot..lower.len] { return true }
-    }
-    false
-}
-
-priv fn is_skills_sh_excluded(folder: str) -> bool {
-    for excluded in SKILLS_SH_EXCLUDED_FOLDERS {
-        if excluded == folder { return true }
-    }
-    false
+    let lower = name.lower()
+    let dot = lower.rfind(".") ?? return false
+    SKILLS_SH_BINARY_EXTENSIONS.any({ extension => extension == lower[dot..] })
 }
 
 /// The text files below `dir`. Links are skipped, as the skills.sh server does.
 pub fn collect_skills_sh_files(dir: str) -> Vec<SkillsShFile> needs { std.sys.Fs } fails { std.sys.IoError } {
     let files: Vec<SkillsShFile> = []
     let pending: Vec<str> = [""]
-    while pending.len() > 0 {
-        let folder: str = pending.pop() ?? ""
+    while (try pending.pop()).ok() is .Some(folder) {
         for entry in std.sys.Fs.list("$dir/$folder")? {
-            let path: str = "$folder${entry.name}"
+            let path = "$folder${entry.name}"
             // The listing may not know the kind of an entry on every filesystem.
-            let kind: std.sys.FileKind = std.sys.Fs.lstat("$dir/$path")?.kind
+            let kind = std.sys.Fs.lstat("$dir/$path")?.kind
             if kind is .Dir {
-                if !is_skills_sh_excluded(entry.name) { pending.push("$path/") }
+                if !(SKILLS_SH_EXCLUDED_FOLDERS.any({ excluded => excluded == entry.name })) { pending.push("$path/") }
             } else if kind is .File && !is_skills_sh_binary(entry.name) {
-                files.push(SkillsShFile { path: path.clone(), contents: std.text.from_utf8_lossy(std.sys.Fs.read("$dir/$path")?.view_of()) })
+                files.push(SkillsShFile { path, contents: std.text.from_utf8_lossy(std.sys.Fs.read("$dir/$path")?) })
             }
         }
     }
@@ -120,15 +104,13 @@ priv fn utf16_sort_key(text: str) -> Vec<u8> {
 
 /// The `skills-sh-tree-v2` hash of `files`, in hex. The skills.sh server computes the same one.
 pub fn skills_sh_tree_hash(files: Vec<SkillsShFile>) -> str {
-    let sorted: Vec<SkillsShFile> = files.clone()
+    let sorted = files.clone()
     sorted.sort_by_key({ file => utf16_sort_key(file.path) })
-    let data: std.bytes.Bytes = std.bytes.Bytes.new()
+    let data = std.bytes.Bytes.new()
     data.push_str("skills-sh-tree-v2\n${sorted.len()}\n")
     for file in sorted {
-        data.push_str("${file.path.len}\n${file.path}")
-        data.push_str("${file.contents.len}\n${file.contents}")
+        data.push_str("${file.path.len()}\n${file.path}")
+        data.push_str("${file.contents.len()}\n${file.contents}")
     }
-    let digest: Vec<u8> = []
-    for b in std.crypto.sha256(data.view_of()) { digest.push(b) }
-    std.text.to_hex(digest)
+    std.enc.hex_str(std.crypto.sha256(data))
 }

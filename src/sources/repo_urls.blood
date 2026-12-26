@@ -1,0 +1,219 @@
+/// Reads the web pages of GitHub, GitLab, their mirrors and Azure Repos as the repository, ref and
+/// folder that they show.
+namespace bskills.sources
+
+/// A web URL split by hand. A WHATWG parser would drop `..` segments before `checked_subpath`
+/// sees them.
+priv struct WebUrl {
+    priv has_scheme: bool,
+    /// `scheme://authority`, userinfo and port kept; `https` when the input has no scheme.
+    priv origin: str,
+    /// Lowercase host with port, without userinfo.
+    priv host: str,
+    /// Lowercase host without port or userinfo.
+    priv hostname: str,
+    /// Raw non-empty path segments, `.` and `..` included.
+    priv segments: Vec<str>,
+}
+
+priv fn parse_web_url(input: str) -> Option<WebUrl> {
+    let start = http_scheme_len(input)
+    let authority_end = find_any(input, start, "/?#")
+    if authority_end == start { return .None }
+    let authority = input[start..authority_end].clone()
+    let scheme = if start == "http://".len() { "http" } else { "https" }
+    let host = authority.lower()
+    if (try host.split_once("@")) is .Ok(login) { host = login.after.clone() }
+    // A port is a last `:` with only digits, or nothing, after it.
+    let port_start = host.rskip_bytes(host.len(), { b => std.text.is_ascii_digit(b) })
+    .Some(WebUrl {
+        has_scheme: start > 0,
+        origin: "$scheme://$authority",
+        hostname: if port_start > 0 && host.byte(port_start - 1) == ':' { host[..port_start - 1].clone() } else { host.clone() },
+        host,
+        segments: path_segments(input[authority_end..find_any(input, authority_end, "?#")].clone()),
+    })
+}
+
+/// The length of an `http://` or `https://` prefix in any case, or 0 when there is none.
+priv fn http_scheme_len(input: str) -> u64 {
+    for scheme in ["https://", "http://"] {
+        if starts_with_ignore_case(input, scheme) { return scheme.len() }
+    }
+    0
+}
+
+priv fn is_page_on(url: WebUrl, host: str) -> bool { url.hostname == host || url.hostname == "www.$host" }
+
+/// The repository that a page on GitHub.com, on the configured GitHub Enterprise host or on any
+/// GitLab shows.
+priv fn repository_of_page(url: WebUrl) -> Option<bskills.core.ParsedSource> needs { std.sys.Env } fails { bskills.core.Diag } {
+    if url.has_scheme && url.host != DEFAULT_GITHUB_HOST && is_github_host(url.host) {
+        // GitHub Enterprise is plain `git`, because the API shortcuts only know github.com.
+        if url.github_repository(.Git, url.origin)? is .Some(found) { return .Some(found) }
+    }
+    if is_page_on(url, DEFAULT_GITHUB_HOST) {
+        if url.github_repository(.Github, "https://github.com")? is .Some(found) { return .Some(found) }
+    }
+    url.gitlab_repository()?
+}
+
+/// `/owner/repo[/tree/ref[/subpath]]`. Other pages of a repository name the repository itself.
+priv fn WebUrl.github_repository(
+    url: WebUrl, kind: bskills.core.SourceType, origin: str,
+) -> Option<bskills.core.ParsedSource> fails { bskills.core.Diag } {
+    let owner = url.segments.get(0) ?? return .None
+    let repo = without_git_suffix(url.segments.get(1) ?? return .None)
+    if repo == "" { return .None }
+    let is_tree = url.segments.len() > 3 && url.segments[2] == "tree"
+    let tree_start = if is_tree { 3 } else { url.segments.len() }
+    .Some(repository_at_tree(kind, "$origin/$owner/$repo.git", url.segments[tree_start..])?)
+}
+
+/// `/group/.../repo/-/tree/ref[/subpath]`. On gitlab.com, every other page names the repository.
+priv fn WebUrl.gitlab_repository(url: WebUrl) -> Option<bskills.core.ParsedSource> fails { bskills.core.Diag } {
+    let is_gitlab_com = is_page_on(url, "gitlab.com")
+    if !is_gitlab_com && !url.has_scheme { return .None }
+    let count = url.segments.len()
+    let repo_end = url.segments.find_index({ segment => segment == "-" }) ?? count
+    let is_tree = repo_end > 0 && count > repo_end + 2 && url.segments[repo_end + 1] == "tree"
+    if !is_tree && !(is_gitlab_com && repo_end >= 2) { return .None }
+    let origin = if is_gitlab_com { "https://gitlab.com" } else { url.origin.clone() }
+    let repo = without_git_suffix(std.text.join(url.segments.slice(0, repo_end), "/"))
+    .Some(repository_at_tree(.Gitlab, "$origin/$repo.git", url.segments[(if is_tree { repo_end + 2 } else { count })..])?)
+}
+
+/// The repository at `url`. `tree` is empty, or holds the ref and then the parts of the subpath, all
+/// still percent-encoded.
+priv fn repository_at_tree(
+    kind: bskills.core.SourceType, url: str, tree: [str],
+) -> bskills.core.ParsedSource fails { bskills.core.Diag } {
+    let source = bskills.core.ParsedSource { kind, url: url.clone() }
+    if tree.is_empty() { return source }
+    source.git_ref = .Some(decode_percent_encoded(tree[0]))
+    let folders = [decode_percent_encoded(part) for part in tree[1..]]
+    source.subpath = non_empty(checked_subpath(std.text.join(folders, "/"))?)
+    source
+}
+
+/// `subpath`, refused when one of its parts is `..`.
+priv fn checked_subpath(move subpath: str) -> str fails { bskills.core.Diag } {
+    if subpath.replace("\\", "/").split("/").contains("..") {
+        fail bskills.core.diag("SKILLS_UNSAFE_SUBPATH", "Unsafe subpath: \"$subpath\" contains path traversal segments. Subpaths must not contain \"..\" components.")
+    }
+    subpath
+}
+
+/// `git@host:owner/repo/tree/ref[/subpath]` on a GitHub host.
+priv fn parse_ssh_tree_url(input: str) -> Option<bskills.core.ParsedSource> needs { std.sys.Env } fails { bskills.core.Diag } {
+    let remote = cut(input.strip_prefix("git@") ?? return .None, ":")
+    if !is_github_host(remote.before) { return .None }
+    let parts = remote.after.split("/")
+    if parts.len() < 4 || parts[0] == "" || parts[1] == "" || parts[2] != "tree" || parts[3] == "" { return .None }
+    if parts.len() == 5 && parts[4] == "" { return .None }
+    .Some(repository_at_tree(.Git, "git@${remote.before}:${parts[0]}/${repo_name(parts[1])}.git", parts[3..])?)
+}
+
+/// The site whose URLs a mirror copies.
+@derive(Copy)
+priv enum Forge { GitHub, GitLab }
+
+/// A mirrored site in the path of a proxy URL.
+@derive(Copy)
+priv struct MirroredHost {
+    priv forge: Forge,
+    /// Where the host name ends in the path.
+    priv end: u64,
+}
+
+/// The `github.com` or `gitlab.com` in `lower`, a lowercase URL path.
+priv fn find_mirrored_host(lower: str) -> Option<MirroredHost> {
+    for start in 1..lower.len() {
+        if lower.byte(start - 1) != '/' { continue }
+        let at = start
+        // Some proxies join the two slashes after the scheme into one.
+        for scheme in ["https://", "http://", "https:/", "http:/"] {
+            if at == start && lower.matches_at(start, scheme) { at = start + scheme.len() }
+        }
+        if lower.matches_at(at, "www.") { at += "www.".len() }
+        if lower.matches_at(at, "github.com/") { return .Some(MirroredHost { forge: .GitHub, end: at + "github.com".len() }) }
+        if lower.matches_at(at, "gitlab.com/") { return .Some(MirroredHost { forge: .GitLab, end: at + "gitlab.com".len() }) }
+    }
+    .None
+}
+
+/// A repository in the path of a proxy URL.
+priv struct MirroredRepo {
+    /// The path of the repository on the proxy, without `.git`.
+    priv path: str,
+    priv tree: MirroredTree,
+}
+
+/// The ref and subpath after a mirrored repository, still percent-encoded.
+priv struct MirroredTree {
+    priv git_ref: Option<str> = .None,
+    priv subpath: Option<str> = .None,
+}
+
+priv fn find_mirrored_repo(path: str) -> Option<MirroredRepo> {
+    let host = find_mirrored_host(path.ascii_lower_str()) ?? return .None
+    let start = host.end
+    let depth: u64 = 0
+    // Each round takes one more segment; the shortest repository path that fits wins.
+    while start < path.len() {
+        let end = find_any(path, start + 1, "/")
+        if end == start + 1 { return .None }
+        depth += 1
+        if depth >= 2 && parse_mirrored_tree(path[end..], host.forge) is .Some(tree) {
+            return .Some(MirroredRepo { path: "${path[..start + 1]}${repo_name(path[start + 1..end].clone())}", tree })
+        }
+        if depth == 2 && host.forge is .GitHub { return .None }
+        start = end
+    }
+    .None
+}
+
+/// The text after a repository name: nothing, `/`, or a tree with a ref and maybe a subpath. `None`
+/// when it is something else.
+priv fn parse_mirrored_tree(tail: str, forge: Forge) -> Option<MirroredTree> {
+    if tail == "" || tail == "/" { return .Some(MirroredTree {}) }
+    let tree = tail.strip_prefix(match forge { .GitHub => "/tree/", .GitLab => "/-/tree/" }) ?? return .None
+    let ref_end = find_any(tree, 0, "/")
+    if ref_end == 0 { return .None }
+    .Some(MirroredTree { git_ref: .Some(tree[..ref_end].clone()), subpath: non_empty(path_after_slash(tree[ref_end..])) })
+}
+
+/// The path in `tail` (empty, or starting with `/`) without the first and one last slash.
+priv fn path_after_slash(tail: str) -> str {
+    let path = tail.strip_prefix("/") ?? return ""
+    if path == "/" { path } else { without_final_slash(path) }
+}
+
+/// A GitHub or GitLab repository behind a proxy or mirror. The proxy host is kept for cloning.
+priv fn parse_mirror_url(url: std.url.Url) -> Option<bskills.core.ParsedSource> fails { bskills.core.Diag } {
+    let mirrored = find_mirrored_repo(url.path) ?? return .None
+    let login = if url.userinfo == "" { "" } else { "${url.userinfo}@" }
+    let source = bskills.core.ParsedSource { kind: .Git, url: "${url.scheme}://$login${url_authority(url)}${mirrored.path}.git" }
+    if mirrored.tree.git_ref is .Some(git_ref) { source.git_ref = .Some(decode_percent_encoded(git_ref)) }
+    if mirrored.tree.subpath is .Some(subpath) { source.subpath = .Some(checked_subpath(decode_percent_encoded(subpath))?) }
+    .Some(source)
+}
+
+/// An Azure Repos `/_git/{repo}` URL. `version=GB...` is a branch and `GT...` a tag; a commit (`GC`)
+/// is not used.
+priv fn parse_azure_repos_url(url: std.url.Url) -> Option<bskills.core.ParsedSource> fails { bskills.core.Diag } {
+    let segments = path_segments(url.path)
+    let repo_at = 1 + (segments.find_index({ segment => segment == "_git" }) ?? return .None)
+    let repo = without_git_suffix(segments.get(repo_at) ?? return .None)
+    if repo == "" { return .None }
+    segments[repo_at] = repo
+    let source = bskills.core.ParsedSource { kind: .Git, url: url.origin() }
+    for segment in segments[..repo_at + 1] { source.url.push("/${encode_uri_component(decode_percent_encoded(segment))}") }
+
+    let query = url.query.clone() ?? ""
+    let version = query_value(query, "version")
+    if starts_with_ignore_case(version, "gb") || starts_with_ignore_case(version, "gt") { source.git_ref = non_empty(version[2..].clone()) }
+    let path = query_value(query, "path")
+    source.subpath = non_empty(checked_subpath(path[path.skip_bytes(0, { b => b == '/' })..].clone())?)
+    .Some(source)
+}
