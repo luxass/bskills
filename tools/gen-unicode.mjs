@@ -1,4 +1,4 @@
-// Generates src/utils/unicode_data.blood from the Unicode data of the Node.js that runs it, so the
+// Generates src/utils/unicode/data.blood from the Unicode data of the Node.js that runs it, so the
 // port folds and normalizes names as upstream does. Run: node tools/gen-unicode.mjs
 import { writeFileSync } from 'node:fs';
 
@@ -72,5 +72,5 @@ const out = [
   table('DECOMPOSE', 'Rows of a scalar and its full canonical decomposition, padded with zeros to four.', decompose.flat()),
   table('COMPOSE', 'Rows of two scalars and the scalar they compose to, sorted by the pair.', compose.flat()),
 ];
-writeFileSync(new URL('../src/utils/unicode_data.blood', import.meta.url), out.join('\n'));
+writeFileSync(new URL('../src/utils/unicode/data.blood', import.meta.url), out.join('\n'));
 console.log({ marks: marks.length, classes: reps.length, decompose: decompose.length, compose: compose.length });
