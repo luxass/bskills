@@ -8,7 +8,7 @@ priv fn SourceFetcher.discover_at(mut f: SourceFetcher, root: str, request: Sour
         include_internal: request.includes_internal(), ..search.clone()
     })?
     f.warnings.append_cloned(found.warnings)
-    found.skills.clone()
+    found.skills
 }
 
 /// Finds the skills below `root`: at the locked paths, else in the usual places, else anywhere.
@@ -21,7 +21,7 @@ pub fn SourceFetcher.discover(mut f: SourceFetcher, root: str, request: SourceRe
     if request.skill_paths.len() > 0 {
         let exact = bskills.skills.discover_skills_at_paths(root, request.skill_paths, agent_skill_dirs, request.includes_internal())?
         f.warnings.append_cloned(exact.warnings)
-        if exact.missing_paths.len() == 0 { return exact.skills.clone() }
+        if exact.missing_paths.len() == 0 { return exact.skills }
         // A locked path is gone. Search everything, so that a moved skill can be found again, and
         // keep skills with the same name, so that the caller sees when it is not clear which one.
         let all = f.discover_at(root, request, bskills.skills.DiscoverOptions { full_depth: true, include_duplicate_names: true, ..usual.clone() })?

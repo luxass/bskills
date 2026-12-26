@@ -123,7 +123,7 @@ priv fn SourceFetcher.fetch_group(move f: SourceFetcher, group: RequestGroup) ->
         // No request found its skills, so nobody will release the clone.
         if !(sources.any({ source => uses_temp_dir(source, dir) })) { remove_temp_dir(mut f.clones, dir.clone()) }
     }
-    FetchedGroup { places: group.places.clone(), sources, warnings: f.warnings.clone() }
+    FetchedGroup { places: group.places.clone(), sources, warnings: f.warnings }
 }
 
 priv fn uses_temp_dir(found: Result<FoundSource, bskills.core.Diag>, dir: str) -> bool {
