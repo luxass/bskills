@@ -40,7 +40,7 @@ pub fn run_migrate(mut ctx: Context, args: Vec<str>) -> u8 needs { CommandServic
             []
         },
     }
-    let plan = plan_legacy_migration(ctx.host, PlanMigrationOptions { global, all: options.has(.All), locked_names: .Some(locked_names) })?
+    let plan = plan_legacy_migration(ctx.host, global, if options.has(.All) { .AllSkills } else { .LockedSkills(locked_names) })
     if ctx.console.json {
         let result = if dry_run { MigrationResult { skipped: plan.skipped.clone() } } else { execute_migration_plan(ctx.host, plan) }
         ctx.console.print_result(migration_json(plan, result, dry_run))?

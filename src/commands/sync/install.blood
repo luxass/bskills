@@ -192,10 +192,10 @@ priv fn install_declared_source(
         select_declared(host, setup, wanted.source, fetched.select_skills(wanted.request.skills)?, mut claimed, mut skipped)?
     }
     for item in skipped { console.log_warn("Skipped ${console.palette.cyan(item.name)} from ${label}: ${item.reason}") }
-    match selection {
+    match move selection {
         .Err(error) => {
             checkouts.release(move fetched)
-            SourceInstallResult { error: .Some(error.clone()) }
+            SourceInstallResult { error: .Some(error) }
         },
         .Ok(selected) => {
             let via: Map<str, str> = Map.new()

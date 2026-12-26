@@ -107,7 +107,7 @@ pub fn ConfigFile.default_path(file: ConfigFile, cwd: str) -> str needs { std.sy
 /// The path of the existing file, which may end in `.yml`, or else the default path.
 pub fn ConfigFile.path(file: ConfigFile, cwd: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     let path = file.default_path(cwd)
-    if bskills.config.discover_config_file(path)? is .Some(found) { found.path.clone() } else { path }
+    if bskills.config.discover_config_file(path)? is .Some(found) { found.path } else { path }
 }
 
 /// What the file holds. `path` is where it was found.

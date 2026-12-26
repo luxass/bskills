@@ -58,7 +58,7 @@ priv fn apply_action(host: bskills.agents.Host, plan: MigrationPlan, action: Mig
             if !plan.global && !host.is_path_safe(parent.real_boundary, real_from) {
                 fail UnsafePath { reason: "migration source resolves outside the boundary root" }
             }
-            if destination.real_dir == .Some(real_from.clone()) { fail UnsafePath { reason: "migration source resolves to the canonical directory" } }
+            if destination.real_dir == .Some(real_from) { fail UnsafePath { reason: "migration source resolves to the canonical directory" } }
             std.sys.Fs.make_dir_all(plan.canonical_dir)?
             let real_parent = bskills.utils.real_path(std.path.parent(action.to) ?? "/")?
             if !host.is_path_safe(destination.real_boundary, real_parent) {
@@ -142,9 +142,13 @@ priv fn copy_dir_modes(from: str, to: str) needs { std.sys.Fs } fails { std.sys.
 
 /// Unlinks the symlinks in legacy folders that lead to the shared copies of `names`. `remove` and
 /// `update` use it. It never deletes a folder.
+pub fn unlink_legacy_links(host: bskills.agents.Host, names: Vec<str>, global: bool) -> MigrationResult needs { std.sys.Env, std.sys.Fs } {
+    if names.len() == 0 { return MigrationResult {} }
+    execute_migration_plan(host, plan_legacy_migration(host, global, .LinksOf(names.clone())))
+}
+
+/// The old name of [[unlink_legacy_links]], which `update` still calls. It never fails.
 pub fn cleanup_legacy_skill_dirs(host: bskills.agents.Host, names: Vec<str>, global: bool) -> MigrationResult
     needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag, std.sys.IoError } {
-    if names.len() == 0 { return MigrationResult {} }
-    let plan = plan_legacy_migration(host, PlanMigrationOptions { global, skill_names: .Some(names.clone()), symlinks_only: true })?
-    execute_migration_plan(host, plan)
+    unlink_legacy_links(host, names, global)
 }

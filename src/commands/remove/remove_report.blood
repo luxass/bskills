@@ -33,7 +33,7 @@ priv fn refuse_plain(console: bskills.ui.Console, message: str, mut rows: Vec<st
 priv fn removal_row(result: RemoveSkillResult, before: Vec<bskills.agents.InstalledSkill>, targets: Vec<str>, global: bool) -> std.json.Value {
     if result.error is .Some(error) {
         let d = remove_failed(result.skill, error)
-        return text_row([("name", result.skill.clone()), ("status", "failed"), ("error", d.why.clone()), ("code", d.code.clone())])
+        return text_row([("name", result.skill.clone()), ("status", "failed"), ("error", d.why), ("code", d.code)])
     }
     let path: Option<str> = .None
     let agents: Vec<str> = []

@@ -77,7 +77,7 @@ priv fn remove_one_skill(skill: str, host: bskills.agents.Host, scope: RemovalSc
         .KeptBy(agents) => RemoveSkillResult.of_locked(skill, lock, agents),
         .Remove { unlinks_legacy_links, drops_lock_entry } => {
             if unlinks_legacy_links {
-                let _ = cleanup_legacy_skill_dirs(host, [skill.clone()], scope.global)?
+                let _ = unlink_legacy_links(host, [skill.clone()], scope.global)
             }
             remove_whole(entries.canonical)?
             // Last: when a removal above fails, the skill stays locked.

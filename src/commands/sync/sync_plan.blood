@@ -159,7 +159,7 @@ priv fn find_cached_skills(
         if provided.contains(bskills.skills.sanitize_name(name)) { continue }
         if !(sources.any({ source => source.requests(name, entry) && source.allows(name, options) })) { continue }
         let file = std.path.join(bskills.agents.get_canonical_path(name, false, host)?, "SKILL.md")
-        if bskills.skills.parse_skill_md(file, false, mut warnings) is .Some(skill) { cached.push(CachedSkill { skill, source: entry.source.clone() }) }
+        if bskills.skills.parse_skill_md(file, false, mut warnings) is .Some(skill) { cached.push(CachedSkill { skill, source: entry.source }) }
     }
     cached
 }

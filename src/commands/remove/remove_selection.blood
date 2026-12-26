@@ -92,8 +92,8 @@ pub fn check_other_scope_names(selected: Vec<str>, global: bool, host: bskills.a
     if !global && !shares_global_dirs(host) { return }
     let project_names = bskills.lock.read_local_lock(if global { host.home } else { host.cwd })?.skill_names()
     let global_names = bskills.lock.read_global_lock()?.skill_names()
-    let own = if global { global_names.clone() } else { project_names.clone() }
-    bskills.agents.check_install_names([name.clone() for name in selected if own.contains(name)], if global { project_names } else { global_names })?
+    let (own, other) = if global { (global_names, project_names) } else { (project_names, global_names) }
+    bskills.agents.check_install_names([name.clone() for name in selected if own.contains(name)], other)?
 }
 
 /// The `selected` skills that only the global lock knows although the project shares its folders.

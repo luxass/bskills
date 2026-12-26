@@ -63,16 +63,25 @@ pub struct MigrationPlan {
     pub skipped: Vec<MigrateSkipped> = [],
 }
 
-pub struct PlanMigrationOptions {
-    pub global: bool,
-    /// Also copies skills that the lock file does not name.
-    pub all: bool = false,
-    /// Only these skills. All when missing.
-    pub skill_names: Option<Vec<str>> = .None,
-    /// The skills in the lock file. Read from it when missing.
-    pub locked_names: Option<Vec<str>> = .None,
-    /// Only unlinks symlinks to the shared copy.
-    pub symlinks_only: bool = false,
+/// What a migration looks at in the legacy folders.
+@derive(Eq, Show)
+pub enum MigrationSubject {
+    /// The skills that the lock names, to copy them. The others are reported as untracked. Links to
+    /// shared copies are unlinked.
+    LockedSkills(Vec<str>),
+    /// Every skill, also those that no lock names.
+    AllSkills,
+    /// Only the symlinks that lead to the shared copies of these skills. Nothing is copied.
+    LinksOf(Vec<str>),
+}
+
+/// The subject with the folder names of its skills added, because a legacy folder has that name.
+priv fn MigrationSubject.with_folder_names(subject: MigrationSubject) -> MigrationSubject {
+    match subject {
+        .LockedSkills(names) => .LockedSkills(with_folder_names(names)),
+        .AllSkills => .AllSkills,
+        .LinksOf(names) => .LinksOf(with_folder_names(names)),
+    }
 }
 
 priv fn sorted_names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -90,12 +99,11 @@ priv fn with_folder_names(names: Vec<str>) -> Vec<str> {
 
 /// Plans what to copy into the shared folder and which symlinks to it are no longer needed.
 /// Changes nothing.
-pub fn plan_legacy_migration(host: bskills.agents.Host, options: PlanMigrationOptions) -> MigrationPlan
-    needs { std.sys.Env, std.sys.Fs } fails { bskills.core.Diag, std.sys.IoError } {
+pub fn plan_legacy_migration(host: bskills.agents.Host, global: bool, subject: MigrationSubject) -> MigrationPlan needs { std.sys.Env, std.sys.Fs } {
     let plan = MigrationPlan {
-        global: options.global,
-        boundary_root: if options.global { host.home.clone() } else { host.cwd.clone() },
-        canonical_dir: bskills.agents.get_canonical_skills_dir(options.global, host),
+        global,
+        boundary_root: if global { host.home.clone() } else { host.cwd.clone() },
+        canonical_dir: bskills.agents.get_canonical_skills_dir(global, host),
     }
     let destination = try { check_canonical_destination(host, plan.canonical_dir, plan.boundary_root)? } catch {
         UnsafePath { .. } => {
@@ -103,18 +111,9 @@ pub fn plan_legacy_migration(host: bskills.agents.Host, options: PlanMigrationOp
             return plan
         },
     }
-    let locked: Vec<str> = []
-    if !options.symlinks_only {
-        // A damaged lock names no skill.
-        locked = with_folder_names(options.locked_names ?? match read_scope_lock_unless_damaged(options.global, host.cwd)? {
-            .Ok(lock) => lock.skill_names(),
-            .Err(_) => [],
-        })
-    }
-    let wanted: Option<Vec<str>> = if options.skill_names is .Some(names) { .Some(with_folder_names(names)) } else { .None }
-
-    for legacy_dir in bskills.agents.migratable_legacy_skills_dirs(options.global, host) {
-        let checked = try { check_no_symlink_ancestors(host, legacy_dir, plan.boundary_root, !options.global)? } catch {
+    let looked_at = subject.with_folder_names()
+    for legacy_dir in bskills.agents.migratable_legacy_skills_dirs(global, host) {
+        let checked = try { check_no_symlink_ancestors(host, legacy_dir, plan.boundary_root, !global)? } catch {
             UnsafePath { .. } => continue,
         }
         // The shared folder itself is never a legacy source.
@@ -122,16 +121,15 @@ pub fn plan_legacy_migration(host: bskills.agents.Host, options: PlanMigrationOp
         let names: Vec<str> = sorted_names(legacy_dir) ?? []
         bskills.lock.sort_like_locale_compare(mut names)
         for name in names {
-            if wanted is .Some(some) && !some.contains(name) { continue }
-            plan.add_entry(host, bskills.agents.join_path(legacy_dir, name), name, locked, options)
+            if looked_at is .LinksOf(wanted) && !wanted.contains(name) { continue }
+            plan.add_entry(host, bskills.agents.join_path(legacy_dir, name), name, looked_at)
         }
     }
     plan
 }
 
 /// Plans the entry `name` of a legacy folder.
-priv fn MigrationPlan.add_entry(mut plan: MigrationPlan, host: bskills.agents.Host, from: str, name: str, locked: Vec<str>, options: PlanMigrationOptions)
-    needs { std.sys.Fs } {
+priv fn MigrationPlan.add_entry(mut plan: MigrationPlan, host: bskills.agents.Host, from: str, name: str, subject: MigrationSubject) needs { std.sys.Fs } {
     let .Some(stat) = lstat_or_none(from) else { return }
     let to = bskills.agents.join_path(plan.canonical_dir, name)
     if stat.kind == .Symlink {
@@ -143,14 +141,14 @@ priv fn MigrationPlan.add_entry(mut plan: MigrationPlan, host: bskills.agents.Ho
         }
         return
     }
-    if options.symlinks_only || stat.kind != .Dir { return }
+    if subject is .LinksOf(_) || stat.kind != .Dir { return }
 
     if bskills.agents.find_category_dir_skills(from).len() > 0 {
         plan.skipped.push(MigrateSkipped { reason: .CategoryDir, skill: name.clone(), from: from.clone() })
         return
     }
     if !has_own_skill_md(host, from) { return }
-    if !options.all && !locked.contains(name) {
+    if subject is .LockedSkills(locked) && !locked.contains(name) {
         plan.skipped.push(MigrateSkipped { reason: .Untracked, skill: name.clone(), from: from.clone() })
         return
     }

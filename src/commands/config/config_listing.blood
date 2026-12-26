@@ -44,16 +44,16 @@ priv fn config_object(config: bskills.config.SkillsConfig) -> std.json.Value {
         let top = key[0..at].clone()
         if top == "audit" {
             // A boolean when only `enabled` is set.
-            if bskills.config.raw_config_value(config, .Audit) is .Some(audit) { bskills.lock.set_member(mut object, "audit", audit.clone()) }
+            if bskills.config.raw_config_value(config, .Audit) is .Some(audit) { bskills.lock.set_member(mut object, "audit", audit) }
             continue
         }
         let .Some(value) = bskills.config.raw_config_value(config, shown) else { continue }
         if at == key.len() {
-            bskills.lock.set_member(mut object, key, value.clone())
+            bskills.lock.set_member(mut object, key, value)
             continue
         }
         let group = bskills.lock.member(object, top) ?? bskills.lock.empty_object()
-        bskills.lock.set_member(mut group, key[at + 1..key.len()].clone(), value.clone())
+        bskills.lock.set_member(mut group, key[at + 1..key.len()].clone(), value)
         bskills.lock.set_member(mut object, top, move group)
     }
     object
@@ -86,13 +86,13 @@ priv fn config_file_listing(console: bskills.ui.Console, cwd: str, file: ConfigF
     let exists = false
     if bskills.config.discover_config_file(path)? is .Some(found) {
         exists = true
-        path = found.path.clone()
+        path = found.path
         if !json && found.warning is .Some(warning) { console.warn(warning) }
         let parsed = file.read_at(path, cwd)?
         if !json {
             for warning in parsed.warnings { console.warn(warning) }
         }
-        config = parsed.config.clone()
+        config = parsed.config
     }
     if json {
         let object = bskills.lock.empty_object()

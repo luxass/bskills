@@ -56,20 +56,20 @@ pub fn run_remove(mut ctx: Context, args: Vec<str>) -> u8 needs { CommandService
     ctx.console.marks_warnings = true
     ctx.console.quiet = options.has(.Quiet)
     ctx.console.json = options.has(.Json)
+    let json = ctx.console.json
     let rows: Vec<std.json.Value> = []
-    if !ctx.console.json { return remove_requested(mut ctx.console, ctx.host, ctx.config, ctx.running_agent, mut ctx.telemetry, mut ctx.github, request, mut rows)? }
-
     // Scripts read standard output, so the JSON is printed on failures too.
     let status = try { remove_requested(mut ctx.console, ctx.host, ctx.config, ctx.running_agent, mut ctx.telemetry, mut ctx.github, request, mut rows)? } catch {
         std.sys.IoError { kind, path } => {
-            print_rows(ctx.console, rows)?
+            if json { print_rows(ctx.console, rows)? }
             fail std.sys.IoError { kind, path }
         },
         d => {
-            print_rows(ctx.console, rows)?
+            if json { print_rows(ctx.console, rows)? }
             fail d
         },
     }
+    if !json { return status }
     print_rows(ctx.console, rows)?
     let has_problem = rows.any({ row => bskills.lock.text_member(row, "status") is .Some("failed" | "not_found") })
     if has_problem { 1 } else { status }
