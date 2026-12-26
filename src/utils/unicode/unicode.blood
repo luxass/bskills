@@ -2,15 +2,24 @@
 /// `normalize('NFC')`, `trim` and the `\p{L}\p{M}\p{N}` classes.
 namespace bskills.utils
 
-/// Whether `cp` lies in one of the sorted inclusive `[lo, hi]` ranges.
-priv fn in_ranges(ranges: [u32], cp: u32) -> bool {
+/// The first row of `table` that does not come before the wanted one, or no numbers at all. A row
+/// is `width` numbers long, and the rows are sorted.
+///
+/// The tables come in as slices: in a dev build on macOS, each `CONSTANT[i]` copies all of it.
+priv fn first_row(table: [u32], width: u64, is_before: ([u32]) -> bool) -> [u32] from { table } {
     let lo: u64 = 0
-    let hi = ranges.len() / 2
+    let hi = table.len() / width
     while lo < hi {
         let mid = (lo + hi) / 2
-        if cp > ranges[mid * 2 + 1] { lo = mid + 1 } else { hi = mid }
+        if is_before(table[mid * width..(mid + 1) * width]) { lo = mid + 1 } else { hi = mid }
     }
-    lo < ranges.len() / 2 && ranges[lo * 2] <= cp
+    table[lo * width..std.num.min((lo + 1) * width, table.len())]
+}
+
+/// Whether `cp` lies in one of the sorted inclusive `[lo, hi]` ranges.
+priv fn in_ranges(ranges: [u32], cp: u32) -> bool {
+    let range = first_row(ranges, 2, { row => row[1] < cp })
+    range.len() > 0 && range[0] <= cp
 }
 
 /// Whether `cp` is a letter, mark or number: `\p{L}`, `\p{M}` or `\p{N}`.
@@ -74,15 +83,8 @@ pub fn to_lowercase(text: str) -> str {
 /// The position of `cp`'s combining class among all classes, or 0 for a starter.
 priv fn combining_rank(cp: u32) -> u32 {
     if cp < 0x300 { return 0 }
-    // A slice: in a dev build on macOS, each `COMBINING_RANK[i]` copies the whole table.
-    let table: [u32] = COMBINING_RANK
-    let lo: u64 = 0
-    let hi = table.len() / 3
-    while lo < hi {
-        let mid = (lo + hi) / 2
-        if cp > table[mid * 3 + 1] { lo = mid + 1 } else { hi = mid }
-    }
-    if lo * 3 < table.len() && table[lo * 3] <= cp { table[lo * 3 + 2] } else { 0 }
+    let row = first_row(COMBINING_RANK, 3, { row => row[1] < cp })
+    if row.len() > 0 && row[0] <= cp { row[2] } else { 0 }
 }
 
 /// Appends the canonical decomposition of `cp`.
@@ -94,19 +96,12 @@ priv fn push_decomposed(mut out: Vec<u32>, cp: u32) {
         if s % 28 != 0 { out.push(0x11a7 + s % 28) }
         return
     }
-    let table: [u32] = DECOMPOSE
-    let lo: u64 = 0
-    let hi = table.len() / 5
-    while lo < hi {
-        let mid = (lo + hi) / 2
-        if table[mid * 5] < cp { lo = mid + 1 } else { hi = mid }
-    }
-    if lo * 5 >= table.len() || table[lo * 5] != cp {
+    let row = first_row(DECOMPOSE, 5, { row => row[0] < cp })
+    if row.len() == 0 || row[0] != cp {
         out.push(cp)
         return
     }
-    for k in 1..5 {
-        let part = table[lo * 5 + k]
+    for part in row[1..] {
         if part != 0 { out.push(part) }
     }
 }
@@ -119,15 +114,8 @@ priv fn composed(a: u32, b: u32) -> Option<u32> {
     if a >= 0xac00 && a <= 0xd7a3 && (a - 0xac00) % 28 == 0 && b > 0x11a7 && b < 0x11c3 {
         return .Some(a + b - 0x11a7)
     }
-    let table: [u32] = COMPOSE
-    let lo: u64 = 0
-    let hi = table.len() / 3
-    while lo < hi {
-        let mid = (lo + hi) / 2
-        let first = table[mid * 3]
-        if first < a || (first == a && table[mid * 3 + 1] < b) { lo = mid + 1 } else { hi = mid }
-    }
-    if lo * 3 < table.len() && table[lo * 3] == a && table[lo * 3 + 1] == b { .Some(table[lo * 3 + 2]) } else { .None }
+    let row = first_row(COMPOSE, 3, { row => row[0] < a || (row[0] == a && row[1] < b) })
+    if row.len() > 0 && row[0] == a && row[1] == b { .Some(row[2]) } else { .None }
 }
 
 /// `text` in Unicode Normalization Form C.
@@ -184,6 +172,9 @@ priv fn flush_marks(mut out: Vec<u32>, mut marks: Vec<RankedMark>) {
     marks.clear()
 }
 
+/// How many bytes the scalar `cp` takes in UTF-8.
+pub fn utf8_size(cp: u32) -> u64 { if cp < 0x80 { 1 } else if cp < 0x800 { 2 } else if cp < 0x10000 { 3 } else { 4 } }
+
 /// Whether JavaScript's `trim` and `\s` treat `c` as space. Unlike Unicode's White_Space, this holds
 /// for U+FEFF and not for U+0085.
 pub fn is_js_space(c: std.text.Char) -> bool {
@@ -198,7 +189,7 @@ pub fn trim_js_end(text: str) -> str {
         if !(std.text.Char.check(std.text.scalar_at(text, at)) is .Some(c) && is_js_space(c)) { break }
         end = at
     }
-    text[0..end].clone()
+    text[..end].clone()
 }
 
 /// `text` without space at either end, as JavaScript's `trim` gives it.
@@ -206,7 +197,7 @@ pub fn trim_js(text: str) -> str {
     let start: u64 = 0
     for c in text.chars() {
         if !is_js_space(c) { break }
-        start += if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+        start += utf8_size(c)
     }
-    trim_js_end(text[start..text.len()])
+    trim_js_end(text[start..])
 }

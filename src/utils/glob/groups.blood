@@ -1,0 +1,111 @@
+/// Rewrites the groups of a glob as Node does before it builds an expression.
+namespace bskills.utils
+
+/// What happens to a group that is all of an option of another group.
+@derive(Eq, Copy)
+priv enum GroupNesting {
+    /// Its options take the place of the option.
+    Splice,
+    /// The same, with an empty option, because the inner group also matches nothing.
+    SpliceWithEmpty,
+    /// When it is the only option, both become one group of this kind.
+    Become { kind: GroupKind },
+    /// Both stay.
+    Keep,
+}
+
+priv fn nesting_of(outer: GroupKind, inner: GroupKind) -> GroupNesting {
+    match (outer, inner) {
+        (.Not, .Once) | (.Once, .Once) => .Splice,
+        (.Not, .Optional) | (.Once, .Optional) => .SpliceWithEmpty,
+        (.Not, .Not) => .Become(.Once),
+        (.Not, _) => .Keep,
+        (.Once, _) => .Become(inner),
+        (.Optional, .Optional) | (.Optional, .Once) => .Splice,
+        (.Optional, .AnyTimes) | (.Optional, .AtLeastOnce) => .Become(.AnyTimes),
+        (.AtLeastOnce, .AtLeastOnce) | (.AtLeastOnce, .Once) => .Splice,
+        (.AtLeastOnce, .Optional) | (.AtLeastOnce, .AnyTimes) => .SpliceWithEmpty,
+        (_, .Not) => .Keep,
+        (.AnyTimes, _) => .Splice,
+    }
+}
+
+/// Merges groups that stand directly inside other groups. This changes what `!(!(a))` matches, so
+/// it is more than a speedup.
+priv fn flatten_parts(parts: [GlobPart]) -> Vec<GlobPart> {
+    [(if part is .Group { group } { GlobPart.Group { group: flatten_group(group) } } else { part.clone() }) for part in parts]
+}
+
+priv fn flatten_group(source: GlobGroup) -> GlobGroup {
+    let group = source.clone()
+    // Node stops after ten rounds too.
+    for _ in 0..10 {
+        let changed = false
+        let i: u64 = 0
+        while i < group.options.len() {
+            group.options[i].parts = flatten_parts(group.options[i].parts)
+            if only_group(group.options[i]) is .Some(inner) {
+                let nesting = nesting_of(group.kind, inner.kind)
+                if nesting is .Splice | .SpliceWithEmpty {
+                    let later = group.options[i + 1..].to_vec()
+                    group.options.truncate(i)
+                    group.options.append_cloned(inner.options)
+                    if nesting is .SpliceWithEmpty { group.options.push(GlobOption { parts: [.Text { text: "" }], can_start: false }) }
+                    group.options.append_move(move later)
+                    changed = true
+                } else if nesting is .Become { kind } && group.options.len() == 1 {
+                    group = GlobGroup { kind, options: inner.options.clone(), is_empty: false }
+                    changed = true
+                }
+            }
+            i += 1
+        }
+        if !changed { break }
+    }
+    group
+}
+
+/// The group that is all of `option`.
+priv fn only_group(option: GlobOption) -> Option<GlobGroup> {
+    if option.parts.len() == 1 && option.parts[0] is .Group { group } { .Some(group.clone()) } else { .None }
+}
+
+/// Appends to each option of a `!(..)` what follows the group, up to the end of the pattern. The
+/// group then rejects a text only when an option and the rest match all of it.
+priv fn append_rest_to_negations(parts: [GlobPart], outer_rest: [GlobPart]) -> Vec<GlobPart> {
+    // From the last part to the first, because a group needs the finished parts after it.
+    let done: Vec<GlobPart> = []
+    for i in 0..parts.len() {
+        let part = parts[parts.len() - 1 - i]
+        let .Group { group } = part else {
+            done.push(part.clone())
+            continue
+        }
+        let rest = done.clone()
+        rest.reverse()
+        rest.append_move(outer_rest.to_vec())
+        let options: Vec<GlobOption> = []
+        for option in group.options {
+            let option_parts = append_rest_to_negations(option.parts, rest)
+            if group.kind is .Not { option_parts.append_move(copied_parts(rest)) }
+            options.push(GlobOption { parts: move option_parts, can_start: option.can_start })
+        }
+        done.push(.Group { group: GlobGroup { kind: group.kind, options, is_empty: group.is_empty } })
+    }
+    done.reverse()
+    done
+}
+
+/// A copy of `parts` as Node makes it, which loses two of its marks.
+priv fn copied_parts(parts: [GlobPart]) -> Vec<GlobPart> {
+    let out: Vec<GlobPart> = []
+    for part in parts {
+        let .Group { group } = part else {
+            out.push(part.clone())
+            continue
+        }
+        let options = [GlobOption { parts: copied_parts(group.options[i].parts), can_start: i == 0 } for i in 0..group.options.len()]
+        out.push(.Group { group: GlobGroup { kind: group.kind, options, is_empty: false } })
+    }
+    out
+}

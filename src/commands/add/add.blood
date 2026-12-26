@@ -40,7 +40,7 @@ pub fn Context.add_skills(mut ctx: Context, source: Option<str>, options: AddOpt
     let console = ctx.console.clone()
     ctx.console.quiet = console.quiet || options.quiet
     ctx.console.json = console.json || options.json
-    ctx.console.rail_warnings = true
+    ctx.console.marks_warnings = true
     let run = AddRun { explicit_yes: options.explicit_yes ?? options.yes, options: options.clone() }
     let outcome = ctx.run_add_reporting_errors(mut run, source ?? "")
     for dir in run.temp_dirs { ctx.release_temp_dir(dir) }
@@ -54,7 +54,7 @@ pub fn Context.add_skills(mut ctx: Context, source: Option<str>, options: AddOpt
     if outcome.agents is .Some(agents) { status = std.num.max(status, ctx.offer_find_skills(run.options, agents)) }
     ctx.console.quiet = console.quiet
     ctx.console.json = console.json
-    ctx.console.rail_warnings = console.rail_warnings
+    ctx.console.marks_warnings = console.marks_warnings
     status
 }
 

@@ -24,9 +24,9 @@ pub fn Context.refuses_changes(ctx: Context, changes: Vec<str>) -> bool needs { 
 /// Syncs the project. The config must be loaded. Answers the exit status.
 pub fn Context.sync_skills(mut ctx: Context, asked: SyncOptions) -> u8 needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
     let options = asked.clone()
-    let had_rail_warnings = ctx.console.rail_warnings
-    ctx.console.rail_warnings = true
-    defer { ctx.console.rail_warnings = had_rail_warnings }
+    let marked_warnings = ctx.console.marks_warnings
+    ctx.console.marks_warnings = true
+    defer { ctx.console.marks_warnings = marked_warnings }
     let console = ctx.console.clone()
     if ctx.running_agent is .Some(_) { options.yes = true }
     let plan = ctx.plan_sync(options) catch { SyncEnded { status } => return status, _ => ? }

@@ -177,7 +177,7 @@ pub fn Context.report_install_results(ctx: Context, results: Vec<TargetInstallRe
         for r in installed { if !names.contains(r.skill) { names.push(r.skill.clone()) } }
         let lines = ctx.installed_lines(names, installed, failed, agents, global)
         let title = palette.green("Installed ${bskills.ui.pluralize(names.len(), "skill")}")
-        ctx.console.log_success(bskills.ui.rail_section(title, std.text.join(lines, "\n")))
+        ctx.console.log_success(bskills.ui.titled_section(title, std.text.join(lines, "\n")))
 
         let copied: Vec<str> = []
         for r in installed {

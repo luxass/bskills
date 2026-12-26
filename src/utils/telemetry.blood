@@ -48,10 +48,10 @@ pub fn Telemetry.new(version: str, is_ci: bool, agent: Option<str>, configured: 
     Telemetry { version: version.clone(), is_ci, agent: agent.clone(), configured }
 }
 
-/// An opt-out variable counts when it holds anything but `0` and `false`.
+/// An opt-out variable counts when it holds anything but `0` and `false`, even only spaces.
 priv fn is_opt_out(name: str) -> bool needs { std.sys.Env } {
-    let raw: str = std.sys.Env.var(name) ?? ""
-    let value: str = std.text.lower(raw.trim())
+    let raw = std.sys.Env.var(name) ?? ""
+    let value = std.text.ascii_lower_str(raw.trim())
     raw != "" && value != "0" && value != "false"
 }
 
@@ -75,7 +75,7 @@ priv fn push_flag(mut query: str, key: str, is_set: bool) {
 
 /// The query string of `event`, with the fields that every event shares first.
 priv fn telemetry_query(t: Telemetry, event: TelemetryEvent) -> str {
-    let query: str = ""
+    let query = ""
     if t.version != "" { push_param(mut query, "v", t.version) }
     push_flag(mut query, "ci", t.is_ci)
     push_optional(mut query, "agent", t.agent)
@@ -129,10 +129,11 @@ pub fn Telemetry.track(mut t: Telemetry, event: TelemetryEvent) needs { std.sys.
 
 /// The requests for the events that wait. Each gives up after `timeout_ms`.
 priv fn telemetry_requests(t: Telemetry, timeout_ms: u64) -> Vec<http.ClientRequest> {
+    let timeout = http.ClientTimeout { connect_ms: timeout_ms, headers_ms: timeout_ms, total_ms: timeout_ms, idle_ms: timeout_ms }
     let requests: Vec<http.ClientRequest> = []
     for url in t.pending {
         let request = http.ClientRequest.new(.Get, url)
-        request.timeout = http.ClientTimeout { connect_ms: timeout_ms, headers_ms: timeout_ms, total_ms: timeout_ms, idle_ms: timeout_ms }
+        request.timeout = timeout
         request.max_response_bytes = MAX_TELEMETRY_RESPONSE_BYTES
         requests.push(request)
     }

@@ -8,6 +8,19 @@ priv const MAX_EXPANSION_BYTES: u64 = 4000000
 priv const PLAIN_OPEN: str = "\u{0}o"
 priv const PLAIN_CLOSE: str = "\u{0}c"
 
+/// The patterns that `pattern` stands for, without repeats.
+priv fn expand_braces(pattern: str) -> Vec<str> {
+    if !has_brace_pair(pattern) { return [pattern.clone()] }
+    let text = if pattern.starts_with("{}") { "${PLAIN_OPEN}${PLAIN_CLOSE}${pattern[2..]}" } else { pattern.clone() }
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for expanded in expand_brace_text(text, true) {
+        let plain = expanded.replace(PLAIN_OPEN, "{").replace(PLAIN_CLOSE, "}")
+        if seen.insert(plain.clone()) { out.push(move plain) }
+    }
+    out
+}
+
 /// A pair of braces around `body`.
 priv struct BracePair {
     before: str,
@@ -38,14 +51,15 @@ priv fn find_brace_pair(text: str) -> Option<BracePair> {
 
 /// The parts of `text` between the commas outside its braces.
 priv fn split_brace_options(text: str) -> Vec<str> {
-    let .Some(pair) = find_brace_pair(text) else { return [part.clone() for part in text.split(",")] }
-    let parts: Vec<str> = [part.clone() for part in pair.before.split(",")]
+    let .Some(pair) = find_brace_pair(text) else { return text.split(",") }
+    let parts = pair.before.split(",")
     let last = parts.len() - 1
     parts[last].push("{${pair.body}}")
     if pair.after != "" {
         let rest = split_brace_options(pair.after)
         parts[last].push(rest[0])
-        for i in 1..rest.len() { parts.push(rest[i].clone()) }
+        rest.drop_front(1)
+        parts.append_move(move rest)
     }
     parts
 }
@@ -66,17 +80,15 @@ priv fn combine_expansions(starts: [str], middle: str, ends: [str], drop_empty: 
     out
 }
 
-priv fn is_letter_byte(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
-
 priv fn is_brace_number(text: str) -> bool {
-    let digits = if text.starts_with("-") { text[1..].clone() } else { text.clone() }
+    let digits: [u8] = if text.starts_with("-") { text[1..] } else { text }
     // More digits than this do not fit the integer; upstream loses precision there.
-    digits != "" && digits.len() < 16 && std.bytes.of_str(digits).all({ b => b >= '0' && b <= '9' })
+    digits.len() > 0 && digits.len() < 16 && digits.all({ b => std.text.is_ascii_digit(b) })
 }
 
 priv fn is_zero_padded(text: str) -> bool {
     let at: u64 = if text.starts_with("-") { 1 } else { 0 }
-    text.len() > at + 1 && text.byte(at) == '0' && text.byte(at + 1) >= '0' && text.byte(at + 1) <= '9'
+    text.len() > at + 1 && text.byte(at) == '0' && std.text.is_ascii_digit(text.byte(at + 1))
 }
 
 priv fn brace_number(text: str) -> i64 { std.text.parse_i64(text) ?? 0 }
@@ -91,11 +103,11 @@ priv fn zero_padded(value: i64, width: u64) -> str {
 
 /// The texts of a sequence such as `1..3`, `a..e` or `01..10..2`, or `.None` for other bodies.
 priv fn expand_sequence(body: str) -> Option<Vec<str>> {
-    let parts: Vec<str> = [part.clone() for part in body.split("..")]
+    let parts = body.split("..")
     if parts.len() < 2 || parts.len() > 3 { return .None }
     if parts.len() == 3 && !is_brace_number(parts[2]) { return .None }
     let numeric = is_brace_number(parts[0]) && is_brace_number(parts[1])
-    let alphabetic = parts[0].len() == 1 && parts[1].len() == 1 && is_letter_byte(parts[0].byte(0)) && is_letter_byte(parts[1].byte(0))
+    let alphabetic = parts[0].len() == 1 && parts[1].len() == 1 && std.text.is_ascii_alpha(parts[0].byte(0)) && std.text.is_ascii_alpha(parts[1].byte(0))
     if !numeric && !alphabetic { return .None }
     let from = if numeric { brace_number(parts[0]) } else { parts[0].byte(0).to_i64() }
     let to = if numeric { brace_number(parts[1]) } else { parts[1].byte(0).to_i64() }
@@ -103,7 +115,7 @@ priv fn expand_sequence(body: str) -> Option<Vec<str>> {
     if step < 0 { step = 0 - step }
     if step == 0 { step = 1 }
     let padded = parts.any({ part => is_zero_padded(part) })
-    let width = if !padded { 0 } else if parts[0].len() > parts[1].len() { parts[0].len() } else { parts[1].len() }
+    let width = if padded { std.num.max(parts[0].len(), parts[1].len()) } else { 0 }
     let out: Vec<str> = []
     let value = from
     while (if from <= to { value <= to } else { value >= to }) && out.len() < MAX_EXPANSIONS {
@@ -122,70 +134,63 @@ priv fn expand_sequence(body: str) -> Option<Vec<str>> {
 
 /// Whether a comma stands before a later `}`, so that a pair without options may still close late.
 priv fn has_late_options(text: str) -> bool {
-    let i: u64 = 0
-    while i < text.len() {
-        if text.byte(i) == ',' && !(i + 1 < text.len() && text.byte(i + 1) == ',') && text[i..].contains("}") { return true }
-        i += 1
+    for i in 0..text.len() {
+        if text.byte(i) == ',' && !text[i + 1..].starts_with(",") && text[i..].contains("}") { return true }
     }
     false
 }
 
-/// `top` is false for the options inside other braces, which may be empty.
-priv fn expand_brace_text(text: str, top: bool) -> Vec<str> {
+/// The texts that `text` stands for. `at_top` is false for the options inside other braces, which
+/// may be empty.
+priv fn expand_brace_text(text: str, at_top: bool) -> Vec<str> {
     let done: Vec<str> = [""]
     let rest = text.clone()
-    let is_top = top
+    let is_top = at_top
+    // Set by the first pair: whether an empty result counts.
     let drop_empty = false
-    let first = true
-    loop {
-        let .Some(pair) = find_brace_pair(rest) else { return combine_expansions(done, rest, [""], drop_empty) }
-        let drop_now = drop_empty && pair.after == ""
+    let is_first = true
+    while find_brace_pair(rest) is .Some(pair) {
+        let values: Vec<str> = []
         if pair.before.ends_with("$") {
-            done = combine_expansions(done, "${pair.before}{${pair.body}}", [""], drop_now)
-            first = false
+            values.push("{${pair.body}}")
+        } else if expand_sequence(pair.body) is .Some(items) {
+            values = items.clone()
+        } else if pair.body.contains(",") {
+            if is_first { drop_empty = is_top }
+            values = expand_brace_options(pair.body)
+        } else if has_late_options(pair.after) {
+            rest = "${pair.before}{${pair.body}${PLAIN_CLOSE}${pair.after}"
+            is_top = true
+            continue
         } else {
-            let sequence = expand_sequence(pair.body)
-            if sequence is .None && !pair.body.contains(",") {
-                if has_late_options(pair.after) {
-                    rest = "${pair.before}{${pair.body}${PLAIN_CLOSE}${pair.after}"
-                    is_top = true
-                    continue
-                }
-                return combine_expansions(done, rest, [""], drop_empty)
-            }
-            if first {
-                drop_empty = is_top && sequence is .None
-                first = false
-            }
-            drop_now = drop_empty && pair.after == ""
-            let values: Vec<str> = []
-            if sequence is .Some(items) {
-                values = items.clone()
-            } else {
-                let options = split_brace_options(pair.body)
-                if options.len() == 1 {
-                    options = [("{${option}}") for option in expand_brace_text(options[0], false)]
-                    if options.len() == 1 {
-                        done = combine_expansions(done, "${pair.before}${options[0]}", [""], drop_now)
-                        if pair.after == "" { return done }
-                        rest = pair.after.clone()
-                        continue
-                    }
-                }
-                let size: u64 = 0
-                for option in options {
-                    for value in expand_brace_text(option, false) {
-                        if values.len() >= MAX_EXPANSIONS || size + value.len() > MAX_EXPANSION_BYTES { break }
-                        size += value.len()
-                        values.push(value.clone())
-                    }
-                }
-            }
-            done = combine_expansions(done, pair.before, values, drop_now)
+            break
         }
+        is_first = false
+        done = combine_expansions(done, pair.before, values, drop_empty && pair.after == "")
         if pair.after == "" { return done }
         rest = pair.after.clone()
     }
+    combine_expansions(done, rest, [""], drop_empty)
+}
+
+/// The texts that the options in `body` stand for, up to the limits. A single option, as in
+/// `{{a,b}}`, keeps its braces.
+priv fn expand_brace_options(body: str) -> Vec<str> {
+    let options = split_brace_options(body)
+    if options.len() == 1 {
+        options = ["{${option}}" for option in expand_brace_text(options[0], false)]
+        if options.len() == 1 { return options }
+    }
+    let values: Vec<str> = []
+    let size: u64 = 0
+    for option in options {
+        for value in expand_brace_text(option, false) {
+            if values.len() >= MAX_EXPANSIONS || size + value.len() > MAX_EXPANSION_BYTES { break }
+            size += value.len()
+            values.push(value.clone())
+        }
+    }
+    values
 }
 
 /// Whether an opening brace has a closing one before the next opening one.
@@ -196,20 +201,4 @@ priv fn has_brace_pair(pattern: str) -> bool {
         if b == '}' && open { return true }
     }
     false
-}
-
-/// The patterns that `pattern` stands for, without repeats.
-priv fn expand_braces(pattern: str) -> Vec<str> {
-    if !has_brace_pair(pattern) { return [pattern.clone()] }
-    let text = if pattern.starts_with("{}") { "${PLAIN_OPEN}${PLAIN_CLOSE}${pattern[2..]}" } else { pattern.clone() }
-    let seen: std.Set<str> = std.Set.new()
-    let out: Vec<str> = []
-    for expanded in expand_brace_text(text, true) {
-        let plain = expanded.replace(PLAIN_OPEN, "{").replace(PLAIN_CLOSE, "}")
-        if !seen.contains(plain) {
-            seen.insert(plain.clone())
-            out.push(move plain)
-        }
-    }
-    out
 }

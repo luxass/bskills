@@ -3,7 +3,7 @@ namespace bskills.config
 /// The file after setting `key` to `value`, or removing it when `value` is "".
 priv fn edited(content: str, key: str, value: str) -> str fails { bskills.core.Diag } {
     let parts: Vec<str> = [part.clone() for part in key.split(".")]
-    let next: Option<std.json.Value> = if value == "" { .None } else { .Some(parse_config_set_value(key, [value.clone()], ["codex", "cursor"])?) }
+    let next: Option<std.json.Value> = if value == "" { .None } else { .Some(parse_config_set_value(ConfigKey.parse(key)?, [value.clone()], ["codex", "cursor"])?) }
     edit_yaml("f", content, parts, next)? ?? content
 }
 
@@ -62,7 +62,7 @@ test "rejects a local config that links out of the project" {
         std.sys.Fs.symlink(outside, local_config_path(project))?
         for write in [false, true] {
             let code = try {
-                if write { let _ = set_config_value(local_config_path(project), "mode", ["auto"], .Project, [])? } else { let _ = read_config_file(local_config_path(project), .Local, project, [])? }
+                if write { let _ = set_config_value(local_config_path(project), .Mode, ["auto"], .Project, [])? } else { let _ = read_config_file(local_config_path(project), .Local, project, [])? }
                 "accepted"
             } catch {
                 bskills.core.Diag { code, .. } => code.clone(),

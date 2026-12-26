@@ -2,7 +2,7 @@
 namespace bskills.commands
 
 /// The keys that `config list` shows. `audit` shows as its two parts.
-priv fn shown_config_keys() -> Vec<str> { [key.clone() for key in bskills.config.config_key_paths() if key != "audit"] }
+priv fn shown_config_keys() -> Vec<bskills.config.ConfigKey> { [key for key in bskills.config.ConfigKey.all() if !(key is .Audit)] }
 
 /// `value` as plain text without terminal escapes.
 priv fn plain_config_text(value: std.json.Value) -> str {
@@ -38,15 +38,16 @@ priv fn longest(texts: Vec<str>) -> u64 {
 /// `config` as the object that a config file would hold.
 priv fn config_object(config: bskills.config.SkillsConfig) -> std.json.Value {
     let object = bskills.lock.empty_object()
-    for key in shown_config_keys() {
+    for shown in shown_config_keys() {
+        let key = shown.path()
         let at = std.bytes.find_byte(key, 0, key.len(), '.')
         let top = key[0..at].clone()
         if top == "audit" {
             // A boolean when only `enabled` is set.
-            if bskills.config.raw_config_value(config, "audit") is .Some(audit) { bskills.lock.set_member(mut object, "audit", audit.clone()) }
+            if bskills.config.raw_config_value(config, .Audit) is .Some(audit) { bskills.lock.set_member(mut object, "audit", audit.clone()) }
             continue
         }
-        let .Some(value) = bskills.config.raw_config_value(config, key) else { continue }
+        let .Some(value) = bskills.config.raw_config_value(config, shown) else { continue }
         if at == key.len() {
             bskills.lock.set_member(mut object, key, value.clone())
             continue
@@ -108,9 +109,9 @@ priv fn Context.config_file_listing(ctx: Context, target: ConfigTarget, json: bo
     }
     if !exists { return "${dim}No ${target.id()} config file found at ${path}${reset}" }
     let lines: Vec<str> = ["${palette.start_bold()}${target.id()} config${reset} ${dim}(${path})${reset}"]
-    let keys = shown_config_keys()
-    for key in keys {
-        if bskills.config.raw_config_value(config, key) is .Some(value) { lines.push("  ${pad_end(key, longest(keys))}  ${config_value_line(value)}") }
+    let names = [key.path() for key in shown_config_keys()]
+    for key in shown_config_keys() {
+        if bskills.config.raw_config_value(config, key) is .Some(value) { lines.push("  ${pad_end(key.path(), longest(names))}  ${config_value_line(value)}") }
     }
     if lines.len() == 1 { lines.push("  ${dim}(empty)${reset}") }
     std.text.join(lines, "\n")
@@ -131,9 +132,9 @@ priv fn Context.merged_config_listing(ctx: Context, json: bool) -> str
         let effective = bskills.lock.empty_object()
         for key in keys {
             let row = bskills.lock.empty_object()
-            bskills.lock.set_member(mut row, "value", bskills.config.effective_config_value(loaded.config, key) ?? .Null)
+            bskills.lock.set_member(mut row, "value", bskills.config.effective_config_value(loaded.config, key))
             bskills.lock.set_member(mut row, "source", bskills.lock.json_text(loaded.origin(key).id()))
-            bskills.lock.set_member(mut effective, key, move row)
+            bskills.lock.set_member(mut effective, key.path(), move row)
         }
         let object = bskills.lock.empty_object()
         bskills.lock.set_member(mut object, "sources", move sources)
@@ -152,11 +153,11 @@ priv fn Context.merged_config_listing(ctx: Context, json: bool) -> str
     }
     if lines.len() == 1 { lines.push("  ${dim}(defaults)${reset}") }
     lines.push("")
-    let values: Vec<str> = [config_value_line(bskills.config.effective_config_value(loaded.config, key) ?? .Null) for key in keys]
+    let values: Vec<str> = [config_value_line(bskills.config.effective_config_value(loaded.config, key)) for key in keys]
     let value_width = std.num.min(longest(values), 32)
     for i in 0..keys.len() {
         let source = loaded.origin(keys[i])
-        let key = pad_end(keys[i], longest(keys))
+        let key = pad_end(keys[i].path(), longest([key.path() for key in keys]))
         let gap = pad_end("", std.num.max(value_width + 2, bskills.ui.text_width(values[i]) + 2) - bskills.ui.text_width(values[i]))
         lines.push(if source == .Default {
             "  ${dim}${key}${reset}  ${dim}${values[i]}${reset}${gap}${dim}default${reset}"
@@ -179,19 +180,19 @@ priv fn origin_badge(palette: bskills.ui.Palette, source: bskills.config.ConfigS
 pub fn Context.config_get(ctx: Context, parsed: ParsedArgs, words: Vec<str>, json: bool) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { bskills.core.Diag, std.sys.IoError } {
     let key = config_key(words, "config get", "a key name")?
-    bskills.config.assert_config_key(key)?
+    let setting = bskills.config.ConfigKey.parse(key)?
     let target = config_target(parsed)?
     let value: Option<std.json.Value> = .None
     let source: Option<str> = .None
     if target.is_explicit {
         if bskills.config.discover_config_file(target.default_path(ctx.host.cwd))? is .Some(found) {
-            value = bskills.config.raw_config_value(ctx.read_target(target, found.path)?.config, key)
+            value = bskills.config.raw_config_value(ctx.read_target(target, found.path)?.config, setting)
         }
         if value is .Some(_) { source = .Some(target.id()) }
     } else {
         let loaded = ctx.merged_config(json)?
-        value = bskills.config.effective_config_value(loaded.config, key)
-        source = .Some(loaded.origin(key).id())
+        value = .Some(bskills.config.effective_config_value(loaded.config, setting))
+        source = .Some(loaded.origin(setting).id())
     }
     if json {
         let object = bskills.lock.empty_object()

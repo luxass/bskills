@@ -4,13 +4,6 @@ namespace bskills.utils
 /// Node refuses longer patterns.
 priv const MAX_GLOB_LENGTH: u64 = 65536
 
-@derive(Eq)
-priv enum GlobPathPart {
-    /// `**`: any number of folders whose names do not start with a dot.
-    Folders,
-    Segment { segment: GlobSegment },
-}
-
 /// A compiled glob. It differs from Node.js in two places: `[:alpha:]` and the other named classes
 /// hold ASCII characters only, and an empty group after a `!(..)`, as in `!(a)+()`, is plain text.
 pub struct Glob {
@@ -19,35 +12,18 @@ pub struct Glob {
     priv is_empty: bool,
 }
 
-/// The parts of `path`, without `.` and empty parts in the middle, and without `folder/..`.
-priv fn glob_path_parts(path: str) -> Vec<str> {
-    let raw: Vec<str> = [part.clone() for part in path.split("/")]
-    let parts: Vec<str> = []
-    for i in 0..raw.len() {
-        let is_middle = i > 0 && i + 1 < raw.len()
-        if is_middle && (raw[i] == "" || raw[i] == ".") { continue }
-        let last = if parts.len() > 0 { parts[parts.len() - 1].clone() } else { "" }
-        if raw[i] == ".." && last != "" && last != "." && last != ".." && last != "**" {
-            let _ = parts.pop() ?? ""
-            continue
-        }
-        if raw[i] == "**" && last == "**" { continue }
-        parts.push(raw[i].clone())
-    }
-    if parts.len() == 2 && parts[0] == "." && (parts[1] == "." || parts[1] == "") { let _ = parts.pop() ?? "" }
-    if parts.len() == 0 { parts.push("") }
-    parts
+@derive(Eq)
+priv enum GlobPathPart {
+    /// `**`: any number of folders whose names do not start with a dot.
+    Folders,
+    Segment { segment: GlobSegment },
 }
 
 pub fn Glob.new(pattern: str) -> Glob {
     let glob = Glob { patterns: [], is_empty: pattern == "" }
     if pattern.len() > MAX_GLOB_LENGTH { return glob }
     for expanded in expand_braces(pattern.replace("\\", "/")) {
-        let parts: Vec<GlobPathPart> = []
-        for part in glob_path_parts(expanded) {
-            parts.push(if part == "**" { .Folders } else { .Segment { segment: compile_glob_segment(part) } })
-        }
-        glob.patterns.push(move parts)
+        glob.patterns.push([(if part == "**" { GlobPathPart.Folders } else { .Segment(compile_glob_segment(part)) }) for part in glob_path_parts(expanded)])
     }
     glob
 }
@@ -79,4 +55,24 @@ priv fn matches_glob_parts(pattern: [GlobPathPart], file: [str]) -> bool {
         }
     }
     reached[len] || (reached[len - 1] && file[len - 1] == "")
+}
+
+/// The parts of `path`, without `.` and empty parts in the middle, and without `folder/..`.
+priv fn glob_path_parts(path: str) -> Vec<str> {
+    let raw = path.split("/")
+    let parts: Vec<str> = []
+    for i in 0..raw.len() {
+        let is_middle = i > 0 && i + 1 < raw.len()
+        if is_middle && (raw[i] == "" || raw[i] == ".") { continue }
+        let last = if parts.len() > 0 { parts[parts.len() - 1].clone() } else { "" }
+        if raw[i] == ".." && last != "" && last != "." && last != ".." && last != "**" {
+            parts.truncate(parts.len() - 1)
+            continue
+        }
+        if raw[i] == "**" && last == "**" { continue }
+        parts.push(raw[i].clone())
+    }
+    if parts.len() == 2 && parts[0] == "." && (parts[1] == "." || parts[1] == "") { parts.truncate(1) }
+    if parts.len() == 0 { parts.push("") }
+    parts
 }

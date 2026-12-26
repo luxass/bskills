@@ -1,13 +1,6 @@
 /// Draws the searchable list as lines of text.
 namespace bskills.ui
 
-/// The room for a prompt. `rows` is `.None` when the terminal does not tell.
-@derive(Eq, Show, Copy)
-pub struct ScreenSize {
-    pub columns: u64 = 80,
-    pub rows: Option<u64> = .None,
-}
-
 /// The items with one entry for each value.
 priv fn distinct_items(items: Vec<SearchItem>) -> Vec<SearchItem> {
     let seen: Vec<str> = []
@@ -51,13 +44,13 @@ priv fn search_summary(prompt: SearchPrompt) -> str {
 
 /// `Universal (.agents/skills)` as `Universal`.
 priv fn without_last_parentheses(title: str) -> str {
-    let text = std.text.trim(title).clone()
+    let text = title.trim()
     if !text.ends_with(")") { return title.clone() }
     let at = text.len() - 1
     while at > 0 {
         at -= 1
         if text.byte(at) == ')' { break }
-        if text.byte(at) == '(' { return bskills.utils.trim_js_end(text[0..at]) }
+        if text.byte(at) == '(' { return bskills.utils.trim_js_end(text[..at]) }
     }
     title.clone()
 }
@@ -74,41 +67,37 @@ priv fn search_frame(prompt: SearchPrompt, palette: Palette, size: ScreenSize) -
 /// The open prompt. When the terminal is too short, the list shrinks first, then the detail text
 /// goes, then the summary.
 priv fn active_search_frame(prompt: SearchPrompt, palette: Palette, size: ScreenSize) -> Vec<str> {
+    // One row stays free, so that the terminal does not scroll.
+    let max_rows = if size.rows is .Some(rows) { std.num.max(rows, 2) - 1 } else { std.u64.MAX }
     let show_detail = prompt.options.show_detail
     let show_summary = prompt.options.show_selected_summary
-    let limit: Option<u64> = if size.rows is .Some(rows) { .Some(if rows > 2 { rows - 1 } else { 1 }) } else { .None }
-    let lines = fitted_search_frame(prompt, palette, size, limit, show_detail, show_summary)
-    let .Some(max_rows) = limit else { return lines }
-    if show_detail && rows_for_lines(lines, size.columns) > max_rows {
-        show_detail = false
-        lines = fitted_search_frame(prompt, palette, size, limit, show_detail, show_summary)
-    }
-    if show_summary && rows_for_lines(lines, size.columns) > max_rows {
-        lines = fitted_search_frame(prompt, palette, size, limit, show_detail, false)
+    let lines: Vec<str> = []
+    for (detail, summary) in [(show_detail, show_summary), (false, show_summary), (false, false)] {
+        lines = fitted_search_frame(prompt, palette, size.columns, max_rows, detail, summary)
+        if rows_for_lines(lines, size.columns) <= max_rows { break }
     }
     lines
 }
 
-priv fn fitted_search_frame(prompt: SearchPrompt, palette: Palette, size: ScreenSize, limit: Option<u64>, show_detail: bool, show_summary: bool) -> Vec<str> {
+/// The frame with as many items as fit in `max_rows`, but at least one.
+priv fn fitted_search_frame(prompt: SearchPrompt, palette: Palette, columns: u64, max_rows: u64, show_detail: bool, show_summary: bool) -> Vec<str> {
     let head = search_head_lines(prompt, palette)
-    let foot = search_foot_lines(prompt, palette, size.columns, show_detail, show_summary)
-    let visible = if prompt.options.max_visible == 0 { 1 } else { prompt.options.max_visible }
-    while true {
+    let foot = search_foot_lines(prompt, palette, columns, show_detail, show_summary)
+    let visible = std.num.max(prompt.options.max_visible, 1)
+    loop {
         let lines = head.clone()
-        for line in search_item_lines(prompt, palette, visible) { lines.push(line.clone()) }
-        for line in foot { lines.push(line.clone()) }
-        let fits = if limit is .Some(max_rows) { rows_for_lines(lines, size.columns) <= max_rows } else { true }
-        if fits || visible == 1 { return lines }
+        lines.append_move(search_item_lines(prompt, palette, visible))
+        lines.append_cloned(foot)
+        if visible == 1 || rows_for_lines(lines, columns) <= max_rows { return lines }
         visible -= 1
     }
-    head
 }
 
 priv fn search_head_lines(prompt: SearchPrompt, palette: Palette) -> Vec<str> {
     let lines: Vec<str> = ["  ${palette.cyan("?")} ${palette.bold(prompt.options.message)}"]
     if visible_locked_section(prompt) is .Some(locked) {
         let labels: Vec<str> = [item.label.clone() for item in locked.items]
-        while labels.len() > 2 { let _ = labels.pop() ?? "" }
+        labels.truncate(2)
         let hidden = locked.items.len() + locked.hidden_count - labels.len()
         let list = if hidden > 0 { "${std.text.join(labels, ", ")} +${hidden} more" } else { std.text.join(labels, ", ") }
         lines.push("    ${palette.green("◉")} ${palette.dim(locked.title)} ${palette.dim("· ${list}")}")
@@ -132,11 +121,9 @@ priv fn row_label(palette: Palette, label: str, at_cursor: bool) -> str { if at_
 
 /// What the row at the cursor is about.
 priv fn search_detail(prompt: SearchPrompt) -> str {
-    let offset: u64 = if has_select_all(prompt) { 1 } else { 0 }
-    if offset == 1 && prompt.cursor == 0 { return "Select or clear all ${distinct_items(prompt.options.items).len()} skills." }
-    let entries = search_entries(prompt)
-    if prompt.cursor - offset >= entries.len() { return "" }
-    match entries[prompt.cursor - offset] {
+    let .Some(entry) = entry_at_cursor(prompt) else { return "" }
+    match entry {
+        .All => "Select or clear all ${distinct_items(prompt.options.items).len()} skills.",
         .Group { name, items, .. } => "Select all ${items.len()} skills in ${name}.",
         .Item { index } => prompt.options.items[index].detail.clone(),
     }
@@ -182,16 +169,17 @@ priv fn search_item_lines(prompt: SearchPrompt, palette: Palette, limit: u64) ->
     let offset: u64 = if has_select_all(prompt) { 1 } else { 0 }
     let start: u64 = 0
     if entries.len() > limit && prompt.cursor > offset + limit / 2 {
-        start = prompt.cursor - offset - limit / 2
-        if start > entries.len() - limit { start = entries.len() - limit }
+        start = std.num.min(prompt.cursor - offset - limit / 2, entries.len() - limit)
     }
-    let end = if entries.len() - start < limit { entries.len() } else { start + limit }
+    let end = std.num.min(start + limit, entries.len())
     let label_width = hint_column(prompt, entries, start, end)
     let lines: Vec<str> = []
     for i in start..end {
         let at_cursor = i + offset == prompt.cursor
         let mark = cursor_mark(palette, at_cursor)
         match entries[i] {
+            // It stands above the list, in the head.
+            .All => {},
             .Group { name, items, collapsed } => {
                 let label = row_label(palette, palette.bold(name), at_cursor)
                 lines.push("  ${mark} ${palette.dim(if collapsed { "▸" } else { "▾" })} ${radio(palette, count_selected(prompt, items), items.len())} ${label}")
@@ -201,7 +189,7 @@ priv fn search_item_lines(prompt: SearchPrompt, palette: Palette, limit: u64) ->
                 let hint = if item.hint == "" { "" } else {
                     let width = text_width(item.label)
                     let gap = if label_width > width { label_width - width + 2 } else { 2 }
-                    "${repeated(" ", gap)}${palette.dim(item.hint)}"
+                    "${" ".repeat(gap)}${palette.dim(item.hint)}"
                 }
                 let label = row_label(palette, item.label, at_cursor)
                 lines.push("  ${mark} ${tree_mark(prompt, palette, shown, index)}${radio(palette, count_selected(prompt, [index]), 1)} ${label}${hint}")
@@ -220,11 +208,10 @@ priv fn hint_column(prompt: SearchPrompt, entries: Vec<SearchEntry>, start: u64,
     let widest: u64 = 0
     for i in start..end {
         if entries[i] is .Item { index } {
-            let width = text_width(prompt.options.items[index].label)
-            if width > widest { widest = width }
+            widest = std.num.max(widest, text_width(prompt.options.items[index].label))
         }
     }
-    if widest > 32 { 32 } else { widest }
+    std.num.min(widest, 32)
 }
 
 /// The branch in front of an item that belongs to a group.

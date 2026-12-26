@@ -43,6 +43,8 @@ pub struct SearchOptions {
 /// A row of the list. `index` and `items` count in `SearchOptions.items`.
 @derive(Eq, Show)
 pub enum SearchEntry {
+    /// The row that selects every item.
+    All,
     Item { index: u64 },
     Group { name: str, items: Vec<u64>, collapsed: bool },
 }
@@ -125,15 +127,21 @@ priv fn search_entries(prompt: SearchPrompt) -> Vec<SearchEntry> {
     build_search_entries(prompt.options.items, matching_items(prompt), prompt.options.select_groups, collapsed)
 }
 
+/// The row at the cursor, which counts the row for all items when there is one.
+priv fn entry_at_cursor(prompt: SearchPrompt) -> Option<SearchEntry> {
+    if !has_select_all(prompt) { return search_entries(prompt).get_cloned(prompt.cursor) }
+    if prompt.cursor == 0 { .Some(.All) } else { search_entries(prompt).get_cloned(prompt.cursor - 1) }
+}
+
+/// How many rows the cursor can reach.
+priv fn row_count(prompt: SearchPrompt) -> u64 { search_entries(prompt).len() + (if has_select_all(prompt) { 1 } else { 0 }) }
+
 priv fn has_select_all(prompt: SearchPrompt) -> bool { prompt.options.select_all && prompt.options.items.len() > 0 }
 
 /// The values that the prompt answers: the locked ones, then the chosen ones.
 priv fn search_answer(prompt: SearchPrompt) -> Vec<str> {
-    let values: Vec<str> = []
-    if prompt.options.locked is .Some(locked) {
-        for item in locked.items { values.push(item.value.clone()) }
-    }
-    for value in prompt.selected { values.push(value.clone()) }
+    let values: Vec<str> = if prompt.options.locked is .Some(locked) { [item.value.clone() for item in locked.items] } else { [] }
+    values.append_cloned(prompt.selected)
     values
 }
 
@@ -149,42 +157,36 @@ priv fn press_search_key(mut prompt: SearchPrompt, key: Key) -> bool {
         return true
     }
     prompt.problem = ""
-    let entries = search_entries(prompt)
-    let offset: u64 = if has_select_all(prompt) { 1 } else { 0 }
-    let current: Option<SearchEntry> = if prompt.cursor >= offset && prompt.cursor - offset < entries.len() {
-        .Some(entries[prompt.cursor - offset].clone())
-    } else { .None }
     match key {
         .Escape => prompt.status = .Cancelled,
         .Up => prompt.move_up(),
-        .Down => prompt.move_down(entries.len() + offset),
-        .Right => return can_collapse(prompt) && prompt.unfold(current),
-        .Left => return can_collapse(prompt) && prompt.fold(current, offset),
+        .Down => prompt.move_down(),
+        .Right => return can_collapse(prompt) && prompt.unfold(),
+        .Left => return can_collapse(prompt) && prompt.fold(),
         .Space => {
-            if offset == 1 && prompt.cursor == 0 {
-                toggle_items(mut prompt.selected, prompt.options.items, [i for i in 0..prompt.options.items.len()])
-            } else if current is .Some(entry) {
-                match entry {
-                    .Item { index } => toggle_items(mut prompt.selected, prompt.options.items, [index]),
-                    .Group { items, .. } => toggle_items(mut prompt.selected, prompt.options.items, items),
-                }
+            let indexes: Vec<u64> = match entry_at_cursor(prompt) {
+                .Some(.All) => [i for i in 0..prompt.options.items.len()],
+                .Some(.Group { items, .. }) => items.clone(),
+                .Some(.Item { index }) => [index],
+                .None => [],
             }
+            toggle_items(mut prompt.selected, prompt.options.items, indexes)
         },
         .Backspace => {
             let end = prompt.query.len()
-            prompt.query = if end == 0 { "" } else { prompt.query[0..std.text.char_start_before(prompt.query, end)].clone() }
+            if end > 0 { prompt.query = prompt.query[..std.text.char_start_before(prompt.query, end)].clone() }
             prompt.cursor = 0
         },
         .Ctrl { letter } => match letter {
             "c" => prompt.status = .Cancelled,
             "p" => prompt.move_up(),
-            "n" => prompt.move_down(entries.len() + offset),
+            "n" => prompt.move_down(),
             "a" => toggle_items(mut prompt.selected, prompt.options.items, matching_items(prompt)),
             _ => return false,
         },
         .Text { text } => {
             if !prompt.options.searchable { return false }
-            prompt.query = "${prompt.query}${text}"
+            prompt.query.push(text)
             prompt.cursor = 0
         },
         _ => return false,
@@ -194,31 +196,25 @@ priv fn press_search_key(mut prompt: SearchPrompt, key: Key) -> bool {
 
 priv fn SearchPrompt.move_up(mut prompt: SearchPrompt) { if prompt.cursor > 0 { prompt.cursor -= 1 } }
 
-priv fn SearchPrompt.move_down(mut prompt: SearchPrompt, rows: u64) { if prompt.cursor + 1 < rows { prompt.cursor += 1 } }
+priv fn SearchPrompt.move_down(mut prompt: SearchPrompt) { if prompt.cursor + 1 < row_count(prompt) { prompt.cursor += 1 } }
 
-priv fn SearchPrompt.unfold(mut prompt: SearchPrompt, current: Option<SearchEntry>) -> bool {
-    if current is .Some(entry) && entry is .Group { name, collapsed, .. } && collapsed {
-        remove_value(mut prompt.collapsed, name)
-        return true
-    }
-    false
+/// Opens the folded group at the cursor; answers whether there is one.
+priv fn SearchPrompt.unfold(mut prompt: SearchPrompt) -> bool {
+    let .Some(.Group { name, collapsed, .. }) = entry_at_cursor(prompt) else { return false }
+    if collapsed { remove_value(mut prompt.collapsed, name) }
+    collapsed
 }
 
-/// Folds the group at the cursor and puts the cursor on its row.
-priv fn SearchPrompt.fold(mut prompt: SearchPrompt, current: Option<SearchEntry>, offset: u64) -> bool {
-    let .Some(entry) = current else { return false }
-    let group = match entry {
-        .Group { name, .. } => name.clone(),
-        .Item { index } => prompt.options.items[index].group.clone(),
+/// Folds the group at the cursor, or that of the item there, and puts the cursor on its row.
+priv fn SearchPrompt.fold(mut prompt: SearchPrompt) -> bool {
+    let group = match entry_at_cursor(prompt) {
+        .Some(.Group { name, .. }) => name.clone(),
+        .Some(.Item { index }) => prompt.options.items[index].group.clone(),
+        .Some(.All) | .None => "",
     }
     if group == "" { return false }
     add_value(mut prompt.collapsed, group)
-    let entries = search_entries(prompt)
-    for i in 0..entries.len() {
-        if entries[i] is .Group { name, .. } && name == group {
-            prompt.cursor = i + offset
-            break
-        }
-    }
+    let at = search_entries(prompt).find_index({ entry => entry is .Group { name, .. } && name == group })
+    if at is .Some(i) { prompt.cursor = if has_select_all(prompt) { i + 1 } else { i } }
     true
 }
