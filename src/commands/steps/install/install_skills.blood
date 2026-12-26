@@ -85,7 +85,7 @@ priv fn Context.install_skill_to_targets(ctx: Context, source: SourceSkill, plac
     let every_target_skips = placement.mode == .Copy
     for target in targets {
         let options = bskills.agents.InstallOptions {
-            global: placement.global, mode: placement.mode, subagent: target.subagent.clone(), clones: ctx.clones.clone(),
+            global: placement.global, mode: placement.mode, subagent: target.subagent.clone(), clones: ctx.checkouts.roots.clone(),
             create_missing_agent_root: placement.create_all_roots || placement.create_roots_of.contains(target.agent),
         }
         let .Some(spec) = bskills.agents.get_agent(target.agent) else { continue }
@@ -153,8 +153,8 @@ pub fn Context.collect_installed(ctx: Context, skills: Vec<SourceSkill>, results
         let .Some(place) = at else { continue }
         let result = results[place].result.clone()
         let hash = if source.content is .WellKnown { .. } {
-            bskills.skills.compute_skill_folder_hash(result.canonical_path.clone() ?? result.path.clone(), ctx.clones)?
-        } else { ctx.source_skill_hash(source)? }
+            bskills.skills.compute_skill_folder_hash(result.canonical_path.clone() ?? result.path.clone(), ctx.checkouts.roots)?
+        } else { source_skill_hash(ctx.checkouts.roots, source)? }
         installed.push(InstalledSource { source: source.clone(), hash, subagents: locked_subagents(results, name) })
     }
     installed
@@ -219,17 +219,17 @@ pub struct SourceInstallResult {
 }
 
 /// Installs selected skills in the project and updates its lock, or only checks it when frozen.
-/// Releases the source, also after an error. When selecting fails, the caller must release it.
-pub fn Context.install_from_source(mut ctx: Context, fetched: FetchedSource, selected: Vec<SourceSkill>, options: SourceInstallOptions) -> SourceInstallResult
+/// Releases the source, also after an error.
+pub fn Context.install_from_source(mut ctx: Context, move fetched: FetchedSource, selected: Vec<SourceSkill>, options: SourceInstallOptions) -> SourceInstallResult
     needs { CommandServices } {
     let result = SourceInstallResult { }
-    let done: Result<(), bskills.core.Diag> = try ctx.install_and_record(fetched, selected, options, mut result)
+    let done: Result<(), bskills.core.Diag> = try ctx.install_and_record(fetched.origin, selected, options, mut result)
     if done is .Err(error) { result.error = .Some(error.clone()) }
-    ctx.release_source(fetched)
+    ctx.checkouts.release(move fetched)
     result
 }
 
-priv fn Context.install_and_record(ctx: Context, fetched: FetchedSource, selected: Vec<SourceSkill>, options: SourceInstallOptions, mut result: SourceInstallResult)
+priv fn Context.install_and_record(ctx: Context, origin: SourceOrigin, selected: Vec<SourceSkill>, options: SourceInstallOptions, mut result: SourceInstallResult)
     needs { CommandServices } fails { bskills.core.Diag } {
     let placement = project_placement(options.agents, options.mode, options.subagents)
     // Compare everything before the first file or link is replaced.
@@ -247,7 +247,7 @@ priv fn Context.install_and_record(ctx: Context, fetched: FetchedSource, selecte
         let installed = outcome.installed.clone()
         // A restore for some other agent must not forget the locked subagents.
         if options.subagents.len() > 0 { for item in mut installed { item.subagents = options.subagents.clone() } }
-        let entries = ctx.project_lock_entries(fetched, installed, options.via, false)
+        let entries = ctx.project_lock_entries(origin, installed, options.via, false)
         if options.record_lock { ctx.write_project_lock(entries)? } else { result.lock_entries = entries }
     }
     if outcome.error is .Some(error) { fail error.clone() }
@@ -265,7 +265,7 @@ priv fn Context.check_frozen(ctx: Context, lock: bskills.lock.LockDocument, sele
             let .Some(spec) = bskills.agents.get_agent(placement.targets[0].agent) else { continue }
             ctx.staged_well_known_hash(source, fetched, spec)?
         } else {
-            ctx.source_skill_hash(source) catch { std.sys.IoError { kind, path } => fail io_diag(kind, path) }
+            source_skill_hash(ctx.checkouts.roots, source) catch { std.sys.IoError { kind, path } => fail io_diag(kind, path) }
         }
         if bskills.lock.lock_change_reason(lock, source.skill.name, hash, .None) is .Some(reason) { changes.push(reason.clone()) }
     }
@@ -293,5 +293,5 @@ priv fn Context.write_and_hash(ctx: Context, dir: str, source: SourceSkill, fetc
         _ => fail std.sys.IoError { kind: .Invalid, path: dir.clone() },
     }
     if source.skill.renamed_from is .Some(_) { rename_installed(dir, source.skill.name)? }
-    bskills.skills.compute_skill_folder_hash(dir, ctx.clones)?
+    bskills.skills.compute_skill_folder_hash(dir, ctx.checkouts.roots)?
 }

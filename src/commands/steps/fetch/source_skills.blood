@@ -1,5 +1,4 @@
-/// What a fetched source holds: its skills, where their files come from and where they were in the
-/// source. The types of upstream's `src/commands/add/pipeline.ts`.
+/// A skill of a fetched source, with where its files come from, and the rename of `--rename`.
 namespace bskills.commands
 
 /// Where the files of a skill come from.
@@ -17,54 +16,6 @@ pub enum SkillContent {
 pub struct SourceSkill {
     pub skill: bskills.core.Skill,
     pub content: SkillContent = .Folder,
-}
-
-/// An unpacked direct download and the URL to fetch it from again.
-@derive(Eq, Show)
-pub struct DownloadRoot {
-    pub url: str,
-    pub root_dir: str,
-}
-
-/// What fetching a source gave.
-pub struct ResolvedSkills {
-    pub skills: Vec<SourceSkill>,
-    /// The clone or download. Remove it with [[Context.release_source]].
-    pub temp_dir: Option<str> = .None,
-    /// The repository's tree, when the skills are snapshots.
-    pub blob_tree: Option<bskills.sources.RepoTree> = .None,
-    /// With exclusions, every skill that the snapshots offered, also those not downloaded.
-    pub blob_candidates: Vec<bskills.core.Skill> = [],
-    /// Why there are no snapshots although the source may have them.
-    pub blob_fallback: Option<bskills.sources.BlobFallbackReason> = .None,
-    /// The folder that was searched.
-    pub root_dir: Option<str> = .None,
-    pub commit: Option<str> = .None,
-    /// Set for direct downloads.
-    pub downloads: Option<Vec<DownloadRoot>> = .None,
-}
-
-/// A source to fetch.
-@derive(Eq)
-pub struct SourceRequest {
-    pub parsed: bskills.core.ParsedSource,
-    /// The wanted skills. The full search runs when the usual places miss one.
-    pub skills: Vec<str> = [],
-    pub full_depth: bool = false,
-    /// `.None` includes internal skills when `skills` names any.
-    pub include_internal: Option<bool> = .None,
-    pub include_duplicate_names: bool = false,
-    pub git: bskills.config.GitConfig = bskills.config.GitConfig { },
-    pub max_index_bytes: u64 = bskills.config.DEFAULT_MAX_INDEX_BYTES,
-    /// The locked `SKILL.md` paths, to read directly instead of searching the source.
-    pub skill_paths: Vec<str> = [],
-}
-
-/// A source after the attempt to fetch it: `resolved`, or else `error`.
-pub struct FetchedSource {
-    pub parsed: bskills.core.ParsedSource,
-    pub resolved: Option<ResolvedSkills> = .None,
-    pub error: Option<bskills.core.Diag> = .None,
 }
 
 /// A file error as a failure of the command. Upstream gives it no code.
@@ -117,89 +68,4 @@ pub fn with_content(skills: Vec<SourceSkill>, chosen: Vec<bskills.core.Skill>) -
         if picked.len() < chosen.len() && source.skill == chosen[picked.len()] { picked.push(source.clone()) }
     }
     picked
-}
-
-/// The skills of a fetched source with these names, or all without names. Fails with the error of
-/// the fetch, or when nothing matches.
-pub fn FetchedSource.select_skills(fetched: FetchedSource, names: Vec<str>) -> Vec<SourceSkill> fails { bskills.core.Diag } {
-    let .Some(resolved) = fetched.resolved else {
-        fail fetched.error.clone() ?? bskills.core.diag("SKILLS_SOURCE_FETCH_FAILED", "Could not fetch the source")
-    }
-    let found = if names.len() == 0 { resolved.skills.clone() } else {
-        with_content(resolved.skills, bskills.skills.filter_skills(plain_skills(resolved.skills), names))
-    }
-    if found.len() == 0 { fail bskills.core.diag("", "No matching skills found") }
-    found
-}
-
-/// Whether the selectors name a skill. A named skill may be internal; a pattern finds none of those.
-pub fn includes_named_internal_skills(selectors: Vec<str>) -> bool {
-    !selectors.contains("*") && selectors.any({ name => !bskills.skills.is_skill_glob(name) })
-}
-
-priv fn entry_file(skill: bskills.core.Skill) -> str { skill.skill_md_file.clone() ?? "SKILL.md" }
-
-/// The path of the skill's `SKILL.md` below `root`, with `/`; `.None` when it is not in there.
-priv fn relative_skill_path(root: str, skill: bskills.core.Skill) -> Option<str> {
-    if !bskills.utils.is_path_within(skill.path, root) { return .None }
-    let folder = std.path.relative_in(std.path.host_flavor(), std.path.normalize(root), std.path.normalize(skill.path)).replace("\\", "/")
-    .Some(if folder == "" || folder == "." { entry_file(skill) } else { "${folder}/${entry_file(skill)}" })
-}
-
-/// The innermost download that holds the skill.
-priv fn find_download_root(roots: Vec<DownloadRoot>, skill: bskills.core.Skill) -> Option<DownloadRoot> {
-    let best: Option<DownloadRoot> = .None
-    for root in roots {
-        if !bskills.utils.is_path_within(skill.path, root.root_dir) { continue }
-        let longest: u64 = if best is .Some(known) { known.root_dir.len } else { 0 }
-        if best is .None || root.root_dir.len > longest { best = .Some(root.clone()) }
-    }
-    best
-}
-
-/// The path of the skill's `SKILL.md` in the repository.
-pub fn ResolvedSkills.repo_path(resolved: ResolvedSkills, source: SourceSkill) -> Option<str> {
-    if source.content is .Blob { repo_path, .. } { return .Some(repo_path.clone()) }
-    if resolved.temp_dir is .Some(dir) { relative_skill_path(dir, source.skill) } else { .None }
-}
-
-/// The path to compare with a locked `skillPath`, also for downloads and local folders.
-pub fn ResolvedSkills.source_path(resolved: ResolvedSkills, source: SourceSkill) -> Option<str> {
-    if resolved.downloads is .Some(roots) {
-        if find_download_root(roots, source.skill) is .Some(root) { return relative_skill_path(root.root_dir, source.skill) }
-    }
-    if resolved.repo_path(source) is .Some(path) { return .Some(path.clone()) }
-    if resolved.root_dir is .Some(dir) { relative_skill_path(dir, source.skill) } else { .None }
-}
-
-/// The `computedHash` for the project lock: that of the files as they are installed, so with the new
-/// name after a rename. With `only_file`, of that file alone.
-pub fn Context.source_skill_hash(ctx: Context, source: SourceSkill, only_file: Option<str> = .None) -> str
-    needs { std.sys.Fs } fails { std.sys.IoError } {
-    let skill = source.skill
-    if skill.renamed_from is .None {
-        if source.content is .Blob { snapshot_hash, .. } { return snapshot_hash.clone() }
-        if only_file is .Some(name) { return bskills.skills.compute_skill_file_hash(skill.path, name)? }
-        return bskills.skills.compute_skill_folder_hash(skill.path, ctx.clones)?
-    }
-    let files: Vec<bskills.skills.HashedFile> = []
-    if source.content is .Blob { files: snapshot, .. } {
-        for file in snapshot {
-            if !bskills.skills.is_excluded_path(file.path) { files.push(bskills.skills.HashedFile { path: file.path.clone(), content: file.contents.clone() }) }
-        }
-    } else if only_file is .Some(name) {
-        files.push(bskills.skills.HashedFile { path: name.clone(), content: std.sys.Fs.read(bskills.utils.join_path_like_node(skill.path, name))? })
-    } else {
-        files = bskills.skills.collect_skill_folder_files(skill.path, ctx.clones)?
-    }
-    let entries: Vec<str> = [file.path.clone() for file in files if std.text.lower(file.path) == "skill.md"]
-    entries.sort()
-    let entry: str = if entries.contains("SKILL.md") { "SKILL.md" } else { entries.get(0) ?? "" }
-    for i in 0..files.len() {
-        if entry != "" && files[i].path == entry {
-            let text = std.text.from_utf8_lossy(files[i].content.view_of())
-            files[i].content = std.bytes.of_str(bskills.skills.set_frontmatter_name(text, skill.name))
-        }
-    }
-    bskills.skills.hash_skill_files(files.view_of())
 }

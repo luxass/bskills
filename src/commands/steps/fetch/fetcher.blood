@@ -1,0 +1,137 @@
+/// Finds the skills of one source, by download, snapshot or clone: `resolveSkills` of upstream's
+/// `src/commands/add/pipeline.ts`. Snapshots are in `snapshots.blood`, clones in `clone.blood`, and
+/// the functions that commands call in `fetch_sources.blood`.
+namespace bskills.commands
+
+/// What fetching a source uses: every service of a command but the terminal's size.
+pub bundle FetchServices = {
+    std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Random, http.Client, std.tasks.Tasks,
+}
+
+/// One worker that fetches sources, with what it learns on the way. Each task has its own, so
+/// several can run at the same time.
+pub struct SourceFetcher {
+    priv console: bskills.ui.Console,
+    priv github: bskills.sources.GitHubApi,
+    priv clones: bskills.sources.GitClones,
+    /// The commit rules of the run.
+    priv git: bskills.config.GitConfig,
+    priv max_index_bytes: u64,
+    /// Several fetchers run, so warnings wait until all are done.
+    priv in_background: bool = false,
+    priv warnings: Vec<bskills.core.Diag> = [],
+    /// All requests use one clone.
+    priv is_shared: bool = false,
+    /// The folder of that clone, or why it failed, once it was tried.
+    priv shared_clone: Option<Result<str, bskills.core.Diag>> = .None,
+    /// What the commit rules said about that clone.
+    priv shared_commit: Option<Result<Option<str>, bskills.core.Diag>> = .None,
+    /// Of the current clone: the submodules already fetched, and whether that failed.
+    priv fetched_submodules: Vec<str> = [],
+    priv submodules_failed: bool = false,
+}
+
+/// A fetcher that prints to `console`, asks GitHub as `github` and follows `policy`.
+pub fn SourceFetcher.new(console: bskills.ui.Console, github: bskills.sources.GitHubApi, policy: bskills.config.RuntimePolicy) -> SourceFetcher {
+    let clones = bskills.sources.GitClones.new()
+    clones.submodules = policy.submodules
+    SourceFetcher { console: console.clone(), github: github.clone(), clones, git: policy.git, max_index_bytes: policy.max_index_bytes }
+}
+
+/// Removes a temporary folder and stops trusting it. An error does not matter.
+priv fn remove_temp_dir(mut clones: bskills.sources.GitClones, dir: str) needs { std.sys.Env, std.sys.Fs } {
+    bskills.sources.cleanup_temp_dir(mut clones, dir) ?? ()
+}
+
+/// Fetches the source of `request` and finds its skills. Removes its temporary folder when it fails.
+pub fn SourceFetcher.fetch(mut f: SourceFetcher, mut spinner: bskills.ui.Spinner, request: SourceRequest) -> FoundSource
+    needs { FetchServices } fails { bskills.core.Diag } {
+    let parsed = request.parsed
+    if parsed.kind == .Local {
+        spinner.start("Discovering skills…")
+        let root = parsed.local_path.clone() ?? parsed.url.clone()
+        let skills = f.discover(root, request) catch {
+            std.sys.IoError { kind, path } => fail io_diag(kind, path),
+            _ => ?,
+        }
+        return FoundSource { skills: folder_skills(skills), origin: SourceOrigin { parsed: parsed.clone(), root_dir: .Some(root) } }
+    }
+    if parsed.kind is .WellKnown | .Download { return f.download_and_discover(mut spinner, request)? }
+
+    // A snapshot has no commit to check, so a commit policy always needs a clone.
+    let may_use_blobs = parsed.kind == .Github && !request.full_depth && request.skill_paths.len() == 0 && bskills.security.commit_policy(f.git) is .None
+    let is_started = false
+    let fallback: Option<bskills.sources.BlobFallbackReason> = .None
+    if may_use_blobs {
+        if bskills.sources.owner_repo_of(parsed) is .Some(owner_repo) {
+            if has_snapshots(std.text.lower(owner_repo)) {
+                is_started = true
+                spinner.start("Fetching skills…")
+                let attempt: Result<FoundSource, bskills.sources.BlobUnavailable> = try {
+                    .Ok(spinner.while_busy() { f.fetch_blob_skills(owner_repo, request)? })
+                } catch { unavailable => .Err(unavailable) }
+                match move attempt {
+                    .Ok(found) => {
+                        if request.exclude.len() == 0 { spinner.stop("Found ${f.console.palette.green("${found.skills.len()}")} ${bskills.ui.noun_for(found.skills.len(), "skill")}") }
+                        return found
+                    },
+                    .Err(unavailable) => fallback = unavailable.reason,
+                }
+            }
+        }
+    }
+    if fallback == .Some(.RateLimited) && !f.in_background {
+        report_rate_limit(f.console, mut spinner, false)
+        is_started = false
+    }
+    let found = f.clone_and_discover(mut spinner, request, is_started)?
+    found.blob_fallback = fallback
+    found
+}
+
+priv fn SourceFetcher.download_and_discover(mut f: SourceFetcher, mut spinner: bskills.ui.Spinner, request: SourceRequest) -> FoundSource
+    needs { FetchServices } fails { bskills.core.Diag } {
+    let parsed = request.parsed
+    spinner.start("Downloading source...")
+    // Locked Notion skills are downloads too, with a URL that only `ntn` can resolve.
+    let from_notion: Option<bskills.sources.DownloadedSource> = if parsed.kind == .Download { download_notion_url(parsed.url)? } else { .None }
+    let downloaded = if from_notion is .Some(notion) { notion } else {
+        spinner.while_busy() { bskills.sources.download_source(parsed.url, bskills.sources.DownloadSourceOptions { })? }
+    }
+    spinner.stop(if downloaded.kind == .SkillMd { "Downloaded SKILL.md file" } else { "Downloaded archive" })
+    spinner.start("Discovering skills...")
+    let root = downloaded.root_dir.clone()
+    errdefer remove_temp_dir(mut f.clones, downloaded.temp_dir)
+    let skills = f.discover(root, request) catch {
+        std.sys.IoError { kind, path } => fail io_diag(kind, path),
+        _ => ?,
+    }
+    FoundSource {
+        skills: folder_skills(skills),
+        origin: SourceOrigin {
+            parsed: parsed.clone(), temp_dir: .Some(downloaded.temp_dir.clone()), root_dir: .Some(root.clone()),
+            downloads: .Some([DownloadRoot { url: parsed.url.clone(), root_dir: root }]),
+        },
+    }
+}
+
+/// Says that the clone is slower because GitHub limited this address.
+priv fn report_rate_limit(console: bskills.ui.Console, mut spinner: bskills.ui.Spinner, in_background: bool) needs { std.sys.Stdio, std.sys.Env } {
+    let warning = console.palette.yellow("GitHub API rate limit reached, falling back to git clone (slower)")
+    if console.quiet || in_background { console.log_warn(warning) } else { spinner.stop(warning) }
+    if bskills.lock.github_token() is .None {
+        console.diagnostic_detail(console.palette.dim("Tip: run `gh auth login` or set GITHUB_TOKEN to use the fast path."))
+    }
+}
+
+pub fn well_known_source_skill(fetched: bskills.sources.WellKnownSkill) -> SourceSkill {
+    SourceSkill {
+        skill: bskills.core.Skill {
+            name: fetched.install_name.clone(), description: fetched.description.clone(), path: "", raw_content: .Some(fetched.content.clone()),
+        },
+        content: .WellKnown { fetched: fetched.clone() },
+    }
+}
+
+/// Skills whose files are their folders.
+priv fn folder_skills(skills: Vec<bskills.core.Skill>) -> Vec<SourceSkill> { [SourceSkill { skill: skill.clone() } for skill in skills] }

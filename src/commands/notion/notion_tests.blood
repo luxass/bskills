@@ -91,8 +91,7 @@ test "stages selected packs as one grouped local install source" {
         assert prepared.downloads[0].root_dir == "${prepared.root_dir}/packs/pack-1-company-wide"
         // The list, the workspace, and the directory of the pack.
         assert ntn_calls().len() == 3
-        let fetched = ctx.fetch_source(SourceRequest { parsed: bskills.sources.parse_source(prepared.root_dir)?, full_depth: true })
-        let skills = fetched.select_skills([])?
+        let skills = fetch_skills(mut ctx, SourceRequest { parsed: bskills.sources.parse_source(prepared.root_dir)?, full_depth: true })?
         assert [found.skill.name.clone() for found in skills] == ["write-update"]
         assert skills[0].skill.plugin_names == ["Company-wide"]
     }

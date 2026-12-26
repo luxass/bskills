@@ -73,7 +73,7 @@ pub fn Context.process_git_updates(mut ctx: Context, mut run: UpdateRun, items: 
                 d => stopped = .Some(d),
             }
         }
-        if checkouts[at] is .Clone { dir, .. } { ctx.release_temp_dir(dir) }
+        if checkouts[at] is .Clone { dir, .. } { ctx.checkouts.release_dir(dir) }
     }
     if stopped is .Some(error) { fail error }
     updates
@@ -163,8 +163,8 @@ pub fn Context.compare_with_clone(mut ctx: Context, mut run: UpdateRun, mut stat
     let first = group.items[0].clone()
     if !run.check_only && bskills.security.commit_policy(ctx.policy.git) is .Some(_) {
         let url = group.clone_url.clone() ?? (if first.source.source_url != "" { first.source.source_url.clone() } else { first.source.source.clone() })
-        let fetcher = ctx.new_fetcher()
-        let _ = fetcher.checked_commit(dir, url, ctx.policy.git)?
+        let fetcher = SourceFetcher.new(ctx.console, ctx.github, ctx.policy)
+        let _ = fetcher.checked_commit(dir, url)?
     }
     // Only a full search can find moved and new skills, and it is not needed when all are in place.
     let locked: Option<CloneSkills> = if run.global || run.options.discover { .None } else { ctx.read_locked_skills(dir, group.locked) }
@@ -228,13 +228,13 @@ pub fn Context.apply_project_clone(mut ctx: Context, mut run: UpdateRun, mut sta
         let source = item.named(SourceSkill { skill: clone.found.skills[at].clone() })
         // `add` hashes only SKILL.md for a skill at the root that came without a clone.
         let only_file: Option<str> = if entry.hash_covers_skill_file { try std.path.file_name(skill_path) } else { .None }
-        let hash: Option<str> = try ctx.source_skill_hash(source, only_file)
+        let hash: Option<str> = try source_skill_hash(ctx.checkouts.roots, source, only_file)
         let changed = skill_path != item.source.skill_path || hash != .Some(item.hash.clone())
         if !changed && state.on_disk.contains(item.name) {
             up_to_date += 1
             if clone.commit is .Some(commit) {
                 let named = bskills.lock.NamedLocalEntry { name: item.name.clone(), entry: entry.clone() }
-                if item.commit == "" && !run.check_only && ctx.find_restorable_skill(clone.dir, named, commit) is .Some(_) {
+                if item.commit == "" && !run.check_only && find_restorable_skill(ctx.console, ctx.github, ctx.policy, mut ctx.checkouts, clone.dir, named, commit) is .Some(_) {
                     pins.push(bskills.lock.CommitPin { name: item.name.clone(), entry: entry.clone(), commit: commit.clone() })
                 }
             }
@@ -262,7 +262,7 @@ pub fn Context.apply_project_clone(mut ctx: Context, mut run: UpdateRun, mut sta
         let outcome = target_outcome(ctx.install_to_targets([update.source.clone()], placement)?)
         if outcome.ok {
             // The whole folder was installed, so the lock gets the hash of all of it.
-            let hash: Option<str> = if update.covers_skill_file { try ctx.source_skill_hash(update.source) } else { update.hash.clone() }
+            let hash: Option<str> = if update.covers_skill_file { try source_skill_hash(ctx.checkouts.roots, update.source) } else { update.hash.clone() }
             if hash is .Some(folder_hash) {
                 ctx.update_lock_entry(state.lock, name, false, LockChange { skill_path: update.skill_path.clone(), hash: .Some(folder_hash), commit: .Some(clone.commit.clone()) })?
             }
@@ -290,18 +290,15 @@ pub fn Context.apply_global_updates(mut ctx: Context, mut run: UpdateRun, lock: 
         if source.locked_subpath() is .Some(subpath) { parsed.subpath = .Some(subpath) }
         requests.push(SourceRequest {
             parsed, skills: [update.skill.source_name()], full_depth: source.uses_full_depth(),
-            git: ctx.policy.git, max_index_bytes: ctx.policy.max_index_bytes,
         })
         installable.push(update.clone())
     }
-    let fetched = ctx.fetch_sources(requests)
-    let stopped: Option<bskills.core.Diag> = .None
-    try { ctx.install_global_updates(mut run, lock, installable, fetched)? } catch {
-        std.sys.IoError { kind, path } => stopped = .Some(io_diag(kind, path)),
-        d => stopped = .Some(d),
+    let fetched = fetch_sources(ctx.console, ctx.github, ctx.policy, mut ctx.checkouts, requests)
+    defer ctx.checkouts.release_all(move fetched)
+    ctx.install_global_updates(mut run, lock, installable, fetched) catch {
+        std.sys.IoError { kind, path } => fail io_diag(kind, path),
+        _ => ?,
     }
-    for source in fetched { ctx.release_source(source) }
-    if stopped is .Some(error) { fail error }
 }
 
 /// A locked GitHub skill is always on github.com, whatever `GH_HOST` says.
@@ -310,12 +307,13 @@ priv fn parse_update_source(address: str, source_type: bskills.lock.LockedSource
     bskills.sources.parse_source(address, bskills.sources.ParseOptions { github_host: host })?
 }
 
-pub fn Context.install_global_updates(mut ctx: Context, mut run: UpdateRun, lock: bskills.lock.LockDocument, updates: Vec<GlobalUpdate>, fetched: Vec<FetchedSource>)
+pub fn Context.install_global_updates(mut ctx: Context, mut run: UpdateRun, lock: bskills.lock.LockDocument, updates: Vec<GlobalUpdate>, fetched: Vec<Result<FetchedSource, bskills.core.Diag>>)
     needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
     let audited: Vec<(bskills.core.ParsedSource, Vec<bskills.core.Skill>)> = []
     for at in 0..updates.len() {
-        let chosen: Option<Vec<SourceSkill>> = try fetched[at].select_skills([updates[at].skill.source_name()])
-        audited.push((fetched[at].parsed.clone(), [updates[at].skill.named(source).skill.clone() for source in chosen ?? []]))
+        let .Ok(source) = fetched[at] else { continue }
+        let chosen: Option<Vec<SourceSkill>> = try source.select_skills([updates[at].skill.source_name()])
+        audited.push((source.origin.parsed.clone(), [updates[at].skill.named(found).skill.clone() for found in chosen ?? []]))
     }
     let flagged = ctx.audit_update_skills(audited, run.options)
     let planner = PlacementPlanner { global: true }
@@ -325,7 +323,7 @@ pub fn Context.install_global_updates(mut ctx: Context, mut run: UpdateRun, lock
         let placement = ctx.plan_placement(mut planner, .Some(item.name.clone()), [], item.copied)?
         let outcome = ctx.install_fetched_skill(fetched[at], item.name, item.skill_name, placement)
         if outcome.installed.len() > 0 {
-            let commit: Option<str> = if fetched[at].resolved is .Some(resolved) { resolved.commit.clone() } else { .None }
+            let commit: Option<str> = if fetched[at] is .Ok(source) { source.origin.commit.clone() } else { .None }
             ctx.update_lock_entry(lock, item.name, true, LockChange { skill_path: item.source.skill_path.clone(), hash: .Some(updates[at].hash.clone()), commit: .Some(commit) })?
         }
         ctx.report_install(mut run, item.name, ctx.install_outcome_of(outcome))

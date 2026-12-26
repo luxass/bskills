@@ -1,0 +1,88 @@
+/// A source after it is fetched: its skills, and the folder on disk that must be given back.
+namespace bskills.commands
+
+/// An unpacked direct download and the URL to fetch it from again.
+@derive(Eq, Show)
+pub struct DownloadRoot {
+    pub url: str,
+    pub root_dir: str,
+}
+
+/// Where fetched skills came from: what the lock files and telemetry say about a source.
+pub struct SourceOrigin {
+    pub parsed: bskills.core.ParsedSource,
+    pub commit: Option<str> = .None,
+    /// The clone or download, which [[Checkouts.release]] removes.
+    pub temp_dir: Option<str> = .None,
+    /// The folder that was searched.
+    pub root_dir: Option<str> = .None,
+    /// The repository's tree, when the skills are snapshots.
+    pub blob_tree: Option<bskills.sources.RepoTree> = .None,
+    /// Set for direct downloads.
+    pub downloads: Option<Vec<DownloadRoot>> = .None,
+}
+
+/// What a [[SourceFetcher]] found. It is plain data, so that a task can hand it over;
+/// [[Checkouts.hold]] makes the [[FetchedSource]] of it.
+pub struct FoundSource {
+    pub origin: SourceOrigin,
+    pub skills: Vec<SourceSkill>,
+    pub blob_candidates: Vec<bskills.core.Skill> = [],
+    pub blob_fallback: Option<bskills.sources.BlobFallbackReason> = .None,
+}
+
+/// A fetched source. It is `linear`: every path must end in [[Checkouts.release]] or in a function
+/// that takes it by `move`, so its temporary folder cannot be forgotten, and nothing can read the
+/// skills after the folder is gone.
+pub linear struct FetchedSource {
+    pub origin: SourceOrigin,
+    pub skills: Vec<SourceSkill>,
+    /// With exclusions, every skill that the snapshots offered, also those not downloaded.
+    pub blob_candidates: Vec<bskills.core.Skill>,
+    /// Why there are no snapshots although the source may have them.
+    pub blob_fallback: Option<bskills.sources.BlobFallbackReason>,
+}
+
+/// The skills with these names, or all without names. Fails when nothing matches.
+pub fn FetchedSource.select_skills(fetched: FetchedSource, names: Vec<str>) -> Vec<SourceSkill> fails { bskills.core.Diag } {
+    let found = if names.len() == 0 { fetched.skills.clone() } else {
+        with_content(fetched.skills, bskills.skills.filter_skills(plain_skills(fetched.skills), names))
+    }
+    if found.len() == 0 { fail bskills.core.diag("", "No matching skills found") }
+    found
+}
+
+priv fn entry_file(skill: bskills.core.Skill) -> str { skill.skill_md_file.clone() ?? "SKILL.md" }
+
+/// The path of the skill's `SKILL.md` below `root`, with `/`; `.None` when it is not in there.
+priv fn relative_skill_path(root: str, skill: bskills.core.Skill) -> Option<str> {
+    if !bskills.utils.is_path_within(skill.path, root) { return .None }
+    let folder = std.path.relative_in(std.path.host_flavor(), std.path.normalize(root), std.path.normalize(skill.path)).replace("\\", "/")
+    .Some(if folder == "" || folder == "." { entry_file(skill) } else { "${folder}/${entry_file(skill)}" })
+}
+
+/// The innermost download that holds the skill.
+priv fn find_download_root(roots: Vec<DownloadRoot>, skill: bskills.core.Skill) -> Option<DownloadRoot> {
+    let best: Option<DownloadRoot> = .None
+    for root in roots {
+        if !bskills.utils.is_path_within(skill.path, root.root_dir) { continue }
+        let longest: u64 = if best is .Some(known) { known.root_dir.len } else { 0 }
+        if best is .None || root.root_dir.len > longest { best = .Some(root.clone()) }
+    }
+    best
+}
+
+/// The path of the skill's `SKILL.md` in the repository.
+pub fn SourceOrigin.repo_path(origin: SourceOrigin, source: SourceSkill) -> Option<str> {
+    if source.content is .Blob { repo_path, .. } { return .Some(repo_path.clone()) }
+    if origin.temp_dir is .Some(dir) { relative_skill_path(dir, source.skill) } else { .None }
+}
+
+/// The path to compare with a locked `skillPath`, also for downloads and local folders.
+pub fn SourceOrigin.source_path(origin: SourceOrigin, source: SourceSkill) -> Option<str> {
+    if origin.downloads is .Some(roots) {
+        if find_download_root(roots, source.skill) is .Some(root) { return relative_skill_path(root.root_dir, source.skill) }
+    }
+    if origin.repo_path(source) is .Some(path) { return .Some(path.clone()) }
+    if origin.root_dir is .Some(dir) { relative_skill_path(dir, source.skill) } else { .None }
+}

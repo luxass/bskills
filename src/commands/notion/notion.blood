@@ -222,7 +222,7 @@ priv fn download_notion_directory(directory: NotionDirectory) -> bskills.sources
 }
 
 /// Downloads a Notion URL from a lock file, or gives `.None` for any other URL.
-pub fn download_notion_url(url: str) -> Option<bskills.sources.DownloadedSource> needs { CommandServices } fails { bskills.core.Diag } {
+pub fn download_notion_url(url: str) -> Option<bskills.sources.DownloadedSource> needs { FetchServices } fails { bskills.core.Diag } {
     if parse_notion_pack_url(url) is .Some(pack_id) {
         for pack in fetch_notion_packs()? {
             if pack.id == pack_id { return .Some(download_notion_directory(fetch_notion_pack_directory(pack)?)?) }

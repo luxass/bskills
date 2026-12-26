@@ -151,8 +151,12 @@ priv fn Context.restore_groups(mut ctx: Context, mut progress: RestoreProgress, 
     if !ctx.link_installed_skills(plan.current, lock, plan.linked_agents, plan.override_mode)? { progress.has_errors = true }
     let requests: Vec<SourceRequest> = []
     for group in plan.groups { requests.push(ctx.restore_request(group)?) }
-    let fetched = ctx.fetch_sources(requests)
-    for i in 0..plan.groups.len() { ctx.restore_group(mut progress, plan.groups[i], fetched[i], plan.agents, lock, frozen) }
+    let fetched = fetch_sources(ctx.console, ctx.github, ctx.policy, mut ctx.checkouts, requests)
+    let at: u64 = 0
+    for answer in move fetched {
+        ctx.restore_group(mut progress, plan.groups[at], move answer, plan.agents, lock, frozen)
+        at += 1
+    }
 }
 
 /// Writes the restored skills to the lock, and the commits of the `current` ones that lack one.
@@ -166,7 +170,7 @@ priv fn Context.record_restored(mut ctx: Context, mut progress: RestoreProgress,
         progress.has_errors = true
     }
     try {
-        let pinned = ctx.pin_project_skill_commits(current)?
+        let pinned = pin_project_skill_commits(ctx.console, ctx.host, ctx.github, ctx.policy, mut ctx.checkouts, current)?
         if pinned > 0 { console.log_info("Recorded the installed commit for ${ctx.skill_count_text(pinned)} in skills-lock.json") }
     } catch {
         std.sys.IoError { kind, path } => console.log_warn("Could not record installed commits: ${io_diag(kind, path).why}"),
@@ -205,7 +209,7 @@ priv fn Context.finish_restore(ctx: Context, progress: RestoreProgress) -> u8 ne
 
 /// Installs the locked skills of one fetched source, and reports them.
 priv fn Context.restore_group(
-    mut ctx: Context, mut progress: RestoreProgress, group: RestoreGroup, fetched: FetchedSource, agents: Vec<str>, lock: bskills.lock.LockDocument, frozen: bool,
+    mut ctx: Context, mut progress: RestoreProgress, group: RestoreGroup, move answer: Result<FetchedSource, bskills.core.Diag>, agents: Vec<str>, lock: bskills.lock.LockDocument, frozen: bool,
 ) needs { CommandServices } {
     let console = ctx.console.clone()
     let palette = console.palette
@@ -214,25 +218,25 @@ priv fn Context.restore_group(
     for item in group.entries { if item.entry.via is .Some(package) { via.insert(item.name.clone(), package.clone()) } }
 
     let selection = LockedSelection { }
-    let error: Option<bskills.core.Diag> = .None
-    let result = SourceInstallResult { }
-    let target = fetched.clone()
-    if group.pinned { target.parsed.git_ref = group.git_ref.clone() }
-    let all: Result<Vec<SourceSkill>, bskills.core.Diag> = try fetched.select_skills([])
-    match all {
-        .Err(e) => {
-            error = .Some(e)
-            ctx.release_source(fetched)
-        },
-        .Ok(_) => {
-            if fetched.resolved is .Some(resolved) { selection = group.select(resolved) }
-            result = ctx.install_from_source(target, selection.selected, SourceInstallOptions {
-                agents: agents.clone(), subagents: group.subagents.clone(), mode: group.mode, via, record_lock: false,
-                frozen_lock: if frozen { .Some(lock.clone()) } else { .None },
-            })
-            error = result.error.clone()
+    let result = match move answer {
+        .Err(error) => SourceInstallResult { error: .Some(error) },
+        .Ok(fetched) => {
+            // A source without any skill is an error of its own, not a list of missing names.
+            let any: Result<Vec<SourceSkill>, bskills.core.Diag> = try fetched.select_skills([])
+            if any is .Err(nothing) {
+                ctx.checkouts.release(move fetched)
+                SourceInstallResult { error: .Some(nothing.clone()) }
+            } else {
+                selection = group.select(fetched)
+                if group.pinned { fetched.origin.parsed.git_ref = group.git_ref.clone() }
+                ctx.install_from_source(move fetched, selection.selected, SourceInstallOptions {
+                    agents: agents.clone(), subagents: group.subagents.clone(), mode: group.mode, via, record_lock: false,
+                    frozen_lock: if frozen { .Some(lock.clone()) } else { .None },
+                })
+            }
         },
     }
+    let error = result.error.clone()
     if error is .Some(e) {
         console.log_error("Failed to restore ${ctx.skill_names_text(group.names())} from ${source_text}: ${e.why}")
         for name in group.names() { progress.failed_names.push(name.clone()) }
@@ -288,7 +292,7 @@ priv fn Context.link_installed_skills(ctx: Context, names: Vec<str>, lock: bskil
             if (std.sys.Fs.exists(path) ?? false) && !(mode == .Copy && links_to_shared_copy(path, shared)) { continue }
             let skill = bskills.core.Skill { name: name.clone(), description: "", path: shared.clone() }
             let result = bskills.agents.install_skill_for_agent(skill, spec, ctx.host, bskills.agents.InstallOptions {
-                mode, subagent: target.subagent.clone(), create_missing_agent_root: true, clones: ctx.clones.clone(),
+                mode, subagent: target.subagent.clone(), create_missing_agent_root: true, clones: ctx.checkouts.roots.clone(),
             })
             for warning in result.warnings { ctx.console.warn(warning) }
             if !result.succeeded() {

@@ -206,8 +206,8 @@ priv fn Context.install_pack_skills(mut ctx: Context, run: AddRun, loaded: Vec<b
 priv fn Context.record_well_known(mut ctx: Context, run: AddRun, url: str, sources: Vec<SourceSkill>, targets: AddTargets, results: Vec<TargetInstallResult>) -> u8
     needs { CommandServices } fails { std.sys.IoError } {
     let global = targets.final_targets.global
-    let fetched = FetchedSource { parsed: bskills.core.ParsedSource { kind: .WellKnown, url: url.clone() }, resolved: .Some(ResolvedSkills { skills: [] }) }
-    ctx.track_source_install(fetched, sources, InstallReport { agents: targets.final_targets.agents.clone(), global, metadata: run.options.metadata.clone() })
+    let origin = SourceOrigin { parsed: bskills.core.ParsedSource { kind: .WellKnown, url: url.clone() } }
+    ctx.track_source_install(origin, sources, InstallReport { agents: targets.final_targets.agents.clone(), global, metadata: run.options.metadata.clone() })
 
     let successful: Vec<TargetInstallResult> = [r.clone() for r in results if r.result.succeeded()]
     let status: u8 = 0
@@ -218,7 +218,7 @@ priv fn Context.record_well_known(mut ctx: Context, run: AddRun, url: str, sourc
         } else {
             let written: Vec<TargetInstallResult> = [r.clone() for r in successful if !r.result.is_skipped() || r.result.canonical_path is .Some(_)]
             let installed = ctx.collect_installed(sources, written)?
-            status = ctx.report_lock_write_failures(ctx.record_project_lock(fetched, installed, Map.new(), targets.lock_as_copied), bskills.lock.local_lock_path(ctx.host.cwd))
+            status = ctx.report_lock_write_failures(ctx.record_project_lock(origin, installed, Map.new(), targets.lock_as_copied), bskills.lock.local_lock_path(ctx.host.cwd))
         }
     }
     if run.updates_gitignore(ctx.config) && !global { ctx.ignore_installed_skills(successful) }

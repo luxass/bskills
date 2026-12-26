@@ -1,62 +1,107 @@
-/// Fetches several sources at the same time, each clone only once. Part of upstream's
-/// `src/commands/add/pipeline.ts`.
+/// The functions that fetch for a command: one source with a spinner, or many at the same time with
+/// each repository cloned once. Part of upstream's `src/commands/add/pipeline.ts`.
+///
+/// Each takes what it reads (`console`, `github`, `policy`) and the [[Checkouts]] that it adds to.
 namespace bskills.commands
+
+/// Fetches all requests, several at a time, and clones a repository once for all that need it. The
+/// answers are in the order of `requests`.
+pub fn fetch_sources(
+    console: bskills.ui.Console, github: bskills.sources.GitHubApi, policy: bskills.config.RuntimePolicy, mut checkouts: Checkouts, requests: Vec<SourceRequest>,
+) -> Vec<Result<FetchedSource, bskills.core.Diag>> needs { FetchServices } {
+    let fetched: Vec<Result<FetchedSource, bskills.core.Diag>> = Vec.new_linear()
+    if requests.len() == 0 { return fetched }
+    let label = "${requests.len()} ${bskills.ui.noun_for(requests.len(), "source")}"
+    let spinner = console.spinner()
+    spinner.start("Downloading ${label}…")
+
+    let groups = group_by_clone(requests)
+    let base = SourceFetcher.new(console, github, policy)
+    base.in_background = true
+    let env = environment_copy()
+    let fetched_groups = spinner.while_busy() {
+        bskills.utils.map_concurrent(groups, bskills.utils.fetch_concurrency(), { group: RequestGroup => fetch_group_with_env(env, base, group) })
+    }
+
+    let placed: Vec<(u64, Result<FoundSource, bskills.core.Diag>)> = []
+    let is_rate_limited = false
+    for group in move fetched_groups {
+        let FetchedGroup { places, sources, warnings } = move group
+        for warning in warnings { console.warn(warning) }
+        for found in sources { if found is .Ok(source) { if source.blob_fallback == .Some(.RateLimited) { is_rate_limited = true } } }
+        let at: u64 = 0
+        for found in move sources {
+            placed.push((places[at], found))
+            at += 1
+        }
+    }
+    if is_rate_limited { report_rate_limit(console, mut spinner, true) }
+    spinner.stop("Downloaded ${label}")
+    placed.sort_by({ a, b => a.0.cmp(b.0) })
+    for (_, found) in move placed { fetched.push_linear(hold_found(mut checkouts, move found)) }
+    fetched
+}
+
+/// Fetches one source without a word, except for warnings.
+pub fn fetch_source(
+    console: bskills.ui.Console, github: bskills.sources.GitHubApi, policy: bskills.config.RuntimePolicy, mut checkouts: Checkouts, request: SourceRequest,
+) -> FetchedSource needs { FetchServices } fails { bskills.core.Diag } {
+    let f = SourceFetcher.new(console, github, policy)
+    f.in_background = true
+    let found: Result<FoundSource, bskills.core.Diag> = try f.fetch_quietly(request)
+    for warning in f.warnings { console.warn(warning) }
+    checkouts.hold(found?)
+}
+
+/// Fetches one source and shows the steps: the fetch of `add`. `github` learns what the fetch
+/// learned about the API.
+pub fn fetch_source_with_progress(
+    console: bskills.ui.Console, mut github: bskills.sources.GitHubApi, policy: bskills.config.RuntimePolicy, mut checkouts: Checkouts, request: SourceRequest,
+) -> FetchedSource needs { FetchServices } fails { bskills.core.Diag } {
+    let f = SourceFetcher.new(console, github, policy)
+    let spinner = console.spinner()
+    let found: Result<FoundSource, bskills.core.Diag> = try f.fetch(mut spinner, request)
+    spinner.clear()
+    github = f.github.clone()
+    for warning in f.warnings { console.warn(warning) }
+    checkouts.hold(found?)
+}
+
+/// Fetches in the background: without a spinner, and from a site's well-known address first.
+priv fn SourceFetcher.fetch_quietly(mut f: SourceFetcher, request: SourceRequest) -> FoundSource
+    needs { FetchServices } fails { bskills.core.Diag } {
+    if request.parsed.kind == .WellKnown {
+        let offered = bskills.sources.fetch_all_well_known_skills(request.parsed.url, bskills.sources.WellKnownOptions {
+            include_internal: request.includes_internal(), max_index_bytes: f.max_index_bytes,
+        })?
+        if offered.len() > 0 { return FoundSource { skills: [well_known_source_skill(skill) for skill in offered], origin: SourceOrigin { parsed: request.parsed.clone() } } }
+    }
+    let spinner = f.console.silent_spinner()
+    f.fetch(mut spinner, request)?
+}
+
+priv fn hold_found(mut checkouts: Checkouts, move found: Result<FoundSource, bskills.core.Diag>) -> Result<FetchedSource, bskills.core.Diag> needs { std.sys.Fs } {
+    match move found {
+        .Ok(source) => .Ok(checkouts.hold(move source)),
+        .Err(error) => .Err(error),
+    }
+}
 
 /// Requests that one task fetches one after the other, because they share a clone.
 priv struct RequestGroup {
     clone_key: str,
+    /// Where each request is in the list of the caller.
     places: Vec<u64>,
     requests: Vec<SourceRequest>,
 }
 
 priv struct FetchedGroup {
     places: Vec<u64>,
-    sources: Vec<FetchedSource>,
+    sources: Vec<Result<FoundSource, bskills.core.Diag>>,
     warnings: Vec<bskills.core.Diag>,
 }
 
-/// The same for requests that can use the same clone; empty for those that need none.
-priv fn clone_key_of(request: SourceRequest) -> str {
-    if request.parsed.kind is .Github | .Gitlab | .Git {
-        let submodules: str = if request.git.submodules is .Some(policy) { "$policy" } else { "" }
-        "${request.parsed.url}\n${request.parsed.git_ref ?? ""}\n${submodules}"
-    } else { "" }
-}
-
-priv fn SourceFetcher.fetch_group(move f: SourceFetcher, group: RequestGroup) -> FetchedGroup needs { CommandServices } {
-    f.is_shared = group.requests.len() > 1
-    let sources: Vec<FetchedSource> = []
-    for request in group.requests {
-        let result: Result<ResolvedSkills, bskills.core.Diag> = try f.fetch_request(request)
-        sources.push(match move result {
-            .Ok(resolved) => FetchedSource { parsed: request.parsed.clone(), resolved: .Some(resolved) },
-            .Err(error) => FetchedSource { parsed: request.parsed.clone(), error: .Some(error) },
-        })
-    }
-    if f.shared_dir is .Some(dir) {
-        if !(sources.any({ source => source.uses_temp_dir(dir) })) { remove_temp_dir(mut f.clones, dir.clone()) }
-    }
-    FetchedGroup { places: group.places.clone(), sources, warnings: f.warnings.clone() }
-}
-
-priv fn FetchedSource.uses_temp_dir(fetched: FetchedSource, dir: str) -> bool {
-    if fetched.resolved is .Some(resolved) { resolved.temp_dir == .Some(dir.clone()) } else { false }
-}
-
-/// Runs in a task, which cannot use the environment of the process, so it gets a copy.
-priv fn fetch_group_with_env(env: std.sys.EnvMap, f: SourceFetcher, group: RequestGroup) -> FetchedGroup
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Random, http.Client, std.tasks.Tasks } {
-    provide { std.sys.Env.Fixed(env.clone()), bskills.ui.FixedTty(80, 24) } { f.clone().fetch_group(group) }
-}
-
-/// Fetches all requests, several at a time, and clones a repository once for all that need it.
-/// Errors come back in `error`. Release each source with [[Context.release_source]].
-pub fn Context.fetch_sources(mut ctx: Context, requests: Vec<SourceRequest>) -> Vec<FetchedSource> needs { CommandServices } {
-    if requests.len() == 0 { return [] }
-    let label = "${requests.len()} ${bskills.ui.noun_for(requests.len(), "source")}"
-    let spinner = ctx.console.spinner()
-    spinner.start("Downloading ${label}…")
-
+priv fn group_by_clone(requests: Vec<SourceRequest>) -> Vec<RequestGroup> {
     let groups: Vec<RequestGroup> = []
     for place in 0..requests.len() {
         let request = requests[place].clone()
@@ -68,62 +113,29 @@ pub fn Context.fetch_sources(mut ctx: Context, requests: Vec<SourceRequest>) -> 
             groups.push(RequestGroup { clone_key, places: [place], requests: [request] })
         }
     }
-    let base = ctx.new_fetcher()
-    base.in_background = true
-    let env = environment_copy()
-    let fetched_groups = spinner.while_busy() {
-        bskills.utils.map_concurrent(groups, bskills.utils.fetch_concurrency(), { group: RequestGroup => fetch_group_with_env(env, base, group) })
-    }
-
-    let placed: Vec<(u64, FetchedSource)> = []
-    let is_rate_limited = false
-    for group in fetched_groups {
-        for warning in group.warnings { ctx.console.warn(warning) }
-        for i in 0..group.places.len() {
-            if group.sources[i].resolved is .Some(resolved) {
-                if resolved.blob_fallback == .Some(.RateLimited) { is_rate_limited = true }
-                if resolved.temp_dir is .Some(dir) {
-                    ctx.clones.mark(dir)
-                    ctx.temp_dir_uses.insert(dir.clone(), (ctx.temp_dir_uses.lookup(dir) ?? 0) + 1)
-                }
-            }
-            placed.push((group.places[i], group.sources[i].clone()))
-        }
-    }
-    if is_rate_limited { base.report_rate_limit(mut spinner) }
-    spinner.stop("Downloaded ${label}")
-    placed.sort_by({ a, b => a.0.cmp(b.0) })
-    [fetched.clone() for (_, fetched) in placed]
+    groups
 }
 
-/// Fetches one source without a word, except for warnings.
-pub fn Context.fetch_source(mut ctx: Context, request: SourceRequest) -> FetchedSource needs { CommandServices } {
-    let f = ctx.new_fetcher()
-    f.in_background = true
-    let fetched = f.fetch_group(RequestGroup { clone_key: "", places: [0], requests: [request.clone()] })
-    for warning in fetched.warnings { ctx.console.warn(warning) }
-    if fetched.sources[0].resolved is .Some(resolved) { if resolved.temp_dir is .Some(dir) { ctx.clones.mark(dir) } }
-    fetched.sources[0].clone()
+priv fn SourceFetcher.fetch_group(move f: SourceFetcher, group: RequestGroup) -> FetchedGroup needs { FetchServices } {
+    f.is_shared = group.requests.len() > 1
+    let sources: Vec<Result<FoundSource, bskills.core.Diag>> = [try f.fetch_quietly(request) for request in group.requests]
+    if f.shared_clone is .Some(.Ok(dir)) {
+        // No request found its skills, so nobody will release the clone.
+        if !(sources.any({ source => uses_temp_dir(source, dir) })) { remove_temp_dir(mut f.clones, dir.clone()) }
+    }
+    FetchedGroup { places: group.places.clone(), sources, warnings: f.warnings.clone() }
+}
+
+priv fn uses_temp_dir(found: Result<FoundSource, bskills.core.Diag>, dir: str) -> bool {
+    if found is .Ok(source) { source.origin.temp_dir == .Some(dir.clone()) } else { false }
+}
+
+/// Runs in a task, which cannot use the environment of the process, so it gets a copy.
+priv fn fetch_group_with_env(env: std.sys.EnvMap, f: SourceFetcher, group: RequestGroup) -> FetchedGroup
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Random, http.Client, std.tasks.Tasks } {
+    provide { std.sys.Env.Fixed(env.clone()) } { f.clone().fetch_group(group) }
 }
 
 priv fn environment_copy() -> std.sys.EnvMap needs { std.sys.Env } {
     std.sys.EnvMap.from_entries_in(std.sys.EnvCase.host(), std.sys.Env.vars_bytes()) catch { std.Malformed { .. } => std.sys.EnvMap.empty() }
-}
-
-/// Removes the temporary folder of a source, once no other fetched source uses it.
-pub fn Context.release_source(mut ctx: Context, fetched: FetchedSource) needs { std.sys.Env, std.sys.Fs } {
-    if fetched.resolved is .Some(resolved) { if resolved.temp_dir is .Some(dir) { ctx.release_temp_dir(dir) } }
-}
-
-pub fn Context.release_temp_dir(mut ctx: Context, dir: str) needs { std.sys.Env, std.sys.Fs } {
-    let uses = ctx.temp_dir_uses.lookup(dir) ?? 1
-    if uses > 1 {
-        ctx.temp_dir_uses.insert(dir.clone(), uses - 1)
-        return
-    }
-    let _ = ctx.temp_dir_uses.remove(dir)
-    let clones = bskills.sources.GitClones.new()
-    clones.roots = ctx.clones.clone()
-    remove_temp_dir(mut clones, dir)
-    ctx.clones = clones.roots.clone()
 }

@@ -110,15 +110,15 @@ test "preserves lowercase skill.md paths and tracks renamed lock hashes (#1220)"
         write_file("/root-repo/skill.md", skill_text("logs-support"))?
         write_file("/repo/logs-support/skill.md", skill_text("logs-support"))?
         let ctx = new_context([], "/project", "1.0.0")?
-        let at_root = ctx.fetch_source(SourceRequest { parsed: local_source("/root-repo") }).select_skills([])?
-        let resolved = ResolvedSkills { skills: at_root, temp_dir: .Some("/root-repo") }
-        assert resolved.repo_path(resolved.skills[0]) == .Some("skill.md")
+        let at_root = fetch_skills(mut ctx, SourceRequest { parsed: local_source("/root-repo") })?
+        let origin = SourceOrigin { parsed: local_source("/root-repo"), temp_dir: .Some("/root-repo") }
+        assert origin.repo_path(at_root[0]) == .Some("skill.md")
 
-        let found = ctx.fetch_source(SourceRequest { parsed: local_source("/repo") }).select_skills([])?
+        let found = fetch_skills(mut ctx, SourceRequest { parsed: local_source("/repo") })?
         let renamed: Vec<SourceSkill> = [found[0].renamed("renamed-logs")]
         let results = ctx.install_to_targets(renamed, InstallPlacement { targets: build_install_targets(["claude-code"], [.None]), mode: .Copy })?
         assert results[0].result.succeeded()
-        let hash = ctx.source_skill_hash(renamed[0])?
+        let hash = source_skill_hash(ctx.checkouts.roots, renamed[0])?
         assert bskills.lock.locked_skill_state(hash, results[0].result.canonical_path ?? results[0].result.path) == .Tracked
     }
 }

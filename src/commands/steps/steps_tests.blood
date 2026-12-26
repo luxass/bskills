@@ -39,6 +39,32 @@ priv fn git_request(name: str, skills: Vec<str>) -> SourceRequest {
     SourceRequest { parsed: bskills.core.ParsedSource { kind: .Git, url: "https://git.example.com/$name" }, skills: skills.clone() }
 }
 
+/// Fetches `request` with what `ctx` holds.
+priv fn fetch_for(mut ctx: Context, request: SourceRequest) -> FetchedSource needs { FetchServices } fails { bskills.core.Diag } {
+    fetch_source(ctx.console, ctx.github, ctx.policy, mut ctx.checkouts, request)?
+}
+
+/// All skills of a source that needs no temporary folder.
+priv fn fetch_skills(mut ctx: Context, request: SourceRequest) -> Vec<SourceSkill> needs { FetchServices } fails { bskills.core.Diag } {
+    let fetched = fetch_for(mut ctx, request)?
+    defer ctx.checkouts.release(move fetched)
+    fetched.select_skills([])?
+}
+
+/// Fetches `request` and installs its skills `names` in the project, as `sync` does.
+priv fn install_request(mut ctx: Context, request: SourceRequest, names: Vec<str>, options: SourceInstallOptions) -> SourceInstallResult
+    needs { CommandServices } fails { bskills.core.Diag } {
+    let fetched = fetch_for(mut ctx, request)?
+    let selected: Result<Vec<SourceSkill>, bskills.core.Diag> = try fetched.select_skills(names)
+    match selected {
+        .Ok(skills) => ctx.install_from_source(move fetched, skills, options),
+        .Err(error) => {
+            ctx.checkouts.release(move fetched)
+            fail error.clone()
+        },
+    }
+}
+
 priv fn local_source(dir: str) -> bskills.core.ParsedSource { bskills.core.ParsedSource { kind: .Local, url: dir.clone(), local_path: .Some(dir.clone()) } }
 
 test "preserves gitlab.com HTTPS URLs for lock files" {
@@ -50,7 +76,7 @@ test "preserves gitlab.com HTTPS URLs for lock files" {
 test "records sourceUrl for GitLab sources installed into project locks" {
     let url = "https://gitlab.com/acme/skills.git"
     let item = InstalledSource { source: SourceSkill { skill: bskills.core.Skill { name: "a", description: "", path: "/x/a" } }, hash: "h" }
-    let entry = project_lock_entry(bskills.core.ParsedSource { kind: .Gitlab, url: url.clone() }, ResolvedSkills { skills: [] }, item)
+    let entry = project_lock_entry(SourceOrigin { parsed: bskills.core.ParsedSource { kind: .Gitlab, url: url.clone() } }, item)
     assert entry.source_url == .Some(url.clone())
     assert entry.source_type == .Gitlab
 }
@@ -78,9 +104,8 @@ test "installs from a local folder, records the lock, and refuses a changed skil
         std.sys.Fs.make_dir_all("/work")?
         let ctx = new_context([], "/work", "1.0.0")?
         let request = SourceRequest { parsed: local_source("/src") }
-        let fetched = ctx.fetch_source(request)
         let options = SourceInstallOptions { agents: ["codex", "claude-code"], via: Map.new() }
-        let first = ctx.install_from_source(fetched, fetched.select_skills(["demo"])?, options)
+        let first = install_request(mut ctx, request, ["demo"], options)?
         assert first.error is .None
         assert first.installed == ["demo"]
         assert first.failed.len() == 0
@@ -90,8 +115,7 @@ test "installs from a local folder, records the lock, and refuses a changed skil
         assert lock.skill_names() == ["demo"]
 
         write_file("/src/skills/demo/SKILL.md", skill_text("demo"))?
-        let changed = ctx.fetch_source(request)
-        let frozen = ctx.install_from_source(changed, changed.select_skills([])?, SourceInstallOptions { frozen_lock: .Some(lock), ..options })
+        let frozen = install_request(mut ctx, request, [], SourceInstallOptions { frozen_lock: .Some(lock), ..options })?
         assert frozen.error is .Some(_)
         assert frozen.installed.len() == 0
         assert std.sys.Fs.read_text("/work/.agents/skills/demo/SKILL.md")?.contains("A skill")
@@ -103,16 +127,17 @@ test "installs a renamed skill under its new name" {
         add_test_skill("/src/skills", "demo")?
         std.sys.Fs.make_dir_all("/work")?
         let ctx = new_context([], "/work", "1.0.0")?
-        let fetched = ctx.fetch_source(SourceRequest { parsed: local_source("/src") })
-        let renamed = apply_rename(fetched.select_skills([])?, .Some("other"))?
-        let done = ctx.install_from_source(fetched, renamed, SourceInstallOptions { agents: ["codex"], via: Map.new() })
+        let request = SourceRequest { parsed: local_source("/src") }
+        let renamed = apply_rename(fetch_skills(mut ctx, request)?, .Some("other"))?
+        let fetched = fetch_for(mut ctx, request)?
+        let done = ctx.install_from_source(move fetched, renamed, SourceInstallOptions { agents: ["codex"], via: Map.new() })
         assert done.installed == ["other"]
         assert std.sys.Fs.read_text("/work/.agents/skills/other/SKILL.md")?.contains("name: other")
         assert std.sys.Fs.read_text("/src/skills/demo/SKILL.md")?.contains("name: demo")
         let text = std.sys.Fs.read_text("/work/skills-lock.json")?
         assert text.contains("\"skillName\": \"demo\"")
         // The lock holds the hash of the installed files.
-        assert text.contains(bskills.skills.compute_skill_folder_hash("/work/.agents/skills/other", ctx.clones)?)
+        assert text.contains(bskills.skills.compute_skill_folder_hash("/work/.agents/skills/other", ctx.checkouts.roots)?)
     }
 }
 
@@ -126,21 +151,25 @@ test "clones a repository once for all requests and removes the clone after the 
         make_repo(root, "acme/both.git", [("skills/alpha/SKILL.md", skill_text("alpha")), ("skills/beta/SKILL.md", skill_text("beta"))])?
         make_repo(root, "acme/other.git", [("SKILL.md", skill_text("gamma"))])?
         let ctx = new_context([], "$root/project", "1.0.0")?
-        let fetched = ctx.fetch_sources([
+        let fetched = fetch_sources(ctx.console, ctx.github, ctx.policy, mut ctx.checkouts, [
             git_request("acme/both.git", ["alpha"]), git_request("acme/missing.git", []), git_request("acme/other.git", []), git_request("acme/both.git", ["beta"]),
         ])
-        assert fetched[1].error is .Some(_)
-        let .Some(first) = fetched[0].resolved else { assert false; return }
-        let .Some(last) = fetched[3].resolved else { assert false; return }
-        assert first.temp_dir == last.temp_dir
-        assert first.commit is .Some(_)
-        assert fetched[2].select_skills([])?.len() == 1
-        let dir = first.temp_dir.clone() ?? ""
-        ctx.release_source(fetched[0])
-        assert std.sys.Fs.exists(dir)?
-        ctx.release_source(fetched[3])
-        assert !std.sys.Fs.exists(dir)?
-        ctx.release_source(fetched[2])
+        // What each request gave: its folder, whether it has a commit, and how many skills.
+        let seen: Vec<(str, bool, u64)> = [match source {
+            .Ok(held) => (held.origin.temp_dir.clone() ?? "", held.origin.commit is .Some(_), held.skills.len()),
+            .Err(_) => ("", false, 0),
+        } for source in fetched]
+        // Whether the shared clone is still there after each release, in the order of the requests.
+        let shared_after: Vec<bool> = []
+        for source in move fetched {
+            if move source is .Ok(held) { ctx.checkouts.release(move held) }
+            shared_after.push(path_exists(seen[0].0))
+        }
+        assert seen[1] == ("", false, 0)
+        assert seen[0].0 != "" && seen[0].0 == seen[3].0
+        assert seen[0].1
+        assert seen[2].2 == 1
+        assert shared_after == [true, true, true, false]
         assert std.sys.Fs.list("$root/tmp")?.len() == 0
     }
 }
@@ -160,8 +189,7 @@ test "installs a skill that lies in a submodule" {
         test_git(outer, ["submodule", "add", "-q", "https://git.example.com/acme/sub.git", "skills/inner"])?
         test_git(outer, ["commit", "-qm", "submodule"])?
         let ctx = new_context([], "$root/project", "1.0.0")?
-        let fetched = ctx.fetch_source(git_request("acme/outer.git", ["inner"]))
-        let done = ctx.install_from_source(fetched, fetched.select_skills(["inner"])?, SourceInstallOptions { agents: ["codex"], via: Map.new() })
+        let done = install_request(mut ctx, git_request("acme/outer.git", ["inner"]), ["inner"], SourceInstallOptions { agents: ["codex"], via: Map.new() })?
         assert done.installed == ["inner"]
         assert std.sys.Fs.read_text("$root/project/.agents/skills/inner/SKILL.md")?.contains("name: inner")
         assert std.sys.Fs.read_text("$root/project/skills-lock.json")?.contains("\"skillPath\": \"skills/inner/SKILL.md\"")

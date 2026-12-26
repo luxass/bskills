@@ -171,26 +171,28 @@ pub fn Context.install_well_known_updates(mut ctx: Context, mut run: UpdateRun, 
     for site in pending {
         requests.push(SourceRequest {
             parsed: bskills.sources.parse_source(site.base_url)?, skills: [item.source_name() for item in site.items],
-            git: ctx.policy.git, max_index_bytes: ctx.policy.max_index_bytes,
         })
     }
-    let fetched = ctx.fetch_sources(requests)
+    let fetched = fetch_sources(ctx.console, ctx.github, ctx.policy, mut ctx.checkouts, requests)
     let planner = PlacementPlanner { global: run.global }
     let stopped: Option<bskills.core.Diag> = .None
-    for at in 0..pending.len() {
-        for item in pending[at].items {
+    let at: u64 = 0
+    for source in move fetched {
+        let site = pending[at]
+        at += 1
+        for item in site.items {
             if stopped is .Some(_) { break }
-            try { ctx.install_well_known_update(mut run, mut planner, fetched[at], pending[at].base_url, item)? } catch {
+            try { ctx.install_well_known_update(mut run, mut planner, source, site.base_url, item)? } catch {
                 std.sys.IoError { kind, path } => stopped = .Some(io_diag(kind, path)),
                 d => stopped = .Some(d),
             }
         }
-        ctx.release_source(fetched[at])
+        if move source is .Ok(held) { ctx.checkouts.release(move held) }
     }
     if stopped is .Some(error) { fail error }
 }
 
-pub fn Context.install_well_known_update(mut ctx: Context, mut run: UpdateRun, mut planner: PlacementPlanner, source: FetchedSource, base_url: str, item: WellKnownUpdateItem)
+pub fn Context.install_well_known_update(mut ctx: Context, mut run: UpdateRun, mut planner: PlacementPlanner, source: Result<FetchedSource, bskills.core.Diag>, base_url: str, item: WellKnownUpdateItem)
     needs { CommandServices } fails { bskills.core.Diag, std.sys.IoError } {
     let placement = ctx.plan_placement(mut planner, .Some(item.name.clone()), if run.global { [] } else { item.subagents.clone() }, item.copied)?
     let outcome = ctx.install_fetched_skill(source, item.name, item.skill_name, placement)
@@ -208,16 +210,19 @@ pub fn Context.install_well_known_update(mut ctx: Context, mut run: UpdateRun, m
         let installed = outcome.installed.clone()
         // The config may allow only some of the locked subagents.
         if item.subagents.len() > 0 { for one in mut installed { one.subagents = item.subagents.clone() } }
-        ctx.write_project_lock(ctx.project_lock_entries(source, installed, Map.new(), item.copied))?
+        if source is .Ok(fetched) { ctx.write_project_lock(ctx.project_lock_entries(fetched.origin, installed, Map.new(), item.copied))? }
     }
     ctx.report_install(mut run, item.name, ctx.install_outcome_of(outcome))
 }
 
 /// Installs one skill of a fetched source under its locked name.
-pub fn Context.install_fetched_skill(ctx: Context, source: FetchedSource, name: str, skill_name: Option<str>, placement: InstallPlacement) -> FetchedInstallOutcome
+pub fn Context.install_fetched_skill(ctx: Context, source: Result<FetchedSource, bskills.core.Diag>, name: str, skill_name: Option<str>, placement: InstallPlacement) -> FetchedInstallOutcome
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     ctx.say_text("Updating ${bskills.skills.sanitize_metadata(name)}…")
-    let selected: Result<Vec<SourceSkill>, bskills.core.Diag> = try source.select_skills([skill_name.clone() ?? name.clone()])
+    let selected: Result<Vec<SourceSkill>, bskills.core.Diag> = match source {
+        .Ok(fetched) => try fetched.select_skills([skill_name.clone() ?? name.clone()]),
+        .Err(error) => .Err(error.clone()),
+    }
     match move selected {
         .Err(error) => FetchedInstallOutcome { error: .Some(error) },
         .Ok(found) => {

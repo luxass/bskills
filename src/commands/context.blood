@@ -22,10 +22,8 @@ pub struct Context {
     /// What the config and the flags decide for telemetry, audits, git and well-known sites.
     /// Also set by `Context.load_config`.
     pub policy: bskills.config.RuntimePolicy = bskills.config.RuntimePolicy { },
-    /// The folders this run cloned.
-    pub clones: bskills.sources.CloneRoots,
-    /// How many fetched sources still use a temporary folder that they share.
-    pub temp_dir_uses: Map<str, u64>,
+    /// The temporary folders of the sources that this run fetched and still uses.
+    pub checkouts: Checkouts,
     /// The AI agent that runs this process, or `.None` for a person.
     pub running_agent: Option<str> = .None,
     /// The version of this program.
@@ -44,8 +42,7 @@ pub fn new_context(args: Vec<str>, cwd: str, version: str) -> Context
     Context {
         console: bskills.ui.new_console(args),
         host: bskills.agents.Host.from_env(cwd)?,
-        clones: bskills.sources.CloneRoots.new(),
-        temp_dir_uses: Map.new(),
+        checkouts: Checkouts.new(),
         telemetry: bskills.utils.Telemetry.new(version, bskills.utils.is_ci(), running_agent, .None),
         github: bskills.sources.GitHubApi.new(bskills.lock.github_token()),
         running_agent,

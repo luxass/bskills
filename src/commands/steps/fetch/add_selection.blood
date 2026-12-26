@@ -1,0 +1,28 @@
+/// Which skills of a source `add` installs, given the names and the exclusions of its command line.
+namespace bskills.commands
+
+/// The skills to install with these exclusions and requests, as `add` chooses them.
+@derive(Eq, Show)
+pub struct AddSelection {
+    /// All that are not excluded.
+    pub available: Vec<bskills.core.Skill>,
+    pub selected: Vec<bskills.core.Skill>,
+    /// The requests that gave no skill, each with whether an exclusion is the reason.
+    pub skipped: Vec<(str, bool)>,
+}
+
+pub fn select_add_skills(discovered: Vec<bskills.core.Skill>, requested: Vec<str>, exclude: Vec<str>) -> AddSelection needs { std.sys.Env } {
+    let names: Vec<bskills.skills.SelectableSkill> = [bskills.skills.SelectableSkill { names: [bskills.skills.skill_display_name(skill)], internal: skill.internal } for skill in discovered]
+    let excluded = bskills.skills.match_skill_exclusions(names, exclude)
+    let available: Vec<bskills.core.Skill> = [discovered[i].clone() for i in 0..discovered.len() if !excluded.contains(i)]
+    if requested.len() == 0 { return AddSelection { selected: available.clone(), available, skipped: [] } }
+    let included: Vec<bskills.core.Skill> = []
+    let skipped: Vec<(str, bool)> = []
+    for name in requested {
+        let matches = bskills.skills.filter_skills_for_add(discovered, [name.clone()])
+        let kept = [skill.clone() for skill in matches if available.contains(skill)]
+        if kept.len() == 0 { skipped.push((name.clone(), matches.len() > 0)) }
+        included.append_move(move kept)
+    }
+    AddSelection { selected: [skill.clone() for skill in available if included.contains(skill)], available, skipped }
+}

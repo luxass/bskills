@@ -69,40 +69,40 @@ priv fn origin_of(url: std.url.Url) -> str {
 }
 
 /// The project lock entry of one installed skill that is no download.
-priv fn project_lock_entry(parsed: bskills.core.ParsedSource, resolved: ResolvedSkills, item: InstalledSource) -> bskills.lock.LocalLockEntry {
+priv fn project_lock_entry(origin: SourceOrigin, item: InstalledSource) -> bskills.lock.LocalLockEntry {
+    let parsed = origin.parsed
     if item.source.content is .WellKnown { fetched } {
         return bskills.lock.LocalLockEntry {
             source: bskills.sources.well_known_source_identifier(parsed.url), source_type: .WellKnown, source_url: .Some(parsed.url.clone()),
             well_known_digest: .Some(bskills.sources.compute_well_known_skill_digest(fetched)), computed_hash: item.hash.clone(),
         }
     }
-    let skill_path = resolved.repo_path(item.source)
+    let skill_path = origin.repo_path(item.source)
     let is_root_file = if skill_path is .Some(path) { !path.contains("/") } else { false }
     bskills.lock.LocalLockEntry {
         source: project_lock_source(parsed),
         source_url: if parsed.kind is .Git | .Gitlab { .Some(parsed.url.clone()) } else { .None },
         git_ref: parsed.git_ref.clone(),
-        commit: resolved.commit.clone(),
+        commit: origin.commit.clone(),
         source_type: bskills.lock.LockedSourceType.from_source(parsed.kind),
         skill_path,
         computed_hash: item.hash.clone(),
-        hash_covers_skill_file: resolved.blob_tree is .Some(_) && is_root_file,
+        hash_covers_skill_file: origin.blob_tree is .Some(_) && is_root_file,
     }
 }
 
 /// The project lock entries for the installed skills. `via` names the package that asks for each.
 /// `copied` records that they were copied although linking is the default.
-pub fn Context.project_lock_entries(ctx: Context, fetched: FetchedSource, installed: Vec<InstalledSource>, via: Map<str, str>, copied: bool) -> Vec<bskills.lock.NamedLocalEntry>
+pub fn Context.project_lock_entries(ctx: Context, origin: SourceOrigin, installed: Vec<InstalledSource>, via: Map<str, str>, copied: bool) -> Vec<bskills.lock.NamedLocalEntry>
     needs { std.sys.Stdio } {
     let entries: Vec<bskills.lock.NamedLocalEntry> = []
-    let .Some(resolved) = fetched.resolved else { return entries }
-    let downloads: Vec<Option<DownloadFields>> = if resolved.downloads is .Some(roots) {
+    let downloads: Vec<Option<DownloadFields>> = if origin.downloads is .Some(roots) {
         ctx.download_fields(roots, [item.source.clone() for item in installed])
     } else { [] }
     for i in 0..installed.len() {
         let item = installed[i].clone()
-        let entry = project_lock_entry(fetched.parsed, resolved, item)
-        if resolved.downloads is .Some(_) {
+        let entry = project_lock_entry(origin, item)
+        if origin.downloads is .Some(_) {
             let .Some(fields) = downloads[i] else { continue }
             entry = bskills.lock.LocalLockEntry {
                 source: fields.source.clone(), source_type: .Download, source_url: .Some(fields.url.clone()),
@@ -128,9 +128,9 @@ pub fn Context.write_project_lock(ctx: Context, entries: Vec<bskills.lock.NamedL
 }
 
 /// Records the installed skills in `skills-lock.json`. The skills stay installed when that fails.
-pub fn Context.record_project_lock(ctx: Context, fetched: FetchedSource, installed: Vec<InstalledSource>, via: Map<str, str>, copied: bool) -> Vec<LockWriteFailure>
+pub fn Context.record_project_lock(ctx: Context, origin: SourceOrigin, installed: Vec<InstalledSource>, via: Map<str, str>, copied: bool) -> Vec<LockWriteFailure>
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let entries = ctx.project_lock_entries(fetched, installed, via, copied)
+    let entries = ctx.project_lock_entries(origin, installed, via, copied)
     let written: Result<(), bskills.core.Diag> = try ctx.write_project_lock(entries)
     if written is .Err(error) { [LockWriteFailure { skill: item.name.clone(), why: error.why.clone() } for item in entries] } else { [] }
 }
@@ -146,12 +146,13 @@ priv fn write_global_lock(entries: Vec<bskills.lock.NamedGlobalEntry>) -> Vec<Lo
 
 /// The hash by which `update` sees a change: GitHub's hash of the folder where there is one, else
 /// that of the files.
-priv fn Context.global_folder_hash(ctx: Context, parsed: bskills.core.ParsedSource, resolved: ResolvedSkills, source: SourceSkill, tree: Option<bskills.sources.RepoTree>) -> str
+priv fn Context.global_folder_hash(ctx: Context, origin: SourceOrigin, source: SourceSkill, tree: Option<bskills.sources.RepoTree>) -> str
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
-    let skill_path = resolved.repo_path(source) ?? ""
-    if skill_path == "" { return if parsed.kind == .Local { bskills.skills.compute_skill_folder_hash(source.skill.path, ctx.clones)? } else { "" } }
-    if resolved.blob_tree is .Some(blob_tree) { return bskills.sources.skill_folder_hash_from_tree(blob_tree, skill_path) ?? "" }
-    let temp_dir = resolved.temp_dir.clone() ?? ""
+    let parsed = origin.parsed
+    let skill_path = origin.repo_path(source) ?? ""
+    if skill_path == "" { return if parsed.kind == .Local { bskills.skills.compute_skill_folder_hash(source.skill.path, ctx.checkouts.roots)? } else { "" } }
+    if origin.blob_tree is .Some(blob_tree) { return bskills.sources.skill_folder_hash_from_tree(blob_tree, skill_path) ?? "" }
+    let temp_dir = origin.temp_dir.clone() ?? ""
     if tree is .Some(known) {
         if parsed.kind == .Github {
             if bskills.sources.skill_folder_hash_from_tree(known, skill_path) is .Some(hash) { return hash.clone() }
@@ -159,31 +160,30 @@ priv fn Context.global_folder_hash(ctx: Context, parsed: bskills.core.ParsedSour
             return if temp_dir == "" { "" } else { bskills.sources.git_tree_hash(temp_dir, skill_path) ?? "" }
         }
     }
-    if temp_dir == "" { "" } else { bskills.skills.compute_skill_folder_hash(source.skill.path, ctx.clones)? }
+    if temp_dir == "" { "" } else { bskills.skills.compute_skill_folder_hash(source.skill.path, ctx.checkouts.roots)? }
 }
 
 /// Records the skills in the global lock. They stay installed when that fails. Records nothing for
 /// a source that `update` could not find again.
-pub fn Context.record_global_lock(mut ctx: Context, fetched: FetchedSource, skills: Vec<SourceSkill>, copied: bool) -> Vec<LockWriteFailure>
+pub fn Context.record_global_lock(mut ctx: Context, origin: SourceOrigin, skills: Vec<SourceSkill>, copied: bool) -> Vec<LockWriteFailure>
     needs { CommandServices } {
-    let .Some(resolved) = fetched.resolved else { return [] }
     if skills.len() == 0 { return [] }
-    let parsed = fetched.parsed.clone()
+    let parsed = origin.parsed.clone()
     let failures: Vec<LockWriteFailure> = []
     let entries: Vec<bskills.lock.NamedGlobalEntry> = []
     let owner_repo = bskills.sources.owner_repo_of(parsed)
-    let is_download = resolved.downloads is .Some(_)
+    let is_download = origin.downloads is .Some(_)
     if !is_download && owner_repo is .None && parsed.kind != .Local { return [] }
 
-    let downloads: Vec<Option<DownloadFields>> = if resolved.downloads is .Some(roots) { ctx.download_fields(roots, skills) } else { [] }
+    let downloads: Vec<Option<DownloadFields>> = if origin.downloads is .Some(roots) { ctx.download_fields(roots, skills) } else { [] }
     let tree: Option<bskills.sources.RepoTree> = .None
-    if !is_download && parsed.kind == .Github && resolved.blob_tree is .None {
+    if !is_download && parsed.kind == .Github && origin.blob_tree is .None {
         if owner_repo is .Some(slug) { tree = ctx.github.fetch_repo_tree(slug, parsed.git_ref, bskills.sources.github_host()) }
     }
     let lock_source = lock_source_of(parsed.url, owner_repo) ?? ""
     for i in 0..skills.len() {
         let source = skills[i].clone()
-        let hash: Result<str, std.sys.IoError> = if is_download { try ctx.source_skill_hash(source) } else { try ctx.global_folder_hash(parsed, resolved, source, tree) }
+        let hash: Result<str, std.sys.IoError> = if is_download { try source_skill_hash(ctx.checkouts.roots, source) } else { try ctx.global_folder_hash(origin, source, tree) }
         let folder_hash = match hash {
             .Ok(text) => text,
             .Err(e) => {
@@ -193,8 +193,8 @@ pub fn Context.record_global_lock(mut ctx: Context, fetched: FetchedSource, skil
         }
         let entry = bskills.lock.GlobalLockEntry {
             source: if lock_source == "" { parsed.url.clone() } else { lock_source.clone() },
-            source_type: bskills.lock.LockedSourceType.from_source(parsed.kind), source_url: parsed.url.clone(), git_ref: parsed.git_ref.clone(), commit: resolved.commit.clone(),
-            skill_path: resolved.repo_path(source), skill_folder_hash: folder_hash.clone(),
+            source_type: bskills.lock.LockedSourceType.from_source(parsed.kind), source_url: parsed.url.clone(), git_ref: parsed.git_ref.clone(), commit: origin.commit.clone(),
+            skill_path: origin.repo_path(source), skill_folder_hash: folder_hash.clone(),
         }
         if is_download {
             let .Some(fields) = downloads[i] else { continue }
