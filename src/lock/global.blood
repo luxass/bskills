@@ -31,7 +31,7 @@ pub struct GlobalLockEntry {
     /// Whether the skill was copied, so that `update` copies it again.
     pub copied: bool = false,
     /// The object the entry was read from. Fields without a typed name are written back from it.
-    pub raw: std.json.Value = .Object { keys: std.buf.new(), values: std.buf.new() },
+    pub raw: std.json.Value = empty_object(),
 }
 
 /// The typed view of a locked object.
@@ -133,8 +133,8 @@ pub fn add_to_global_lock(entries: Vec<NamedGlobalEntry>)
         for item in entries {
             let entry = item.entry.to_json()
             let before = lock.raw_entry(item.name) ?? .Null
-            let installed_at = member(before, "installedAt") ?? .Null
-            set_member(mut entry, "installedAt", if installed_at is .Null { now.clone() } else { installed_at.clone() })
+            let installed_at = before.get("installedAt") ?? .Null
+            set_member(mut entry, "installedAt", if installed_at.is_null() { now.clone() } else { installed_at })
             set_member(mut entry, "updatedAt", now.clone())
             lock.set_raw_entry(item.name, move entry)
         }
@@ -150,8 +150,8 @@ pub fn remove_from_global_lock(name: str) -> bool
 /// Whether the user dismissed `prompt`, for example `FIND_SKILLS_PROMPT`.
 pub fn is_prompt_dismissed(prompt: str) -> bool
     needs { std.sys.Fs, std.sys.Env } fails { bskills.core.Diag, std.sys.IoError } {
-    let dismissed = member(read_global_lock()?.root, "dismissed") ?? .Null
-    member(dismissed, prompt) == .Some(.Bool { value: true })
+    let dismissed = read_global_lock()?.root.get("dismissed") ?? .Null
+    dismissed.get_view(prompt) is .Some(.Bool(true))
 }
 
 /// The agents the user picked last.
@@ -172,7 +172,7 @@ pub fn last_selected_scope() -> Option<str>
 pub fn dismiss_prompt(prompt: str) -> Option<bskills.core.Diag>
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bskills.core.Diag, std.sys.IoError } {
     let dismissed = empty_object()
-    set_member(mut dismissed, prompt, .Bool { value: true })
+    set_member(mut dismissed, prompt, .Bool(true))
     save_preference("dismissed", dismissed)?
 }
 
@@ -195,8 +195,8 @@ priv fn save_preference(key: str, value: std.json.Value) -> Option<bskills.core.
         update_global_lock { mut lock =>
             let next = value.clone()
             if value is .Object { keys, values } {
-                next = member(lock.root, key) ?? empty_object()
-                if !is_object(next) { next = empty_object() }
+                next = lock.root.get(key) ?? .Null
+                if !next.is_object() { next = empty_object() }
                 for i in 0..keys.len() { set_member(mut next, keys[i], values[i].clone()) }
             }
             set_member(mut lock.root, key, move next)

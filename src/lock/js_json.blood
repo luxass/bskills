@@ -18,93 +18,74 @@ priv fn without_repeated_keys(value: std.json.Value) -> std.json.Value {
     match value {
         .Object { keys, values } => {
             let object = empty_object()
-            for i in 0..keys.len() {
-                set_member(mut object, keys[i], without_repeated_keys(values[i]))
-            }
+            for i in 0..keys.len() { set_member(mut object, keys[i], without_repeated_keys(values[i])) }
             object
         },
-        .List { items } => {
-            let kept: buf<std.json.Value> = std.buf.new()
-            for i in 0..items.len() { kept.push(without_repeated_keys(items[i])) }
-            .List { items: move kept }
-        },
+        .List { items } => json_list([without_repeated_keys(item) for item in items.view_of()]),
         .Null | .Bool { .. } | .Number { .. } | .Str { .. } => value.clone(),
     }
 }
 
 /// `{}`.
-pub fn empty_object() -> std.json.Value {
-    .Object { keys: std.buf.new(), values: std.buf.new() }
-}
+pub fn empty_object() -> std.json.Value { std.json.object().finish() }
 
 /// A JSON string.
-pub fn json_text(text: str) -> std.json.Value { .Str { value: text.clone() } }
+pub fn json_text(text: str) -> std.json.Value { .Str(text.clone()) }
 
-/// The object member `key`, or `.None` when `object` has none or is not an object.
-pub fn member(object: std.json.Value, key: str) -> Option<std.json.Value> {
-    if object is .Object { keys, values } {
-        for i in 0..keys.len() {
-            if keys[i] == key { return .Some(values[i].clone()) }
-        }
-    }
-    .None
+/// A JSON array.
+priv fn json_list(move items: Vec<std.json.Value>) -> std.json.Value {
+    let std.Vec { items: storage } = move items
+    .List(move storage)
 }
+
+/// A copy of the object member `key`, or `.None` when `object` has none or is not an object.
+/// `object.get_view(key)` reads it without the copy.
+pub fn member(object: std.json.Value, key: str) -> Option<std.json.Value> { (try object.get(key)).ok() }
 
 /// The text of the member `key`, or `.None` when it is missing or not a string.
 pub fn text_member(object: std.json.Value, key: str) -> Option<str> {
-    if member(object, key) is .Some(value) && value is .Str { value: text } { .Some(text.clone()) } else { .None }
+    let .Some(value) = object.get_view(key) else { return .None }
+    value.as_str()
 }
 
 /// The keys of `object` in file order; empty when it is not an object.
 pub fn member_names(object: std.json.Value) -> Vec<str> {
-    let names: Vec<str> = []
-    if object is .Object { keys, .. } {
-        for i in 0..keys.len() { names.push(keys[i].clone()) }
-    }
-    names
+    let .Object { keys, .. } = object else { return [] }
+    [key.clone() for key in keys.view_of()]
 }
 
 /// Sets the member `key`, in place when it is there. Does nothing when `object` is not an object.
 pub fn set_member(mut object: std.json.Value, key: str, move value: std.json.Value) {
-    let before = std.mem.replace(mut object, .Null)
-    match move before {
-        .Object { keys, values } => {
-            let found: Option<u64> = .None
-            for i in 0..keys.len() {
-                if keys[i] == key { found = .Some(i) }
-            }
-            if found is .Some(i) {
-                values[i] = move value
-            } else {
-                keys.push(key.clone())
-                values.push(move value)
-            }
-            object = .Object { keys: move keys, values: move values }
-        },
-        .Null => (),
-        .Bool { value: flag } => object = .Bool { value: flag },
-        .Number { value: number } => object = .Number { value: move number },
-        .Str { value: text } => object = .Str { value: move text },
-        .List { items } => object = .List { items: move items },
+    let _ = replace_member(mut object, key, move value)
+}
+
+/// As `set_member`, and answers the value that was there before.
+priv fn replace_member(mut object: std.json.Value, key: str, move value: std.json.Value) -> Option<std.json.Value> {
+    if !object.is_object() { return .None }
+    let .Object { keys, values } = std.mem.replace(mut object, .Null) else { return .None }
+    let before: Option<std.json.Value> = .None
+    if keys.view_of().find_index({ known => known == key }) is .Some(at) {
+        before = .Some(std.mem.replace(mut values[at], move value))
+    } else {
+        keys.push(key.clone())
+        values.push(move value)
     }
+    object = .Object { keys: move keys, values: move values }
+    before
 }
 
 /// `object` without the member `key`.
 pub fn without_member(object: std.json.Value, key: str) -> std.json.Value {
-    match object {
-        .Object { keys, values } => {
-            let kept = empty_object()
-            for i in 0..keys.len() {
-                if keys[i] != key { set_member(mut kept, keys[i], values[i].clone()) }
-            }
-            kept
-        },
-        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => object.clone(),
+    let .Object { keys, values } = object else { return object.clone() }
+    let kept = std.json.object()
+    for i in 0..keys.len() {
+        if keys[i] != key { kept.push(keys[i], values[i]) }
     }
+    kept.finish()
 }
 
 /// Whether `value` is a JSON object.
-pub fn is_object(value: std.json.Value) -> bool { value is .Object { .. } }
+pub fn is_object(value: std.json.Value) -> bool { value.is_object() }
 
 /// `value` with two-space indentation and every object's keys sorted, byte for byte what
 /// upstream's `stringifyLock` returns. There is no trailing newline.
@@ -190,7 +171,7 @@ priv fn array_index(key: str) -> Option<u64> {
 /// Compares by UTF-16 code units. UTF-8 bytes give the same order, except that a character
 /// outside the basic plane (first byte 0xF0 or more) sorts before U+E000 to U+FFFF (0xEE, 0xEF).
 priv fn compare_utf16(a: str, b: str) -> std.Ordering {
-    let shared = if a.len < b.len { a.len } else { b.len }
+    let shared = std.num.min(a.len(), b.len())
     for i in 0..shared {
         let x = a.byte(i)
         let y = b.byte(i)
@@ -200,62 +181,4 @@ priv fn compare_utf16(a: str, b: str) -> std.Ordering {
         }
     }
     a.len.cmp(b.len)
-}
-
-/// The JSON number `text` as JavaScript prints it after reading it as a double: `2.0` is `2`,
-/// `1e2` is `100`, and a number too large for a double is `null`.
-pub fn js_number_text(text: str) -> str {
-    let number: f64 = std.num.parse_f64(text) ?? 0.0
-    if number == 0.0 { return "0" }
-    let shortest = ""
-    std.text.push_f64_shortest(mut shortest, number)
-    if shortest.contains("inf") { return "null" }
-
-    // Take the shortest digits and the place of the decimal point, then lay them out again.
-    let digits = ""
-    let point: i64 = 0
-    let exponent: i64 = 0
-    let seen_point = false
-    let at: u64 = if shortest.starts_with("-") { 1 } else { 0 }
-    while at < shortest.len {
-        let c = shortest.byte(at)
-        if c == '.' {
-            seen_point = true
-        } else if c == 'e' {
-            exponent = std.num.parse_i64(shortest[at + 1..shortest.len]) ?? 0
-            break
-        } else if digits == "" && c == '0' {
-            if seen_point { point -= 1 }
-        } else {
-            digits.push(shortest[at..at + 1])
-            if !seen_point { point += 1 }
-        }
-        at += 1
-    }
-    let kept = digits.len
-    while digits.byte(kept - 1) == '0' { kept -= 1 }
-    let sign = if shortest.starts_with("-") { "-" } else { "" }
-    "${sign}${js_digits(digits[0..kept], point + exponent)}"
-}
-
-/// ECMAScript's `Number::toString` for `digits` with the decimal point after digit `point`.
-priv fn js_digits(digits: str, point: i64) -> str {
-    let count = digits.len.to_i64()
-    if point > 21 || point < -5 {
-        let power = point - 1
-        let sign = if power < 0 { "-" } else { "+" }
-        let magnitude = if power < 0 { -power } else { power }
-        let fraction = if count > 1 { ".${digits[1..digits.len]}" } else { "" }
-        return "${digits[0..1]}${fraction}e${sign}${magnitude}"
-    }
-    if point <= 0 { return "0.${zeros(-point)}${digits}" }
-    if count <= point { return "${digits}${zeros(point - count)}" }
-    let split = point.to_u64()
-    "${digits[0..split]}.${digits[split..digits.len]}"
-}
-
-priv fn zeros(count: i64) -> str {
-    let out = ""
-    for _ in 0..count { out.push("0") }
-    out
 }
