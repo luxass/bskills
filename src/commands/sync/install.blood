@@ -65,7 +65,7 @@ pub fn Context.lock_package_skills(ctx: Context, skills: Vec<PackageSkill>, resu
     // The skills are installed all the same, so this is no failure of the sync.
     try { let _ = bskills.lock.add_to_local_lock(ctx.host.cwd, entries)? } catch {
         bskills.core.Diag { why, .. } => ctx.console.log_warn("Could not update skills-lock.json: ${why}"),
-        std.sys.IoError { kind, path } => ctx.console.log_warn("Could not update skills-lock.json: ${io_diag(std.sys.IoError { kind, path }).why}"),
+        std.sys.IoError { kind, path } => ctx.console.log_warn("Could not update skills-lock.json: ${io_diag(kind, path).why}"),
     }
 }
 

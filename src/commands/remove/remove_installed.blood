@@ -112,7 +112,7 @@ pub fn remove_installed_skills(skills: Vec<str>, host: bskills.agents.Host, opti
     for skill in skills {
         let result = try { remove_one_skill(skill, host, targets, others, project_lock, options, mut outcome)? } catch {
             bskills.core.Diag { why, .. } => RemoveSkillResult { skill: skill.clone(), error: .Some(why) },
-            std.sys.IoError { kind, path } => RemoveSkillResult { skill: skill.clone(), error: .Some(io_problem(std.sys.IoError { kind, path })) },
+            std.sys.IoError { kind, path } => RemoveSkillResult { skill: skill.clone(), error: .Some(bskills.skills.io_error_text(kind, path)) },
         }
         outcome.results.push(result)
     }
@@ -151,7 +151,7 @@ priv fn remove_one_skill(
                 std.sys.IoError { kind, path: at } => {
                     let e = std.sys.IoError { kind, path: at }
                     if options.fail_on_agent_error { fail e }
-                    outcome.agent_errors.push("Could not remove skill from ${spec.display_name}: ${io_problem(e)}")
+                    outcome.agent_errors.push("Could not remove skill from ${spec.display_name}: ${bskills.skills.io_error_text(e.kind, e.path)}")
                 },
             }
         }

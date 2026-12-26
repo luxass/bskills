@@ -53,7 +53,7 @@ pub fn scan_installed_skill_names(global: bool, host: bskills.agents.Host, mut p
     for dir in dirs {
         let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch {
             std.sys.IoError { kind, path } => {
-                if kind != .NotFound { problems.push("Could not scan directory ${dir}: ${io_problem(std.sys.IoError { kind, path })}") }
+                if kind != .NotFound { problems.push("Could not scan directory ${dir}: ${bskills.skills.io_error_text(kind, path)}") }
                 continue
             },
         }

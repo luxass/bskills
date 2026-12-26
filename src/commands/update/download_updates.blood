@@ -32,8 +32,8 @@ pub fn Context.process_download_updates(mut ctx: Context, mut run: UpdateRun, it
             continue
         }
         let done: Result<u64, bskills.core.Diag> = try { .Ok(ctx.update_from_download(mut run, mut state, groups[at], resolved)?) } catch {
-            bskills.core.Diag { code, why, fix } => .Err(bskills.core.Diag { code, why, fix }),
-            std.sys.IoError { kind, path } => .Err(io_diag(std.sys.IoError { kind, path })),
+            std.sys.IoError { kind, path } => .Err(io_diag(kind, path)),
+            d => .Err(d),
         }
         ctx.release_source(source)
         match move done {

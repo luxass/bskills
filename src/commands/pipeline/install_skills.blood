@@ -181,7 +181,7 @@ pub fn Context.install_fetched(ctx: Context, selected: Vec<SourceSkill>, placeme
     let outcome: Result<FetchedInstallOutcome, std.sys.IoError> = try ctx.install_and_collect(selected, placement)
     match move outcome {
         .Ok(done) => done,
-        .Err(e) => FetchedInstallOutcome { error: .Some(io_diag(e)) },
+        .Err(e) => FetchedInstallOutcome { error: .Some(io_diag(e.kind, e.path)) },
     }
 }
 
@@ -265,7 +265,7 @@ priv fn Context.check_frozen(ctx: Context, lock: bskills.lock.LockDocument, sele
             let .Some(spec) = bskills.agents.get_agent(placement.targets[0].agent) else { continue }
             ctx.staged_well_known_hash(source, fetched, spec)?
         } else {
-            ctx.source_skill_hash(source) catch { std.sys.IoError { kind, path } => fail io_diag(std.sys.IoError { kind, path }) }
+            ctx.source_skill_hash(source) catch { std.sys.IoError { kind, path } => fail io_diag(kind, path) }
         }
         if bskills.lock.lock_change_reason(lock, source.skill.name, hash, .None) is .Some(reason) { changes.push(reason.clone()) }
     }
@@ -282,7 +282,7 @@ priv fn Context.staged_well_known_hash(ctx: Context, source: SourceSkill, fetche
     let hash: Result<str, std.sys.IoError> = try ctx.write_and_hash(dir, source, fetched, spec)
     // The hash is what counts. A folder that stays behind is in the temporary folder of the system.
     std.sys.Fs.remove_tree(dir) ?? ()
-    match hash { .Ok(text) => text, .Err(e) => fail io_diag(e) }
+    match hash { .Ok(text) => text, .Err(e) => fail io_diag(e.kind, e.path) }
 }
 
 priv fn Context.write_and_hash(ctx: Context, dir: str, source: SourceSkill, fetched: bskills.sources.WellKnownSkill, spec: bskills.agents.AgentSpec) -> str

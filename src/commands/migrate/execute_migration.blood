@@ -23,7 +23,7 @@ pub fn execute_migration_plan(host: bskills.agents.Host, plan: MigrationPlan) ->
             .None
         } catch {
             UnsafePath { reason } => .Some(reason),
-            std.sys.IoError { kind, path } => .Some(io_problem(std.sys.IoError { kind, path })),
+            std.sys.IoError { kind, path } => .Some(bskills.skills.io_error_text(kind, path)),
         }
         if problem is .Some(error) {
             result.failed.push(MigrateFailure { action: action.clone(), error: error.clone() })

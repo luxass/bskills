@@ -65,8 +65,8 @@ priv fn Context.run_add_reporting_errors(mut ctx: Context, mut run: AddRun, sour
     } catch {
         AddEnded { status } => AddOutcome { status },
         InstallCancelled { status } => AddOutcome { status },
-        std.sys.IoError { kind, path } => ctx.report_failed_add(mut run, source, io_diag(std.sys.IoError { kind, path })),
-        bskills.core.Diag { code, why, fix } => ctx.report_failed_add(mut run, source, bskills.core.Diag { code, why, fix }),
+        std.sys.IoError { kind, path } => ctx.report_failed_add(mut run, source, io_diag(kind, path)),
+        d => ctx.report_failed_add(mut run, source, d),
     }
 }
 
@@ -122,7 +122,7 @@ priv fn Context.prepare_add_options(ctx: Context, mut run: AddRun, source: str) 
     }
     // A wrong agent name fails before anything is fetched or asked.
     if options.agents.len() > 0 && !options.agents.contains("*") {
-        ctx.validate_requested_agents(options.agents) catch { bskills.core.Diag { code, why, fix } => fail ctx.end_with_error(mut run, bskills.core.Diag { code, why, fix }) }
+        ctx.validate_requested_agents(options.agents) catch { d => fail ctx.end_with_error(mut run, d) }
     }
 }
 

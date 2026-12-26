@@ -232,12 +232,6 @@ priv fn write_local_lock_held(cwd: str, lock: LockDocument) needs { std.sys.Fs }
     write_lock_file(local_lock_path(cwd), stored)?
 }
 
-/// Writes `lock` as the project lock of `cwd`.
-pub fn write_local_lock(cwd: str, lock: LockDocument)
-    needs { std.sys.Fs, std.sys.Clock } fails { bskills.core.Diag, std.sys.IoError } {
-    with_local_lock(cwd) { => write_local_lock_held(cwd, lock)? }?
-}
-
 /// Locks `entries` in one write; for a repeated name the last entry counts. Answers `false`, and
 /// leaves the file alone, when it holds all of them already.
 pub fn add_to_local_lock(cwd: str, entries: Vec<NamedLocalEntry>) -> bool

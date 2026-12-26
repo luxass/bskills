@@ -107,12 +107,6 @@ pub fn read_global_lock() -> LockDocument
     lock
 }
 
-/// The entry `name` of the global lock.
-pub fn global_lock_entry(name: str) -> Option<GlobalLockEntry>
-    needs { std.sys.Fs, std.sys.Env } fails { bskills.core.Diag, std.sys.IoError } {
-    if read_global_lock()?.raw_entry(name) is .Some(raw) { .Some(GlobalLockEntry.from_json(raw)) } else { .None }
-}
-
 /// Changes the global lock while holding its mutex, and answers what `change` answers.
 priv fn update_global_lock<R>(change: (mut LockDocument) -> R from {}) -> R from {}
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bskills.core.Diag, std.sys.IoError } {

@@ -174,8 +174,6 @@ priv fn parse_notion_pack_url(url: str) -> Option<str> {
     if id == "" { .None } else { .Some(id) }
 }
 
-pub fn is_notion_pack_url(url: str) -> bool { parse_notion_pack_url(url) is .Some(_) }
-
 pub fn notion_page_url(page_id: str) -> str { "https://www.notion.so/${page_id.replace("-", "")}" }
 
 /// Whether `text` has only hex digits, except for dashes at the places of a UUID.

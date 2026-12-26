@@ -117,11 +117,6 @@ priv fn index_too_large(url: str, max_bytes: u64) -> bskills.core.Diag {
     }
 }
 
-/// What to tell a user when a page has no skills at all.
-pub fn well_known_index_not_found() -> bskills.core.Diag {
-    bskills.core.diag("SKILLS_WELLKNOWN_INDEX_NOT_FOUND", "No skills found at this URL. Make sure the server has a /.well-known/agent-skills/index.json or /.well-known/skills/index.json file.")
-}
-
 priv fn format_byte_limit(bytes: u64) -> str {
     if bytes % 1_073_741_824 == 0 { return "${bytes / 1_073_741_824} GiB" }
     if bytes % 1_048_576 == 0 { return "${bytes / 1_048_576} MiB" }

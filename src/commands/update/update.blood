@@ -144,7 +144,7 @@ priv fn Context.update_as_json(mut ctx: Context, asked: UpdateOptions, check_onl
             },
             std.sys.IoError { kind, path } => {
                 let error = std.sys.IoError { kind, path }
-                rows.push(update_row([("status", "failed"), ("error", io_diag(error.clone()).why)]))
+                rows.push(update_row([("status", "failed"), ("error", io_diag(error.kind, error.path).why)]))
                 unexpected = .Some(error)
             },
         }

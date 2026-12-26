@@ -169,8 +169,8 @@ priv fn Context.record_restored(mut ctx: Context, mut progress: RestoreProgress,
         let pinned = ctx.pin_project_skill_commits(current)?
         if pinned > 0 { console.log_info("Recorded the installed commit for ${ctx.skill_count_text(pinned)} in skills-lock.json") }
     } catch {
-        bskills.core.Diag { code, why, fix } => console.log_warn("Could not record installed commits: ${palette.format_diag(bskills.core.Diag { code, why, fix })}"),
-        std.sys.IoError { kind, path } => console.log_warn("Could not record installed commits: ${io_diag(std.sys.IoError { kind, path }).why}"),
+        std.sys.IoError { kind, path } => console.log_warn("Could not record installed commits: ${io_diag(kind, path).why}"),
+        d => console.log_warn("Could not record installed commits: ${palette.format_diag(d)}"),
     }
 }
 
@@ -187,7 +187,7 @@ priv fn Context.sync_package_skills(mut ctx: Context, mut progress: RestoreProgr
             for name in plan.package_skills { progress.failed_names.push(name.clone()) }
         },
         std.sys.IoError { kind, path } => {
-            console.log_error("Failed to sync node_modules skills: ${io_diag(std.sys.IoError { kind, path }).why}")
+            console.log_error("Failed to sync node_modules skills: ${io_diag(kind, path).why}")
             for name in plan.package_skills { progress.failed_names.push(name.clone()) }
         },
     }
