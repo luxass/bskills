@@ -1,0 +1,121 @@
+name: Release
+
+# A tag v<version> builds the archives and makes a draft release. Publishing the draft is done by a
+# person, on the releases page.
+on:
+  push:
+    tags: ['v*']
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check that the tag is the version in the source
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          grep -qF "version: \"$version\"" package.blood || { echo "package.blood does not have version $version" >&2; exit 1; }
+          grep -qF "VERSION: str = \"$version\"" src/main.blood || { echo "src/main.blood does not have version $version" >&2; exit 1; }
+      - uses: ./.github/actions/setup-blood
+      - run: blood check
+      - run: blood test
+      - run: blood build bskills.main --release -o ./bskills
+      - name: Check the built program
+        run: |
+          test "$(./bskills --version)" = "${GITHUB_REF_NAME#v}"
+          ./bskills --help >/dev/null
+      # Ubuntu 22.04 and Debian 12 have glibc 2.35 and 2.36.
+      - name: Check that the program runs with glibc 2.35
+        if: runner.os == 'Linux'
+        run: |
+          newest="$(objdump -T ./bskills | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -1)"
+          echo "newest glibc symbol: $newest"
+          test "$(printf '%s\nGLIBC_2.35\n' "$newest" | sort -V | tail -1)" = "GLIBC_2.35"
+      - name: Make the archive
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          name="bskills-${GITHUB_REF_NAME#v}-$TARGET"
+          mkdir -p "dist/$name"
+          cp bskills LICENSE README.md "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archive-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  benchmark:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/bench.yml
+
+  draft:
+    name: Make the draft release
+    needs: [build, benchmark]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # Creates the release.
+      id-token: write # Signs the attestation.
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: archive-*
+          merge-multiple: true
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: benchmark
+          path: benchmark
+      - name: Write the checksums
+        run: cd dist && sha256sum -- *.tar.gz >SHA256SUMS && cat SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.tar.gz
+      - name: Create the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          {
+            echo "## Install"
+            echo
+            echo '```sh'
+            echo "brew install luxass/tap/bskills"
+            echo '```'
+            echo
+            echo "Or \`curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/install.sh | sh\`."
+            echo "Check a download with \`gh attestation verify <archive> --repo $GITHUB_REPOSITORY\`, or against \`SHA256SUMS\`."
+            echo
+            echo "## Speed, against upstream"
+            echo
+            cat benchmark/benchmark.md
+          } >notes.md
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+            --title "bskills $TAG" --notes-file notes.md --generate-notes \
+            dist/*.tar.gz dist/SHA256SUMS
