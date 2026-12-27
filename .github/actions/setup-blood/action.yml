@@ -29,10 +29,9 @@ runs:
       run: |
         set -euo pipefail
         sh "$RUNNER_TEMP/blood-install.sh" --version "$BLOOD_VERSION" --root "$HOME/.blood" </dev/null
-        echo "$HOME/.blood/bin" >>"$GITHUB_PATH"
         "$HOME/.blood/bin/blood" --version
         clang --version
     # Downloads the packages of package.lock. `blood check` does not do that by itself.
     - name: Fetch locked Blood packages
       shell: bash
-      run: blood pkg fetch
+      run: ~/.blood/bin/blood pkg fetch
