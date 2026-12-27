@@ -23,7 +23,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-blood
       - uses: ./.github/actions/build-upstream
-      - run: blood build bskills.main --release -o ./bskills
+      - run: ~/.blood/bin/blood build bskills.main --release -o ./bskills
       - run: node tools/bench.mjs "$UPSTREAM_CLI" ./bskills --markdown "$RUNNER_TEMP/benchmark.md" --json "$RUNNER_TEMP/benchmark.json"
       - name: Show the table on the run page
         run: |

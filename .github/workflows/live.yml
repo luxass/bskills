@@ -22,7 +22,7 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
-      - run: blood build bskills.main -o ./bskills
+      - run: ~/.blood/bin/blood build bskills.main -o ./bskills
       - run: node tools/live-tests.mjs -- "$PWD/bskills"
         env:
           # Raises GitHub's limit of 60 API requests an hour.

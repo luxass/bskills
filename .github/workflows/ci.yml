@@ -27,14 +27,14 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-blood
-      - run: blood check
-      - run: blood test --slowest 5
-      - run: blood build bskills.main -o ./bskills
+      - run: ~/.blood/bin/blood check
+      - run: ~/.blood/bin/blood test --slowest 5
+      - run: ~/.blood/bin/blood build bskills.main -o ./bskills
       - run: ./bskills --version
       # Some findings are known, so this only reports.
       - name: blood lint (report only)
         if: runner.os == 'Linux'
-        run: blood lint || true
+        run: ~/.blood/bin/blood lint || true
 
   # Runs the same commands through upstream and bskills, and compares files, exit codes and JSON.
   compare:
@@ -46,5 +46,5 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-blood
       - uses: ./.github/actions/build-upstream
-      - run: blood build bskills.main -o ./bskills
+      - run: ~/.blood/bin/blood build bskills.main -o ./bskills
       - run: node tools/compare-upstream.mjs "$UPSTREAM_CLI" ./bskills

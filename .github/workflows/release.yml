@@ -39,9 +39,9 @@ jobs:
           grep -qF "version: \"$version\"" package.blood || { echo "package.blood does not have version $version" >&2; exit 1; }
           grep -qF "VERSION: str = \"$version\"" src/main.blood || { echo "src/main.blood does not have version $version" >&2; exit 1; }
       - uses: ./.github/actions/setup-blood
-      - run: blood check
-      - run: blood test
-      - run: blood build bskills.main --release -o ./bskills
+      - run: ~/.blood/bin/blood check
+      - run: ~/.blood/bin/blood test
+      - run: ~/.blood/bin/blood build bskills.main --release -o ./bskills
       - name: Check the built program
         run: |
           test "$(./bskills --version)" = "${GITHUB_REF_NAME#v}"
