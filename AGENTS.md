@@ -105,7 +105,8 @@ This repository is also an example of good Blood. Write Blood, not translated Ty
 Before a commit: `blood check`, `blood test` and `blood lint` pass.
 
 CI runs the tests on Linux and macOS, and `tools/compare-upstream.mjs` against upstream. The live tests run nightly.
-The Blood version is in `package.blood` and `.github/actions/setup-blood/action.yml`; change both together.
+CI reads `toolchain` from `package.blood`. When updating the vendored action in `.github/actions/setup-blood/`,
+copy `tools/install/install.sh` from the same Blood commit and keep Linux ARM64 support.
 
 ## Releases
 
