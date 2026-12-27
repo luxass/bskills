@@ -4,20 +4,35 @@ description: Installs the pinned Blood toolchain. Blood is pre-alpha, so a new v
 runs:
   using: composite
   steps:
-    - shell: bash
+    - name: Download and verify the Blood installer
+      shell: bash
       env:
-        BLOOD_VERSION: 0.0.23
-        # The commit of the tag v0.0.23. The installer checks the archive against the release's SHA-256 list.
+        # Pin the installer from v0.0.23. It checks the toolchain archive separately.
         INSTALLER_COMMIT: f3fc22cb0beab5bef698feaf274a7d472deb61af
+        INSTALLER_SHA256: efcfc001edd1fe2ca77705a0efbed7b780ce7efc7516ed6d64ec13699e1c6fc3
       run: |
         set -euo pipefail
         installer="$RUNNER_TEMP/blood-install.sh"
-        curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$installer" \
-          "https://raw.githubusercontent.com/anomalyco/blood/$INSTALLER_COMMIT/tools/install/install.sh"
-        sh "$installer" --version "$BLOOD_VERSION" --root "$HOME/.blood" </dev/null
+        download() {
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 10 --max-time 30 -o "$installer" "$@"
+        }
+        if ! download "https://raw.githubusercontent.com/anomalyco/blood/$INSTALLER_COMMIT/tools/install/install.sh"; then
+          echo '::warning::Blood installer download failed. Retrying via the GitHub Contents API.'
+          download -H 'Accept: application/vnd.github.raw+json' \
+            "https://api.github.com/repos/anomalyco/blood/contents/tools/install/install.sh?ref=$INSTALLER_COMMIT"
+        fi
+        printf '%s  %s\n' "$INSTALLER_SHA256" "$installer" | shasum -a 256 -c -
+    - name: Install Blood
+      shell: bash
+      env:
+        BLOOD_VERSION: 0.0.23
+      run: |
+        set -euo pipefail
+        sh "$RUNNER_TEMP/blood-install.sh" --version "$BLOOD_VERSION" --root "$HOME/.blood" </dev/null
         echo "$HOME/.blood/bin" >>"$GITHUB_PATH"
         "$HOME/.blood/bin/blood" --version
         clang --version
     # Downloads the packages of package.lock. `blood check` does not do that by itself.
-    - shell: bash
+    - name: Fetch locked Blood packages
+      shell: bash
       run: blood pkg fetch
