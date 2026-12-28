@@ -33,9 +33,7 @@ and `node tools/bench.mjs <upstream cli.mjs> ./bskills` runs it on your machine.
 
 ## Install
 
-The first release is not out yet. Until then, build from source.
-
-With Homebrew, on macOS or Linux:
+With Homebrew on Apple Silicon Macs or Linux (x86-64 or arm64):
 
 ```sh
 brew install luxass/tap/bskills
