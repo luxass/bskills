@@ -1,0 +1,108 @@
+name: Update Homebrew tap
+
+on:
+  release:
+    types: [published]
+
+permissions: {}
+
+concurrency:
+  group: homebrew-tap
+  cancel-in-progress: false
+
+jobs:
+  update-formula:
+    if: github.repository == 'luxass/bskills' && !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: homebrew-tap
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: luxass/homebrew-tap
+          ref: main
+          persist-credentials: false
+
+      # The shared updater needs a version stanza. Homebrew infers ours from the URLs.
+      - name: Update archive URLs and GitHub-computed SHA-256 digests
+        id: formula
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/luxass/bskills/releases/latest > "$RUNNER_TEMP/release.json"
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+
+          release = json.loads((Path(os.environ["RUNNER_TEMP"]) / "release.json").read_text())
+          tag = release["tag_name"]
+          if tag != os.environ["GITHUB_REF_NAME"]:
+              print("Skipping a release that is not the latest stable release.")
+              raise SystemExit(0)
+          semver = r'\d+\.\d+\.\d+'
+          if not re.fullmatch('v' + semver, tag):
+              raise SystemExit(f"Expected a stable vX.Y.Z tag, got {tag}")
+          version = tag[1:]
+          assets = {asset["name"]: asset.get("digest") for asset in release["assets"]}
+          formula = Path("Formula/bskills.rb")
+          original = updated = formula.read_text()
+          for target in ("aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"):
+              name = f"bskills-{version}-{target}.tar.gz"
+              digest = assets.get(name) or ""
+              if not re.fullmatch(r'sha256:[a-f0-9]{64}', digest):
+                  raise SystemExit(f"Missing archive or invalid SHA-256 digest: {name}")
+              pattern = (
+                  rf'/releases/download/v({semver})/bskills-\1-{target}\.tar\.gz"'
+                  rf'(\n +sha256 ")[a-f0-9]{{64}}(" # sha-update-id: bskills-{target})$'
+              )
+              replacement = rf'/releases/download/{tag}/{name}"\g<2>{digest[7:]}\g<3>'
+              updated, count = re.subn(pattern, replacement, updated, flags=re.MULTILINE)
+              if count != 1:
+                  raise SystemExit(f"Expected one URL and checksum pair for {target}, found {count}")
+          if updated != original:
+              formula.write_text(updated)
+              with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                  print(f"tag={tag}", file=output)
+          PY
+
+      - name: Create a token scoped to the tap
+        if: steps.formula.outputs.tag
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ secrets.HOMEBREW_TAP_APP_ID }}
+          private-key: ${{ secrets.HOMEBREW_TAP_APP_PRIVATE_KEY }}
+          owner: luxass
+          repositories: homebrew-tap
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Open a pull request in luxass/homebrew-tap
+        if: steps.formula.outputs.tag
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          TAG: ${{ steps.formula.outputs.tag }}
+        run: |
+          branch="update-bskills-${TAG#v}"
+          title="chore: update bskills to ${TAG#v}"
+          gh auth setup-git
+          git config user.name 'luxass-homebrew[bot]'
+          git config user.email 'luxass-homebrew[bot]@users.noreply.github.com'
+          # A previous attempt may have pushed the branch but failed to open the PR.
+          if git ls-remote --exit-code origin "refs/heads/$branch" >/dev/null; then
+            git fetch --depth=1 origin "refs/heads/$branch"
+            git diff --exit-code FETCH_HEAD -- Formula/bskills.rb
+            if [[ -n $(gh pr list --repo luxass/homebrew-tap --head "$branch" --json number --jq '.[].number') ]]; then
+              exit 0
+            fi
+          else
+            git switch -c "$branch"
+            git add -- Formula/bskills.rb
+            git diff --cached --check
+            git commit -m "$title"
+            git push origin "$branch"
+          fi
+          gh pr create --repo luxass/homebrew-tap --base main --head "$branch" \
+            --title "$title" --body "Release: https://github.com/luxass/bskills/releases/tag/$TAG"
